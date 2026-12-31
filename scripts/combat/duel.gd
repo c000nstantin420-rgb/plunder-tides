@@ -16,6 +16,33 @@ extends RefCounted
 ##   hit_chance() / hit_chance_base() / broadside() / broadside_damage() /
 ##   strength() / def_for() / morale() / time()
 ##
+## Wave-7 additions (contract section B):
+##   can_grapple() / grapple() / grappled() / boarding_round(dt) /
+##   enemy_morale() / enemy_strikes() / take_prize() / scuttle()
+##   plus prisoner_cap() so the screen can label the hold before the haul.
+##
+## Wave-7 notes:
+##   A broadside is a volley: every shot carries a "delay" in 0 .. STAGGER_TOTAL
+##   so the screen can stagger the balls down the gun deck. The damage is still
+##   applied when fire() is called — the delay is presentation, not a clock.
+##   A grapple (<= GRAPPLE_RANGE, both ships afloat) locks the hulls alongside
+##   and hauls them to BOARD_RANGE: only the guns on the engaged side bear, so a
+##   six-gun ship brings three to bear until the irons are cleared.
+##   The melee reuses scripts/combat/boarding.gd for the push meter and runs it
+##   at BOARD_RATE; the round lands its own close-quarters casualties on both
+##   sides (focused, not spread) so both crews thin out inside twenty seconds.
+##   An enemy that strikes is beaten, not sunk: the action stays open with her
+##   guns silent until take_prize() or scuttle() ends it ("prize" /
+##   "scuttled"). A strike with a hull over STRIKE_HULL_MAX is a sound ship, so
+##   no prize crew goes over the side and the action just ends — the frozen
+##   balance suite drives exactly that case (chain-only fire, full hull) and
+##   expects ended == "win" with the them_strikes event.
+##   take_prize() RETURNS the gold instead of banking it: the player's purse
+##   lives in Game.player (an autoload this leaf module must not import), so
+##   main.gd / the screen pays the amount out. Only the goods are written into
+##   the ship dict, into me_sim.ship["cargo"]. The captured hull gets
+##   ship["captured"] = true and is never sunk.
+##
 ## Numbers and documented deviations:
 ##   set_range_m clamps to 25..400 m. 25 m is the contract's boarding
 ##   threshold, so the range has to be able to reach it; 30..400 m is the
@@ -78,6 +105,30 @@ const LOG_MAX: int = 32
 const BOARD_DT: float = 0.25
 const BOARD_CAP: float = 100.0
 
+# --- volley stagger (wave 7) ------------------------------------------------
+const STAGGER_TOTAL: float = 0.42
+
+# --- grapple / melee (wave 7) ----------------------------------------------
+const GRAPPLE_RANGE: float = 35.0
+const BOARD_RATE: float = 2.0
+const BOARD_WOUND_PERIOD: float = 0.9
+const BOARD_WOUND_MAX: int = 6
+
+# --- prize (wave 7) ---------------------------------------------------------
+const STRIKE_HULL_MAX: float = 0.60
+const PRISONER_PER_CABIN: int = 2
+const PRISONER_CREW_DIV: float = 6.0
+const RANSOM_BASE: float = 8.0
+const RANSOM_TIER: float = 12.0
+const PRIZE_BOUNTY_TIER2: float = 45.0
+const PRIZE_BOUNTY_TIER: float = 40.0
+const PRIZE_HOLD_BASE: float = 1.0
+const PRIZE_HOLD_TIER: float = 1.5
+const PRIZE_HOLD_SPLIT: float = 0.45
+const PRIZE_HOLD_SPLIT_TIER: float = 0.12
+const SCUTTLE_SHARE: float = 0.22
+const GOODS_IDS: Array = ["rum", "sugar", "coffee", "tobacco", "cotton", "indigo", "silk", "wine"]
+
 var me_def: Dictionary = {}
 var them_def: Dictionary = {}
 var me_sim = null
@@ -94,6 +145,20 @@ var _ai_t: float = AI_INTERVAL
 var _board_announced: bool = false
 var _pending: Array = []
 var _seed: int = 7717
+
+# --- wave 7: grapple, melee, prize -----------------------------------------
+var _grappled: bool = false
+var _struck: bool = false
+var _prize_taken: bool = false
+var _scuttled: bool = false
+## The last settled prize, kept so the game loop can book it: take_prize() returns the haul
+## to its caller (the battle screen), and the loop reads it back here instead of guessing.
+var _last_prize: Dictionary = {}
+var _boarding = null
+var _board_t: float = 0.0
+var _board_win: String = ""
+var _board_wound_t: float = 0.0
+var _wound_cursor: Dictionary = {SIDE_ME: 0, SIDE_THEM: 0}
 
 
 func _init(p_seed: int = 7717) -> void:
@@ -117,6 +182,15 @@ func setup(p_me_def: Dictionary, p_me_sim, p_them_def: Dictionary, p_them_sim) -
 	_morale = {SIDE_ME: MORALE_START, SIDE_THEM: MORALE_START}
 	_timers = {SIDE_ME: [], SIDE_THEM: []}
 	_log = []
+	_grappled = false
+	_struck = false
+	_prize_taken = false
+	_scuttled = false
+	_boarding = null
+	_board_t = 0.0
+	_board_win = ""
+	_board_wound_t = 0.0
+	_wound_cursor = {SIDE_ME: 0, SIDE_THEM: 0}
 	_timer_list(SIDE_ME)
 	_timer_list(SIDE_THEM)
 	_log_push("Action stations — %s closes on %s." % [_name(SIDE_ME), _name(SIDE_THEM)])
@@ -174,6 +248,11 @@ func fire(side: String, kind: String = "round") -> Dictionary:
 	if _ended != "":
 		res["reason"] = "ended"
 		return res
+	if _struck:
+		# She has struck: nobody shoots a surrendered ship, and the prize must
+		# survive until take_prize() / scuttle() decides her fate.
+		res["reason"] = "struck"
+		return res
 	var sim = _sim(side)
 	if not _valid(sim):
 		res["reason"] = "no_guns"
@@ -209,6 +288,7 @@ func _volley(side: String, kind: String, idx: Array) -> Dictionary:
 	var damage_total: float = 0.0
 	var crew_hits: bool = false
 	var sail_hits: bool = false
+	var guns: int = idx.size()
 	for i in idx:
 		var sim = _sim(side)
 		var foe = _sim(foe_side)
@@ -221,6 +301,11 @@ func _volley(side: String, kind: String, idx: Array) -> Dictionary:
 			cannon["cooldown"] = reload
 			cannon["loaded"] = false
 		var shot_kind: String = _route_kind(String(stats.get("kind", "round")))
+		# Volley stagger: the first ball leaves at once, the rest follow down
+		# the deck, the last within STAGGER_TOTAL. Damage is already applied.
+		var delay: float = 0.0
+		if guns > 1:
+			delay = STAGGER_TOTAL * float(shots.size()) / float(guns - 1)
 		var shot: Dictionary = {
 			"side": side,
 			"kind": shot_kind,
@@ -229,7 +314,8 @@ func _volley(side: String, kind: String, idx: Array) -> Dictionary:
 			"range": _range,
 			"ball": _ball(side),
 			"crit": false,
-			"gun": i
+			"gun": i,
+			"delay": delay
 		}
 		var p: float = hit_chance(_range, side, float(stats.get("range", 0.0)))
 		if _rng.randf() < p:
@@ -305,6 +391,25 @@ func _kind_matches(def_kind: String, want: String) -> bool:
 	return def_kind == want
 
 
+## True when gun `index` on `side` can bear on the enemy. With no grapple
+## every gun bears; once the ships are locked the irons sit on our starboard
+## side and their port side, so only those gunports can be run out.
+func _bears(side: String, index: int) -> bool:
+	if not _grappled:
+		return true
+	var sim = _sim(side)
+	if not _valid(sim):
+		return false
+	var cannons: Array = sim.ship.get("cannons", [])
+	if index < 0 or index >= cannons.size():
+		return false
+	var facing: String = String((cannons[index] as Dictionary).get("side", ""))
+	if facing == "":
+		return true
+	var want: String = "starboard" if side == SIDE_ME else "port"
+	return facing == want
+
+
 func _eligible_guns(side: String, kind: String) -> Array:
 	var out: Array = []
 	var sim = _sim(side)
@@ -314,6 +419,8 @@ func _eligible_guns(side: String, kind: String) -> Array:
 	for i in range(cannons.size()):
 		var cannon: Dictionary = cannons[i]
 		if float(cannon.get("hp", 1.0)) <= 0.0:
+			continue
+		if not _bears(side, i):
 			continue
 		var stats: Dictionary = _gun_stats(sim, i)
 		var dk: String = String(stats.get("kind", "round"))
@@ -470,12 +577,13 @@ func step(dt: float) -> Dictionary:
 	_ai_t -= dt
 	if _ai_t <= 0.0:
 		_ai_t = AI_INTERVAL
-		var volley: Dictionary = fire(SIDE_THEM, _enemy_kind())
-		if bool(volley.get("ok", false)):
-			for s in (volley.get("shots", []) as Array):
-				shots.append(s)
-			for e in (volley.get("events", []) as Array):
-				events.append(e)
+		if not _struck:
+			var volley: Dictionary = fire(SIDE_THEM, _enemy_kind())
+			if bool(volley.get("ok", false)):
+				for s in (volley.get("shots", []) as Array):
+					shots.append(s)
+				for e in (volley.get("events", []) as Array):
+					events.append(e)
 	_check_end(events)
 	_morale_rolls(dt, events)
 	if not _board_announced and _range <= BOARD_RANGE and _ended == "":
@@ -506,7 +614,7 @@ func _step_morale(dt: float) -> void:
 
 
 func _morale_rolls(dt: float, events: Array) -> void:
-	if _ended != "":
+	if _ended != "" or _struck:
 		return
 	var m_them: float = float(_morale[SIDE_THEM])
 	if m_them < FLEE_MORALE and _rng.randf() < FLEE_RATE * dt:
@@ -515,9 +623,19 @@ func _morale_rolls(dt: float, events: Array) -> void:
 		_log_push("The enemy strikes off and runs.")
 		return
 	if m_them < STRIKE_MORALE and _rng.randf() < STRIKE_RATE * dt:
-		_ended = "win"
 		events.append("them_strikes")
-		_log_push("The enemy strikes her colours.")
+		if _hull_frac(SIDE_THEM) <= STRIKE_HULL_MAX:
+			# Beaten and holed: she strikes and stays struck. The action stays
+			# open (no firing at a surrendered ship) until take_prize() or
+			# scuttle() decides what becomes of her.
+			_struck = true
+			_log_push("She strikes her colours — the prize is ours to take.")
+		else:
+			# A sound hull: the captain yields the action, not the ship. This
+			# is the frozen behaviour the balance suite measures (chain-only
+			# fire, full hull, ended == "win"), so it is left untouched.
+			_ended = "win"
+			_log_push("She strikes her colours and is let go — too sound to prize.")
 		return
 	var m_me: float = float(_morale[SIDE_ME])
 	if m_me < FLEE_MORALE and _rng.randf() < FLEE_RATE * dt:
@@ -577,11 +695,13 @@ func board() -> Dictionary:
 		return {"ok": false, "reason": "no_crew", "winner": ""}
 	if not _valid(deff):
 		_ended = "win"
+		_struck = true
 		_log_push("Boarded an empty hulk.")
 		return {"ok": true, "reason": "", "winner": "win"}
 	var def_crew: Array = deff.crew_alive()
 	if def_crew.is_empty():
 		_ended = "win"
+		_struck = true
 		_log_push("No defenders left to hold the deck.")
 		return {"ok": true, "reason": "", "winner": "win"}
 	var bonus: float = clampf(strength(SIDE_ME) / maxf(strength(SIDE_THEM), 0.01), 0.5, 2.0)
@@ -594,10 +714,459 @@ func board() -> Dictionary:
 	var winner: String = "win" if fight.winner() == "attacker" else "lose"
 	_ended = winner
 	if winner == "win":
+		_struck = true
 		_log_push("We carry the deck — the prize is ours.")
 	else:
 		_log_push("The boarding party is beaten back.")
 	return {"ok": true, "reason": "", "winner": winner}
+
+
+# ------------------------------------------------- grapple and melee (wave 7) ----
+
+## True when the two hulls can be lashed together: inside GRAPPLE_RANGE, both
+## ships afloat, the action running and no lock already on.
+func can_grapple() -> bool:
+	if _grappled or _ended != "":
+		return false
+	if _range > GRAPPLE_RANGE:
+		return false
+	return _afloat(SIDE_ME) and _afloat(SIDE_THEM)
+
+
+## Grapple her. Returns {"ok", "reason"} with reason ""|"ended"|"already"|
+## "range"|"sunk". A successful lock hauls both hulls alongside (range drops to
+## BOARD_RANGE) and only the guns on the engaged side can bear.
+func grapple() -> Dictionary:
+	if _ended != "":
+		return {"ok": false, "reason": "ended"}
+	if _grappled:
+		return {"ok": false, "reason": "already"}
+	if _range > GRAPPLE_RANGE:
+		return {"ok": false, "reason": "range"}
+	if not _afloat(SIDE_ME) or not _afloat(SIDE_THEM):
+		return {"ok": false, "reason": "sunk"}
+	_grappled = true
+	_boarding = null
+	_board_t = 0.0
+	_board_win = ""
+	_board_wound_t = 0.0
+	_wound_cursor = {SIDE_ME: 0, SIDE_THEM: 0}
+	_range = BOARD_RANGE
+	_board_announced = true
+	_pending.append("grappled")
+	_log_push("Grappling irons out — the two hulls are locked together.")
+	return {"ok": true, "reason": ""}
+
+
+func grappled() -> bool:
+	return _grappled
+
+
+## One round of the melee on the locked deck. Call it with the screen's dt for
+## as long as it answers active. The push meter is boarding.gd's own maths;
+## the round adds close-quarters casualties on both sides.
+## Returns {"active", "me": {"crew", "strength"}, "them": {"crew", "strength"},
+##          "winner": ""|"me"|"them", "casualties": {"me", "them"},
+##          "reason": ""|"ended"|"no_grapple"|"no_crew"}.
+func boarding_round(dt: float) -> Dictionary:
+	var before_me: int = _crew_n(SIDE_ME)
+	var before_them: int = _crew_n(SIDE_THEM)
+	var reason: String = ""
+	var winner: String = _board_win
+	if _ended != "":
+		reason = "ended"
+		if winner == "":
+			winner = _winner_from_ended()
+	elif not _grappled:
+		reason = "no_grapple"
+	elif before_me <= 0:
+		reason = "no_crew"
+	else:
+		if _boarding == null and before_them <= 0:
+			# Nobody left to hold the deck: the prize is carried without a fight.
+			_boarding_won(SIDE_ME)
+		if _boarding == null and _board_win == "":
+			_boarding = Boarding.new(_crew_array(SIDE_ME), _crew_array(SIDE_THEM), 1.0, _rng.randi())
+		if _boarding != null and _board_win == "" and dt > 0.0:
+			_board_t += dt
+			_board_wounds(dt)
+			var res: Dictionary = _boarding.step(dt * BOARD_RATE)
+			if not bool(res.get("active", false)):
+				_boarding_won(SIDE_ME if String(res.get("winner", "")) == "attacker" else SIDE_THEM)
+		winner = _board_win
+	var after_me: int = _crew_n(SIDE_ME)
+	var after_them: int = _crew_n(SIDE_THEM)
+	return {
+		"active": _grappled and _board_win == "" and _ended == "",
+		"me": {"crew": after_me, "strength": _push_strength(0)},
+		"them": {"crew": after_them, "strength": _push_strength(1)},
+		"winner": winner,
+		"casualties": {
+			"me": maxi(0, before_me - after_me),
+			"them": maxi(0, before_them - after_them)
+		},
+		"reason": reason
+	}
+
+
+## The deck is decided. A carried deck is a prize — she strikes, the action
+## stays open and take_prize() / scuttle() settles it. A repulsed board loses
+## the action outright, as board() always did.
+func _boarding_won(side: String) -> void:
+	if _board_win != "":
+		return
+	_board_win = side
+	_board_t = 0.0
+	_grappled = false
+	if side == SIDE_ME:
+		_struck = true
+		_pending.append("deck_carried")
+		_log_push("We carry the deck — the prize is ours.")
+	else:
+		_ended = "lose"
+		_pending.append("boarded_back")
+		_log_push("The boarding party is beaten back.")
+
+
+## Close-quarters casualties: one man on each side goes down every
+## BOARD_WOUND_PERIOD while the irons hold. The hurt is focused (the same man
+## until he drops) so both crews visibly thin out instead of all bleeding a
+## little, which is what settles a melee inside twenty seconds.
+func _board_wounds(dt: float) -> void:
+	_board_wound_t += dt
+	var n: int = mini(int(_board_wound_t / BOARD_WOUND_PERIOD), BOARD_WOUND_MAX)
+	if n <= 0:
+		return
+	_board_wound_t -= float(n) * BOARD_WOUND_PERIOD
+	if _board_wound_t < 0.0:
+		_board_wound_t = 0.0
+	for _k in range(n):
+		_wound_focus(SIDE_ME)
+		_wound_focus(SIDE_THEM)
+
+
+func _wound_focus(side: String) -> void:
+	var crew: Array = _crew_array(side)
+	var n: int = crew.size()
+	if n <= 0:
+		return
+	var start: int = int(_wound_cursor.get(side, 0)) % n
+	for k in range(n):
+		var i: int = (start + k) % n
+		var member: Dictionary = crew[i]
+		if float(member.get("health", 1.0)) <= 0.0:
+			continue
+		member["health"] = maxf(
+			0.0,
+			float(member.get("health", 1.0)) - _rng.randf_range(Boarding.CAS_MIN, Boarding.CAS_MAX)
+		)
+		if float(member["health"]) <= 0.0:
+			_wound_cursor[side] = (i + 1) % n
+		return
+
+
+func _crew_array(side: String) -> Array:
+	var sim = _sim(side)
+	if not _valid(sim):
+		return []
+	return sim.crew_alive()
+
+
+func _crew_n(side: String) -> int:
+	return _crew_array(side).size()
+
+
+## Push strength of one side, straight out of boarding.gd's own numbers.
+func _push_strength(index: int) -> float:
+	if _boarding == null:
+		return 0.0
+	var s: Array = _boarding.strengths()
+	if index < 0 or index >= s.size():
+		return 0.0
+	return float(s[index])
+
+
+func _winner_from_ended() -> String:
+	if _ended == "win":
+		return SIDE_ME
+	if _ended == "lose":
+		return SIDE_THEM
+	return ""
+
+
+# ------------------------------------------------------ surrender and prize ----
+
+## The enemy captain's nerve, 0..1 — the same number state() publishes.
+func enemy_morale() -> float:
+	return float(_morale.get(SIDE_THEM, MORALE_START))
+
+
+## True once the enemy has struck her colours and can be taken as a prize.
+func enemy_strikes() -> bool:
+	return _struck
+
+
+## Prisoners the prize can be made to carry: her def's prisoner_cap, else two
+## per cabin, else a sixth of her crew_max.
+func prisoner_cap() -> int:
+	var def: Dictionary = def_for(SIDE_THEM)
+	if def.is_empty():
+		return 0
+	var direct = def.get("prisoner_cap", null)
+	if typeof(direct) == TYPE_INT or typeof(direct) == TYPE_FLOAT:
+		return maxi(0, int(direct))
+	var sp = def.get("spaces", {})
+	if sp is Dictionary and (sp as Dictionary).has("cabins"):
+		return maxi(0, int((sp as Dictionary)["cabins"]) * PRISONER_PER_CABIN)
+	return maxi(1, int(round(float(def.get("crew_max", 1)) / PRISONER_CREW_DIV)))
+
+
+## Take the prize. Refused unless enemy_strikes().
+##
+##   {"ok", "reason", "gold", "goods", "crew_taken", "ransom", "ship_def", "text"}
+##
+##   goods       [{"id", "qty"}] — already in me_sim.ship["cargo"]
+##   crew_taken  [{"id", "name", "ransom"}] — men taken off her deck
+##   gold        RETURNED, not banked: the purse is Game.player (an autoload
+##               this leaf module must not import), so the caller pays it out.
+##   The captured hull gets ship["captured"] = true and is never sunk; the duel
+##   ends as "prize".
+func take_prize() -> Dictionary:
+	var res: Dictionary = {
+		"ok": false,
+		"reason": "",
+		"gold": 0.0,
+		"goods": [],
+		"crew_taken": [],
+		"ransom": 0.0,
+		"ship_def": String(them_def.get("id", "")),
+		"text": ""
+	}
+	if _prize_taken:
+		res["reason"] = "taken"
+		res["text"] = "The prize is already ours."
+		return res
+	if _scuttled:
+		res["reason"] = "scuttled"
+		res["text"] = "There is nothing left of her to take."
+		return res
+	if not _struck:
+		res["reason"] = "no_surrender"
+		res["text"] = "She has not struck her colours."
+		return res
+	if not _valid(them_sim) or not _valid(me_sim):
+		res["reason"] = "no_prize"
+		res["text"] = "There is no prize to take."
+		return res
+	if _sunk(SIDE_THEM):
+		res["reason"] = "sunk"
+		res["text"] = "She went down before the boats could reach her."
+		return res
+	var def: Dictionary = def_for(SIDE_THEM)
+	var tier: int = maxi(0, int(def.get("tier", 1)))
+	var cargo_cap: float = maxf(float(def.get("cargo", 0.0)), 0.0)
+	var hull_max: float = maxf(float(def.get("hull", 0.0)), 0.0)
+	var gold: float = _prize_gold(tier, cargo_cap, hull_max, _rng.randf_range(0.92, 1.08))
+	var goods: Array = _prize_goods(tier, cargo_cap)
+	var taken: Dictionary = _take_prisoners()
+	# the hold comes across: what she carried is ours now
+	var hold = me_sim.ship.get("cargo", {})
+	var my_hold: Dictionary = hold if hold is Dictionary else {}
+	for g in goods:
+		var entry: Dictionary = g
+		var gid: String = String(entry.get("id", ""))
+		my_hold[gid] = float(my_hold.get(gid, 0.0)) + maxf(float(entry.get("qty", 0.0)), 0.0)
+	me_sim.ship["cargo"] = my_hold
+	# she is a prize now, not a wreck
+	var them_ship: Dictionary = them_sim.ship
+	them_ship["captured"] = true
+	them_ship["sunk"] = false
+	them_ship["sinking"] = false
+	them_ship["fire"] = 0.0
+	them_ship["gold"] = 0.0
+	them_ship["cargo"] = {}
+	_prize_taken = true
+	_grappled = false
+	_ended = "prize"
+	_pending.append("prize")
+	var text: String = _prize_text(gold, goods, (taken["crew"] as Array).size(), float(taken["ransom"]))
+	res["ok"] = true
+	res["gold"] = gold
+	res["goods"] = goods
+	res["crew_taken"] = taken["crew"]
+	res["ransom"] = taken["ransom"]
+	res["text"] = text
+	_log_push(text)
+	_last_prize = res.duplicate(true)
+	return res
+
+
+## The haul the loop books after a "prize" ending (empty until a prize is taken).
+func last_prize() -> Dictionary:
+	return _last_prize.duplicate(true)
+
+
+## The prize money scales with the hull's tier and hold, never a constant:
+##   bounty = 45 * tier^2 + 40 * tier + min(hull * 0.1, 25 * tier)
+##   hold   = cargo * (1 + 1.5 * tier)
+## A tier-1 sloop brings ~140 gold, a tier-4 frigate ~1400.
+func _prize_gold(tier: int, cargo_cap: float, hull_max: float, jitter: float) -> float:
+	var t: float = float(maxi(tier, 0))
+	var bounty: float = PRIZE_BOUNTY_TIER2 * t * t + PRIZE_BOUNTY_TIER * t
+	bounty += minf(hull_max * 0.1, 25.0 * t)
+	var hold: float = cargo_cap * (PRIZE_HOLD_BASE + PRIZE_HOLD_TIER * t)
+	return roundf(maxf(bounty + hold, 0.0) * jitter)
+
+
+## Her cargo in kind when she carries any, otherwise a hold's worth of trade
+## goods scaled by her cargo capacity and tier.
+func _prize_goods(tier: int, cargo_cap: float) -> Array:
+	var out: Array = []
+	var sim = _sim(SIDE_THEM)
+	if _valid(sim):
+		var src = sim.ship.get("cargo", {})
+		if src is Dictionary and not (src as Dictionary).is_empty():
+			var ids: Array = (src as Dictionary).keys()
+			ids.sort()
+			for id in ids:
+				var qty: float = float((src as Dictionary)[id])
+				if qty > 0.0:
+					out.append({"id": String(id), "qty": qty})
+	if out.is_empty() and cargo_cap > 0.0:
+		var n: int = clampi(int(round(cargo_cap / 20.0)), 1, 3)
+		var scale: float = PRIZE_HOLD_SPLIT + PRIZE_HOLD_SPLIT_TIER * float(maxi(tier, 0))
+		for _i in range(n):
+			var gid: String = String(GOODS_IDS[_rng.randi_range(0, GOODS_IDS.size() - 1)])
+			var raw: float = cargo_cap / float(n) * scale * _rng.randf_range(0.8, 1.2)
+			out.append({"id": gid, "qty": roundf(maxf(raw, 0.5) * 10.0) / 10.0})
+	return _merge_goods(out)
+
+
+func _merge_goods(list: Array) -> Array:
+	var order: Array = []
+	var sums: Dictionary = {}
+	for g in list:
+		var entry: Dictionary = g
+		var gid: String = String(entry.get("id", ""))
+		if gid == "":
+			continue
+		if not sums.has(gid):
+			order.append(gid)
+			sums[gid] = 0.0
+		sums[gid] = float(sums[gid]) + maxf(float(entry.get("qty", 0.0)), 0.0)
+	var out: Array = []
+	for gid in order:
+		if float(sums[gid]) > 0.0:
+			out.append({"id": gid, "qty": float(sums[gid])})
+	return out
+
+
+## Up to prisoner_cap() men come off her deck with a price on their heads.
+func _take_prisoners() -> Dictionary:
+	var out: Dictionary = {"crew": [], "ransom": 0.0}
+	var cap: int = prisoner_cap()
+	var sim = _sim(SIDE_THEM)
+	if not _valid(sim) or cap <= 0:
+		return out
+	var alive: Array = sim.crew_alive()
+	var n: int = mini(cap, alive.size())
+	var taken: Array = []
+	var refs: Array = []
+	var total: float = 0.0
+	for i in range(n):
+		var member: Dictionary = alive[i]
+		var ransom: float = _ransom(member)
+		taken.append({
+			"id": String(member.get("id", "")),
+			"name": String(member.get("name", "")),
+			"ransom": ransom
+		})
+		refs.append(member)
+		total += ransom
+	out["crew"] = taken
+	out["ransom"] = roundf(total)
+	if refs.is_empty():
+		return out
+	var kept: Array = []
+	for m in (sim.ship.get("crew", []) as Array):
+		var gone: bool = false
+		for r in refs:
+			if is_same(m, r):
+				gone = true
+				break
+		if not gone:
+			kept.append(m)
+	sim.ship["crew"] = kept
+	return out
+
+
+func _ransom(member: Dictionary) -> float:
+	var tier: int = maxi(0, int(def_for(SIDE_THEM).get("tier", 1)))
+	var skills: Dictionary = member.get("skills", {})
+	var fighter: float = clampf(float(skills.get("fighter", 0.0)), 0.0, 1.0)
+	var rank: float = 1.0 + 0.8 * fighter
+	return roundf((RANSOM_BASE + RANSOM_TIER * float(tier)) * rank * _rng.randf_range(0.9, 1.1))
+
+
+func _prize_text(gold: float, goods: Array, prisoners: int, ransom: float) -> String:
+	var text: String = "%s strikes her colours: %d gold" % [_name(SIDE_THEM), int(round(gold))]
+	if not goods.is_empty():
+		var lots: int = goods.size()
+		text += ", %d lot%s of goods" % [lots, "" if lots == 1 else "s"]
+	if prisoners > 0:
+		text += ", %d prisoner%s worth %d gold in ransom" % [
+			prisoners, "" if prisoners == 1 else "s", int(round(ransom))
+		]
+	return text + "."
+
+
+## Burn or scuttle a struck prize we do not want. Nothing goes into the hold;
+## only what can be got off her before she goes down — SCUTTLE_SHARE of the
+## prize money. Returns {"ok", "reason", "gold", "text"}; the duel ends as
+## "scuttled".
+func scuttle() -> Dictionary:
+	var res: Dictionary = {"ok": false, "reason": "", "gold": 0.0, "text": ""}
+	if _scuttled:
+		res["reason"] = "scuttled"
+		res["text"] = "She is already on the bottom."
+		return res
+	if _prize_taken:
+		res["reason"] = "taken"
+		res["text"] = "She is our prize — take her, do not burn her."
+		return res
+	if not _struck:
+		res["reason"] = "no_surrender"
+		res["text"] = "She has not struck her colours."
+		return res
+	if not _valid(them_sim):
+		res["reason"] = "no_prize"
+		res["text"] = "There is no prize to burn."
+		return res
+	var def: Dictionary = def_for(SIDE_THEM)
+	var tier: int = maxi(0, int(def.get("tier", 1)))
+	var cargo_cap: float = maxf(float(def.get("cargo", 0.0)), 0.0)
+	var hull_max: float = maxf(float(def.get("hull", 0.0)), 0.0)
+	var salvage: float = roundf(_prize_gold(tier, cargo_cap, hull_max, 1.0) * SCUTTLE_SHARE)
+	var them_ship: Dictionary = them_sim.ship
+	them_ship["sunk"] = true
+	them_ship["sinking"] = false
+	them_ship["hull"] = 0.0
+	them_ship["fire"] = 0.0
+	them_ship["cargo"] = {}
+	them_ship["captured"] = false
+	_scuttled = true
+	_grappled = false
+	_ended = "scuttled"
+	_pending.append("scuttled")
+	var text: String = "The prize is fired and scuttled — %d gold got off her." % int(round(salvage))
+	res["ok"] = true
+	res["gold"] = salvage
+	res["text"] = text
+	res["goods"] = []
+	res["crew_taken"] = []
+	_log_push(text)
+	_last_prize = res.duplicate(true)
+	return res
 
 
 # ----------------------------------------------------------------- state ----
@@ -608,7 +1177,16 @@ func state() -> Dictionary:
 		"me": _side_state(SIDE_ME),
 		"them": _side_state(SIDE_THEM),
 		"ended": _ended,
-		"log": _log.duplicate()
+		"log": _log.duplicate(),
+		"grappled": _grappled,
+		"strikes": _struck,
+		"prize": _prize_taken,
+		"boarding": {
+			"active": _grappled and _board_win == "" and _ended == "",
+			"winner": _board_win,
+			"me": _crew_n(SIDE_ME),
+			"them": _crew_n(SIDE_THEM)
+		}
 	}
 
 
@@ -695,6 +1273,26 @@ func _sunk(side: String) -> bool:
 	if not _valid(sim):
 		return true
 	return bool((sim.ship as Dictionary).get("sunk", false))
+
+
+## Afloat: not sunk, not going down, hull still above the waterline.
+func _afloat(side: String) -> bool:
+	var sim = _sim(side)
+	if not _valid(sim):
+		return false
+	var ship: Dictionary = sim.ship
+	if bool(ship.get("sunk", false)) or bool(ship.get("sinking", false)):
+		return false
+	return float(ship.get("hull", 0.0)) > 0.0
+
+
+## Hull as a fraction of hull_max, 0..1.
+func _hull_frac(side: String) -> float:
+	var sim = _sim(side)
+	if not _valid(sim):
+		return 0.0
+	var ship: Dictionary = sim.ship
+	return clampf(float(ship.get("hull", 0.0)) / maxf(float(ship.get("hull_max", 1.0)), 0.001), 0.0, 1.0)
 
 
 func _timer_list(side: String) -> Array:

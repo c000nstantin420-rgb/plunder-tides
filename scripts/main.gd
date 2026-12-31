@@ -1069,6 +1069,12 @@ func _finish_duel(ended: String) -> void:
 			_add_log("She is finished — abandon ship", Color(0.9, 0.35, 0.3))
 			sim.ship.hull = 0.0
 			_duel_target = null
+		"scuttled":
+			var salvage: Dictionary = {}
+			if duel != null and duel.has_method("last_prize"):
+				salvage = duel.last_prize()
+			_apply_prize(salvage)
+			_add_log("The prize burns — salvage booked", Color(0.85, 0.6, 0.35))
 		"fled":
 			_add_log("You break off the action", Color(0.8, 0.78, 0.6))
 	duel = null
@@ -2575,6 +2581,11 @@ func _refresh_focus() -> void:
 		var wf: Dictionary = _wind_field()
 		water.set_wind(float(wf.get("speed", 10.0)), wf.get("dir", Vector2(1, 0)))
 		water.set_wave_time(world_time * 1.0)
+	# the glint has to follow the actual sun, not a shipped constant: read the rig's
+	# light and hand the azimuth/elevation to the water so the specular lands where it should
+	if water.has_method("set_sun") and _light_rig.has("sun") and is_instance_valid(_light_rig["sun"]):
+		var sdir: Vector3 = -(_light_rig["sun"] as Node3D).global_transform.basis.z
+		water.set_sun(rad_to_deg(atan2(sdir.x, -sdir.z)), rad_to_deg(asin(clampf(sdir.y, -1.0, 1.0))))
 
 func _add_log(text: String, color: Color = Color(0.9, 0.88, 0.8)) -> void:
 	log_lines.push_front(text)

@@ -87,6 +87,87 @@ func find_btn(s, id: String) -> Button:
 	return null
 
 
+## Duck-typed stand-in for child B's extended duel (volley delays, grapple,
+## boarding rounds, surrender, prize). The screen only needs the surface it
+## calls through has_method(), so the new paths can be tested before the real
+## module lands.
+class StubDuel:
+	var shots: Array = []
+	var step_shots: Array = []
+	var strikes: bool = false
+	var grappled_flag: bool = false
+	var take_calls: int = 0
+	var grapple_calls: int = 0
+	var board_rounds: int = 0
+	var ended: String = ""
+	var hull_them: float = 200.0
+
+	func state() -> Dictionary:
+		return {
+			"range": 30.0,
+			"me": {"name": "Stub Me", "hull": 400.0, "hull_max": 400.0, "sail": 1.0,
+				"reload": 0.0, "reload_max": 4.0, "guns": 4, "morale": 1.0, "crew": 10, "crew_max": 10},
+			"them": {"name": "Stub Them", "hull": hull_them, "hull_max": 200.0, "sail": 1.0,
+				"reload": 0.0, "reload_max": 4.0, "guns": 4, "morale": 0.2, "crew": 8, "crew_max": 10},
+			"ended": ended,
+			"log": ["stub log line"]
+		}
+
+	func step(_dt: float) -> Dictionary:
+		var out: Dictionary = {"shots": step_shots, "events": [], "ended": ended}
+		step_shots = []
+		return out
+
+	func fire(side: String, kind: String = "round") -> Dictionary:
+		var out: Array = []
+		for i in range(4):
+			out.append({"side": side, "kind": kind, "gun": i, "delay": 0.10 * float(i),
+				"hits": 0, "damage": 0.0, "crit": false, "range": 30.0, "ball": {"arc": 20.0}})
+		return {"ok": true, "shots": out, "hits": 0, "damage": 0.0}
+
+	func can_board() -> bool:
+		return true
+
+	func board() -> Dictionary:
+		return {"ok": true, "reason": "", "winner": ""}
+
+	func cease() -> void:
+		ended = "fled"
+
+	func can_grapple() -> bool:
+		return true
+
+	func grapple() -> Dictionary:
+		grapple_calls += 1
+		grappled_flag = true
+		return {"ok": true, "reason": ""}
+
+	func grappled() -> bool:
+		return grappled_flag
+
+	func boarding_round(_dt: float) -> Dictionary:
+		board_rounds += 1
+		return {"active": true, "me": {"crew": 6, "strength": 1.4},
+			"them": {"crew": 4, "strength": 0.8}, "winner": "",
+			"casualties": {"me": 0, "them": 0}}
+
+	func enemy_strikes() -> bool:
+		return strikes
+
+	func take_prize() -> Dictionary:
+		take_calls += 1
+		ended = "prize"
+		return {"ok": true, "gold": 250.0, "goods": [], "crew_taken": [],
+			"ship_def": "brig_a", "text": "prize"}
+
+	func def_for(_side: String) -> Dictionary:
+		return {"id": "stub", "tier": 4, "size": {"length": 30.0, "beam": 8.0, "masts": 3}}
+
+	func range_m() -> float:
+		return 30.0
+
+
+
 # -------------------------------------------------------------------- run --
 
 func _run() -> void:
@@ -305,6 +386,166 @@ func _run() -> void:
 	for i in range(40):
 		s._step_fx(0.25)
 	ok(s._smoke.is_empty(), "smoke clears itself", str(s._smoke.size()))
+	s.close()
+
+	# ============ L. a four-gun volley is four effects, not one dot ============
+	var d5b: Dictionary = build_duel(777)
+	var d5 = d5b["duel"]
+	s.open(d5)
+	await process_frame
+	s._shoot("round")
+	var vs: Dictionary = s.state()
+	ok(int(vs["ball_count"]) == 4, "a four-gun volley leaves four balls", str(vs["ball_count"]))
+	ok(int(vs["fx_count"]) >= 4, "a volley spawns at least four effects", str(vs["fx_count"]))
+	ok(int(vs["smoke_count"]) == 4, "every gun gets its own muzzle puff", str(vs["smoke_count"]))
+	var flashes: int = 0
+	for sm0 in s._smoke:
+		if bool(sm0["flash"]):
+			flashes += 1
+	ok(flashes == 4, "every gunport carries a muzzle flash", str(flashes))
+	ok((vs["fx"] as Array).size() == 4, "state() exposes the effect array", str((vs["fx"] as Array).size()))
+	var ports: Dictionary = {}
+	for f0 in s._fx:
+		ports[int(round(float((f0["from"] as Vector2).x)))] = true
+	ok(ports.size() >= 4, "the balls leave different gunports", str(ports.size()))
+	var max_wait: float = 0.0
+	var min_wait: float = 99.0
+	for f1 in s._fx:
+		max_wait = maxf(max_wait, float(f1["wait"]))
+		min_wait = minf(min_wait, float(f1["wait"]))
+	ok(max_wait > 0.05 and max_wait <= 0.43, "the volley is staggered inside 0.42 s", "%.3f" % max_wait)
+	ok(min_wait < max_wait, "the guns do not all leave at once", "%.3f..%.3f" % [min_wait, max_wait])
+	s._step_fx(0.02)
+	var flying: int = 0
+	for f2 in s._fx:
+		if float(f2["wait"]) <= 0.0:
+			flying += 1
+	ok(flying >= 1 and flying < 4, "only the first gun is in the air after 20 ms", str(flying))
+	s.close()
+
+	# ============ M. a miss splashes, a hit splinters, chain punches holes ====
+	s.open(d5)
+	await process_frame
+	var splashes_before: int = int(s.state()["splash_count"])
+	s._spawn_fx({"side": "me", "gun": 0, "hits": 0, "damage": 0.0, "kind": "round", "ball": {"arc": 20.0}})
+	ok(int(s.state()["ball_count"]) == 1, "a crafted miss is a single ball")
+	for i in range(30):
+		s._step_fx(0.05)
+	ok(int(s.state()["splash_count"]) > splashes_before, "a miss raises a water column",
+		str(s.state()["splash_count"]))
+	ok(int(s.state()["splinter_count"]) == 0, "a miss does not splinter a hull",
+		str(s.state()["splinter_count"]))
+	ok(s._splash.size() > 0, "the splash is still on screen", str(s._splash.size()))
+	if s._splash.size() > 0:
+		var sp_pos: Vector2 = s._splash[0]["pos"]
+		ok(absf(sp_pos.y - s._water_y(s._view_size())) < 14.0,
+			"the splash sits on the waterline, not on the deck", "%.0f" % sp_pos.y)
+	var splinters_before: int = int(s.state()["splinter_count"])
+	s._spawn_fx({"side": "them", "gun": 2, "hits": 1, "damage": 11.0, "kind": "round", "ball": {"arc": 22.0}})
+	for i2 in range(24):
+		s._step_fx(0.06)
+	ok(int(s.state()["splinter_count"]) > splinters_before, "a hit bursts splinters",
+		str(s.state()["splinter_count"]))
+	ok(s._pops.size() > 0, "a hit raises a damage number", str(s._pops.size()))
+	s._spawn_fx({"side": "me", "gun": 1, "hits": 1, "damage": 4.0, "kind": "chain", "ball": {"arc": 18.0}})
+	for i3 in range(24):
+		s._step_fx(0.06)
+	ok(int(s.state()["hole_count"]) >= 1, "chain shot punches a sail hole", str(s.state()["hole_count"]))
+	for i4 in range(40):
+		s._step_fx(0.2)
+	ok(s._splash.is_empty() and s._splinter.is_empty(), "splashes and splinters clean themselves",
+		"%d/%d" % [s._splash.size(), s._splinter.size()])
+	s.close()
+
+	# ============ N. GRAPPLE / TAKE with child B's surface ============
+	var stub = StubDuel.new()
+	s.open(stub)
+	await process_frame
+	var sbt: Dictionary = s.state()["buttons"]
+	ok(sbt.has("GRAPPLE"), "GRAPPLE is published inside grappling range", str(sbt.keys()))
+	ok(float(sbt["GRAPPLE"][2]) >= MIN_TOUCH and float(sbt["GRAPPLE"][3]) >= MIN_BTN_H,
+		"GRAPPLE is a finger target", "%.0fx%.0f" % [float(sbt["GRAPPLE"][2]), float(sbt["GRAPPLE"][3])])
+	ok(not sbt.has("TAKE"), "TAKE is hidden before the enemy strikes", str(sbt.keys()))
+	var mw: float = 1e9
+	var mh: float = 1e9
+	for id4 in sbt:
+		mw = minf(mw, float((sbt[id4] as Array)[2]))
+		mh = minf(mh, float((sbt[id4] as Array)[3]))
+	ok(mw >= MIN_TOUCH, "every published control is at least 48 px wide", "%.0f" % mw)
+	ok(mh >= MIN_BTN_H, "every published control is at least 56 px tall", "%.0f" % mh)
+	s.press("grapple")
+	ok(stub.grapple_calls == 1, "GRAPPLE grapples the ships", str(stub.grapple_calls))
+	ok(bool(s.state()["boarding"]), "the screen reports the boarding state")
+	ok(int(s.state()["grapple_lines"]) >= 3, "three grapple lines span the gap",
+		str(s.state()["grapple_lines"]))
+	var crew_n: int = int(s.state()["crew_count"])
+	ok(crew_n >= 5 and crew_n <= 9, "five to nine crew figures cross", str(crew_n))
+	s.tick(0.3)
+	ok(stub.board_rounds >= 1, "boarding rounds are driven by the screen clock", str(stub.board_rounds))
+	ok(s._board_res.has("me"), "the melee marker has a strength report", str(s._board_res.keys()))
+	ok(not (s.state()["buttons"] as Dictionary).has("GRAPPLE"), "GRAPPLE hides once the ships are locked")
+	stub.strikes = true
+	s._visible_buttons()
+	ok((s.state()["buttons"] as Dictionary).has("TAKE"), "TAKE appears when the enemy strikes")
+	var take_rect: Array = (s.state()["buttons"] as Dictionary)["TAKE"]
+	ok(float(take_rect[2]) >= MIN_TOUCH and float(take_rect[3]) >= MIN_BTN_H,
+		"TAKE is a finger target", "%.0fx%.0f" % [float(take_rect[2]), float(take_rect[3])])
+	s.press("take")
+	ok(stub.take_calls == 1, "TAKE hands the prize to the duel", str(stub.take_calls))
+	ok(String(s._result) == "prize", "the screen shows the prize ending", String(s._result))
+	ok(not (s.state()["buttons"] as Dictionary).has("TAKE"), "TAKE goes away once the prize is taken",
+		str((s.state()["buttons"] as Dictionary).keys()))
+	ok(int(s._pops.size()) > 0, "the haul floats up as gold", str(s._pops.size()))
+	s.close()
+
+	# ============ O. the duel's own delay survives, sinking animates ============
+	var stub2 = StubDuel.new()
+	s.open(stub2)
+	await process_frame
+	for i5 in range(4):
+		stub2.step_shots.append({"side": "me", "gun": i5, "delay": 0.42 * float(i5) / 3.0,
+			"hits": 0, "damage": 0.0})
+	s.tick(0.05)
+	ok(int(s.state()["ball_count"]) == 4, "a ticked volley spawns every shot",
+		str(s.state()["ball_count"]))
+	ok(absf(float(s._fx[3]["wait"]) - 0.42) < 0.01, "the duel's 0.42 s stagger is kept",
+		"%.3f" % float(s._fx[3]["wait"]))
+	ok(float(s._fx[0]["wait"]) <= 0.06, "the first gun fires at once", "%.3f" % float(s._fx[0]["wait"]))
+	s.close()
+
+	var stub3 = StubDuel.new()
+	stub3.hull_them = 0.0
+	s.open(stub3)
+	await process_frame
+	ok(bool(s.state()["sinking_them"]), "a zero hull starts the sinking animation")
+	var sink0: float = float(s._sink["them"])
+	s.tick(0.5)
+	ok(float(s._sink["them"]) > sink0, "the sinking clock advances",
+		"%.2f -> %.2f" % [sink0, float(s._sink["them"])])
+	ok(not bool(s.state()["sinking_me"]), "our own hull is still afloat")
+	s.close()
+
+	# ============ P. layout: extra buttons, null duel, clean state ============
+	var ex: Dictionary = s._extra_layout(Vector2(1280.0, 800.0))
+	ok(ex.size() == 2, "the extra layout knows GRAPPLE and TAKE", str(ex.keys()))
+	var exn: Dictionary = s._extra_layout(Vector2(700.0, 500.0))
+	ok((exn["grapple"] as Rect2).size.x >= MIN_TOUCH and (exn["grapple"] as Rect2).size.y >= MIN_BTN_H,
+		"narrow viewports keep the extra buttons finger sized",
+		"%.0fx%.0f" % [(exn["grapple"] as Rect2).size.x, (exn["grapple"] as Rect2).size.y])
+	var band: Dictionary = s._layout(Vector2(1280.0, 800.0))
+	ok((ex["grapple"] as Rect2).position.x > (band["cease"] as Rect2).position.x,
+		"the extra buttons sit right of the action band")
+	s.open(null)
+	await process_frame
+	ok(int(s.state()["fx_count"]) == 0, "reopening with no enemy clears the effects",
+		str(s.state()["fx_count"]))
+	ok(int(s.state()["grapple_lines"]) == 0, "no grapple lines without a duel")
+	ok(not bool(s.state()["boarding"]), "no boarding state without a duel")
+	s.press("grapple")
+	s.press("take")
+	ok(true, "pressing GRAPPLE and TAKE with no enemy is safe")
+	s.tick(0.2)
+	ok(s.is_open(), "the null panel stays open")
 	s.close()
 
 	print("RESULT passes=%d fails=%d" % [passes, fails])
