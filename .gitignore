@@ -1,0 +1,13 @@
+# Godot cache — regenerated on import
+.godot/
+*.tmp
+
+# Export output — committed only on the gh-pages branch
+build/
+www/
+
+# Screenshots from the QA loop (kept locally, not part of the game)
+shots/
+
+# OS noise
+.DS_Store

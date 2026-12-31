@@ -1,0 +1,2951 @@
+extends Node3D
+## Plunder Tides — sailing loop, combat, looting, wanted system, port contact.
+## Ship damage rules live in scripts/combat/ship_sim.gd; this file drives it.
+
+const WaterBody = preload("res://scripts/render/water_body.gd")
+const TerrainChunks = preload("res://scripts/render/terrain_chunks.gd")
+const CameraRig = preload("res://scripts/render/camera_rig.gd")
+const ShipMesh = preload("res://scripts/render/ship_mesh.gd")
+const HUD = preload("res://scripts/ui/hud.gd")
+const Chart = preload("res://scripts/ui/chart.gd")
+const WakeTrail = preload("res://scripts/render/wake_trail.gd")
+const CrewFigure = preload("res://scripts/render/crew_figure.gd")
+const PortTown = preload("res://scripts/render/port_town.gd")
+const ShipSim = preload("res://scripts/combat/ship_sim.gd")
+const Boarding = preload("res://scripts/combat/boarding.gd")
+const CrewGenScript = preload("res://scripts/crew/crew_gen.gd")
+const MerchantAI = preload("res://scripts/ai/merchant.gd")
+const NavyAI = preload("res://scripts/ai/navy.gd")
+const DirectorAI = preload("res://scripts/ai/director.gd")
+const MarketMod = preload("res://scripts/econ/market.gd")
+const YardMod = preload("res://scripts/econ/shipyard.gd")
+const TavernMod = preload("res://scripts/econ/tavern.gd")
+const GovMod = preload("res://scripts/econ/governor.gd")
+const RosterMod = preload("res://scripts/crew/roster.gd")
+const Treasure = preload("res://scripts/quest/treasure.gd")
+const Expedition = preload("res://scripts/quest/expedition.gd")
+const CombatFX = preload("res://scripts/render/combat_fx.gd")
+const Lighting = preload("res://scripts/render/lighting.gd")
+const MonsterMesh = preload("res://scripts/render/monster_mesh.gd")
+const MonsterAI = preload("res://scripts/ai/monster.gd")
+const SirenAI = preload("res://scripts/ai/siren.gd")
+const Prisoner = preload("res://scripts/crew/prisoner.gd")
+const Contracts = preload("res://scripts/quest/contracts.gd")
+const Layout = preload("res://scripts/ship/layout.gd")
+const RepMod = preload("res://scripts/econ/rep.gd")
+const RegionEventsMod = preload("res://scripts/events/region_events.gd")
+const EventResolve = preload("res://scripts/events/event_resolve.gd")
+
+const GAME_MINUTES_PER_SEC := 1.0
+
+var world = null
+var water
+var terrain
+var cam_rig
+var hud
+var chart
+var wake
+var crew_mat: StandardMaterial3D
+var crew_root: Node3D
+var towns: Dictionary = {}
+
+var sim = null                 # ShipSim for the player
+var shipdef: Dictionary = {}
+var enemies: Array = []        # [{node, sim, def_id, kind, name, dead}]
+var projectiles: Array = []
+var splashes: Array = []
+var wrecks: Array = []
+var ports: Array = []
+var port_nodes: Dictionary = {}
+
+var world_time: float = 0.0
+var in_combat: bool = false
+var log_lines: Array = []
+var _spawn_t: float = 0.0
+var _day_t: float = 0.0
+var _rng := RandomNumberGenerator.new()
+var _crew_gen = null
+var _boarding = null
+var _boarding_target = null
+var _prompt: String = ""
+var _ground_log_t: float = -10.0
+var _omen_t: float = -100.0
+var _board_cd: float = 0.0
+var _near_port: Dictionary = {}
+var _chart_open: bool = false
+var _captured: bool = false
+var _director = null
+var _navy_brain = null
+var _price = null
+var _yard_m = null
+var _tavern_m = null
+var _gov_m = null
+var fate = null
+const FATE_PATH := "res://scripts/loop/fate.gd"
+var crew_screen = null
+var _crew_t: float = 0.0
+var _recent_loot: float = 0.0
+var _roster = RosterMod.new()
+var _treasure = Treasure.new()
+var _exped = Expedition.new()
+var wind = null
+const Cargo = preload("res://scripts/ship/cargo.gd")
+const WIND_PATH := "res://scripts/sea/wind.gd"
+var _last_heading: float = 0.0
+var _luff_log_t: float = -50.0
+var _wind_cache: Dictionary = {}
+var _wind_cache_t: float = -1.0
+
+# combat feedback (scripts/render/combat_fx.gd) + sinking wrecks
+var fx = null
+var beasts: Array = []            # sea monsters / sirens as real entities (see _beast_step)
+var _beast_mesh_cache: Dictionary = {}
+var _beast_mats: Dictionary = {}
+var _beast_cd: float = 0.0
+var _beast_log_t: float = -100.0
+var _beast_msg: String = ""
+var _prisoner = null
+var _contracts = null
+var fx_pool: Array = []
+var fx_views: Array = []          # [{p: Dictionary, node: MeshInstance3D}]
+var sinkers: Array = []           # [{node, t, ttl, pos, heading, draft, spin}]
+var _fx_smoke_cd: float = 0.0
+var _fx_shared: Dictionary = {}   # kind -> {mesh, material} built once
+var _light_rig: Dictionary = {}
+var _events = null                # region events (scripts/events/region_events.gd)
+var _event_t: float = 0.0         # game minutes since the last roll
+const EVENT_ROLL_MINUTES := 95.0  # one roll per ~1.6 game hours of sailing
+## Dismasting (contract round 3): below this much rig the mast is over the side — half
+## the drive, half the helm, and the canvas lies across the deck in the renderer.
+const DISMAST_SAIL := 0.15
+const DISMAST_FACTOR := 0.5
+const DISMAST_TILT := 1.05
+var _dismast_log_t: float = -100.0
+
+func _ready() -> void:
+	_rng.seed = 20261231
+	_crew_gen = CrewGenScript.new(Game.seed_value)
+	_director = DirectorAI.new(Game.seed_value)
+	_navy_brain = NavyAI.new(Game.seed_value)
+	_price = MarketMod.Price.new(DB.section("goods"), Game.seed_value)
+	_yard_m = YardMod.Yard.new(DB.section("ships"), DB.section("upgrades"), DB.section("items"))
+	_tavern_m = TavernMod.Tavern.new(DB.section("crew_archetypes"), CrewGenScript, Game.seed_value)
+	_gov_m = GovMod.Governor.new(DB.section("navy_tiers"), Game.seed_value)
+	if ResourceLoader.exists(FATE_PATH):
+		fate = load(FATE_PATH).new()
+	if ResourceLoader.exists(WIND_PATH):
+		var WS = load(WIND_PATH)
+		wind = WS.new(Game.seed_value)
+		if wind.has_method("set_land_probe"):
+			wind.set_land_probe(func(pt: Vector2) -> bool:
+				return world != null and world.is_land(pt.x, pt.y))
+		if wind.has_method("set_region_namer") and world != null and world.has_method("region"):
+			wind.set_region_namer(Callable(world, "region"))
+	_setup_env()
+	fx = CombatFX.new(Game.seed_value)
+	_fx_shared.clear()
+	_prisoner = Prisoner.new(Game.seed_value)
+	_contracts = Contracts.new(Game.seed_value)
+	_events = RegionEventsMod.new()
+	var WG = load("res://scripts/world/world_gen.gd")
+	if WG != null:
+		world = WG.new(Game.seed_value)
+	cam_rig = CameraRig.new()
+	add_child(cam_rig)
+	water = WaterBody.new()
+	add_child(water)
+	water.setup(world)
+	terrain = TerrainChunks.new()
+	add_child(terrain)
+	terrain.setup(world)
+	wake = WakeTrail.new()
+	add_child(wake)
+	hud = HUD.new()
+	hud.main = self
+	add_child(hud)
+	crew_screen = load("res://scripts/ui/crew_screen.gd").new()
+	add_child(crew_screen)
+	crew_screen.close()
+	chart = Chart.new()
+	chart.main = self
+	add_child(chart)
+	crew_mat = CrewFigure.figure_material()
+	_boot_player()
+	if world != null:
+		ports = world.ports()
+	_sync_ports()
+
+func _setup_env() -> void:
+	var rig: Dictionary = Lighting.build("golden_hour")
+	var we := WorldEnvironment.new()
+	we.environment = rig["environment"]
+	we.name = "Rig"
+	add_child(we)
+	var sun: DirectionalLight3D = rig["sun"]
+	sun.name = "Sun"
+	add_child(sun)
+	_light_rig = rig
+
+# ------------------------------------------------------------------ player
+
+func _boot_player() -> void:
+	var crew: Array = Game.player.get("crew", [])
+	if crew.is_empty():
+		for i in 3:
+			crew.append(_crew_gen.make(_rng, "deckhand", {"gender": "m" if i != 1 else "f"}))
+		Game.player["crew"] = crew
+	shipdef = _ship_def("skiff")
+	sim = ShipSim.new(Game.seed_value)
+	sim.setup(shipdef, "Black Wake", crew)
+	var gun_ids := _guns_for(shipdef)
+	if not gun_ids.is_empty():
+		sim.equip_cannons(gun_ids)
+	sim.ship.pos = world.spawn_point() if world != null else Vector2.ZERO
+	sim.ship.heading = 0.0
+	sim.ship.sail_open = 0.0
+	sim.ship["cargo_cap"] = int(shipdef.get("cargo", 8))
+	Game.player["ship"] = sim.ship
+	_spawn_player_visual()
+
+func _guns_for(def: Dictionary) -> Array:
+	var out: Array = []
+	var cal: int = int(def.get("cannon_max", 4))
+	var slots: int = int(def.get("cannon_slots", 1))
+	var cand: Array = [4, 6, 12, 18, 24, 32]
+	var pick: int = 4
+	for c in cand:
+		if c <= cal:
+			pick = c
+	var cd: Dictionary = DB.cannon("cannon_%d_round" % pick)
+	if cd.is_empty():
+		return out
+	for i in slots:
+		out.append(cd.duplicate(true))
+	return out
+
+func _ship_def(id: String) -> Dictionary:
+	var d: Dictionary = DB.ship(id)
+	if not d.is_empty():
+		return d
+	return {"id": "skiff", "name": "Fishing Skiff", "hull": 60.0, "crew_max": 4, "crew_min": 1,
+		"cargo": 8, "speed": 5.0, "turn": 1.6, "cannon_slots": 1, "cannon_max": 4,
+		"size": {"length": 6.5, "beam": 2.4, "masts": 1}, "tier": 0}
+
+func _spawn_player_visual() -> void:
+	var size: Dictionary = shipdef.get("size", {"length": 6.5, "beam": 2.4, "masts": 1})
+	var guns: int = maxi(1, int(shipdef.get("cannon_slots", 1)))
+	var built: Dictionary = ShipMesh.build(float(size.get("length", 6.5)), float(size.get("beam", 2.4)), int(size.get("masts", 1)), {
+		"class": String(shipdef.get("id", "skiff")),
+		"cannons": guns,
+		"flag_colour": "#b8322a",
+		"sail_hp": 1.0,
+	})
+	var n := Node3D.new()
+	n.name = "PlayerShip"
+	var hull := MeshInstance3D.new()
+	hull.mesh = built["hull"]
+	hull.material_override = ShipMesh.hull_material(true)
+	n.add_child(hull)
+	var sails := MeshInstance3D.new()
+	sails.name = "Sails"
+	sails.mesh = built["sails"]
+	sails.material_override = ShipMesh.sail_material()
+	n.add_child(sails)
+	if built.has("flag") and built["flag"] != null:
+		var flag := MeshInstance3D.new()
+		flag.name = "Flag"
+		flag.mesh = built["flag"]
+		flag.material_override = ShipMesh.sail_material()
+		n.add_child(flag)
+	crew_root = Node3D.new()
+	crew_root.name = "Crew"
+	n.add_child(crew_root)
+	# Map-zoom marker: at dist 250 a 6.5 m hull projects to 12 x 53 px, which is a
+	# brown dot on a navy sea. A thin gold ring under the hull keeps the player
+	# findable from the chart distances; it fades out as the camera comes in close
+	# (see _process). The dark outline underneath is not decoration: over a sand
+	# beach or pale shallows the gold ring alone vanishes into the background.
+	var marker := Node3D.new()
+	marker.name = "Marker"
+	# 2.2 m up: a wave crest tops out at 1.6 m, and a marker at 0.22 m lost segments
+	# to every swell that passed under it (the ring read as broken).
+	marker.position = Vector3(0.0, 2.2, 0.0)
+	var half_l: float = float(size.get("length", 6.5)) * 0.5
+	for spec in [
+		{"name": "Outline", "inner": 1.16, "outer": 1.50, "col": Color(0.03, 0.05, 0.06)},
+		{"name": "Ring", "inner": 1.24, "outer": 1.40, "col": Color(0.98, 0.84, 0.42)},
+	]:
+		var mi := MeshInstance3D.new()
+		mi.name = String(spec["name"])
+		var ring := TorusMesh.new()
+		ring.inner_radius = half_l * float(spec["inner"])
+		ring.outer_radius = half_l * float(spec["outer"])
+		ring.rings = 40
+		ring.ring_segments = 4
+		mi.mesh = ring
+		var mmat := StandardMaterial3D.new()
+		mmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		mmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		mmat.cull_mode = BaseMaterial3D.CULL_DISABLED
+		mmat.albedo_color = Color(spec["col"], 0.0)
+		mmat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+		mi.material_override = mmat
+		marker.add_child(mi)
+	# Heading arrow: a flat gold wedge outside the ring, pointing down the bow (+X is
+	# the hull's forward axis). At chart distances a 7.8 m hull is 12 px wide, so the
+	# only honest way to read the face of the ship is this wedge: it tells the player
+	# which way the boat is pointed without zooming in.
+	var bow := MeshInstance3D.new()
+	bow.name = "Bow"
+	var bverts := PackedVector3Array([
+		Vector3(7.6, 0.0, 0.0), Vector3(5.3, 0.0, 1.25), Vector3(5.3, 0.0, -1.25)
+	])
+	var barr: Array = []
+	barr.resize(Mesh.ARRAY_MAX)
+	barr[Mesh.ARRAY_VERTEX] = bverts
+	barr[Mesh.ARRAY_INDEX] = PackedInt32Array([0, 1, 2])
+	var bmesh := ArrayMesh.new()
+	bmesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, barr)
+	bow.mesh = bmesh
+	var bmat := StandardMaterial3D.new()
+	bmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	bmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	bmat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	bmat.albedo_color = Color(0.98, 0.84, 0.42, 0.0)
+	bmat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+	bow.material_override = bmat
+	marker.add_child(bow)
+	n.add_child(marker)
+	add_child(n)
+	sim.ship["built"] = built
+	sim.ship["node"] = n
+
+func _player_node() -> Node3D:
+	var n = sim.ship.get("node", null)
+	return n
+
+# ------------------------------------------------------------------ input
+
+func _unhandled_input(event: InputEvent) -> void:
+	if event is InputEventKey and event.pressed and not event.echo:
+		match event.keycode:
+			KEY_E:
+				on_dock_pressed()
+			KEY_ESCAPE:
+				if crew_screen != null and crew_screen.is_open():
+					crew_screen.close()
+				elif chart != null and chart.is_open():
+					chart.hide_chart()
+				elif hud != null and not hud.dialog.is_empty():
+					hud.set_dialog({})
+			KEY_M:
+				_toggle_chart()
+			KEY_C:
+				_toggle_crew()
+			KEY_F:
+				if _dig_ready():
+					_dig()
+			KEY_T:
+				_toggle_helm()
+			KEY_G:
+				if _is_chased():
+					_jettison(0.25)
+				else:
+					_offer_jettison()
+
+# ------------------------------------------------------------------ loop
+
+func _physics_process(delta: float) -> void:
+	if sim == null or sim.ship.is_empty():
+		return
+	world_time += delta
+	_drive_player(delta)
+	sim.step(delta)
+	_ai_step(delta)
+	_beast_step(delta)
+	_spawn_enemies(delta)
+	_update_projectiles(delta)
+	_update_sinkers(delta)
+	_fx_step(delta)
+	_gore_tick(delta)
+	_update_wrecks(delta)
+	_dock_logic()
+	_recover_corpse()
+	_tick_days(delta)
+	_heat_tick(delta)
+	if crew_screen != null and crew_screen.is_open():
+		_crew_t += delta
+		if _crew_t >= 0.75:
+			_crew_t = 0.0
+			crew_screen.refresh(Game.player.get("crew", []), sim.ship, _crew_state())
+	_sync_crew_figures()
+	_sync_towns()
+	_refresh_focus()
+	var node := _player_node()
+	if node != null and is_instance_valid(node):
+		node.position = Vector3(sim.ship.pos.x, sin(world_time * 1.6) * 0.09, sim.ship.pos.y)
+		node.rotation.y = PI * 0.5 - float(sim.ship.heading)
+		node.rotation.z = -clampf(float(sim.ship.speed) * 0.03, -0.18, 0.18)
+		var sails := node.get_node_or_null("Sails")
+		if sails != null:
+			var dismasted: bool = float(sim.ship.sail_hp) < DISMAST_SAIL
+			sails.visible = float(sim.ship.sail_hp) > 0.05
+			sails.scale = Vector3(1.0, clampf(float(sim.ship.sail_open), 0.15, 1.0), 1.0)
+			sails.rotation.z = DISMAST_TILT if dismasted else 0.0
+		var marker := node.get_node_or_null("Marker")
+		if marker != null:
+			var a: float = clampf((cam_rig.dist - 120.0) / 70.0, 0.0, 1.0)
+			marker.visible = a > 0.01
+			# Screen-constant ring: the torus keeps a >= 32 px radius at every zoom
+			# instead of shrinking to 22 px at the chart limit. Without this the ring
+			# itself turns into a hairline at dist 320.
+			var ring_node := marker.get_node_or_null("Ring")
+			if ring_node != null and ring_node.mesh is TorusMesh:
+				var inner: float = maxf(float((ring_node.mesh as TorusMesh).inner_radius), 0.01)
+				var vh: float = maxf(get_viewport().get_visible_rect().size.y, 1.0)
+				var focal: float = (vh * 0.5) / tan(deg_to_rad(cam_rig.cam.fov * 0.5))
+				var s: float = clampf(32.0 * cam_rig.dist / (inner * focal), 1.0, 2.4)
+				marker.scale = Vector3(s, 1.0, s)
+			for part in marker.get_children():
+				var pm = part.material_override
+				if pm == null:
+					continue
+				var col: Color = Color(0.03, 0.05, 0.06) if String(part.name) == "Outline" \
+					else Color(0.98, 0.84, 0.42)
+				pm.albedo_color = Color(col, a * (0.55 if String(part.name) == "Outline" else 0.92))
+	if float(sim.ship.hull) <= 0.0 and not _captured:
+		_capture_player()
+	_web_publish(delta)
+
+# ------------------------------------------------------------------ web test bridge
+
+## Publishes a compact snapshot of the game state on `window.__pt` every 0.25 s when the
+## game runs as a web export, so the Playwright/CDP webtest can assert on real numbers
+## (position, speed, hull, gold, touch rectangles) instead of squinting at pixels.
+## Never touches anything on desktop builds: OS.has_feature("web") is false there.
+var _web_t: float = 0.0
+var _web_on: bool = false
+
+func _web_publish(delta: float) -> void:
+	if not _web_on:
+		if not OS.has_feature("web"):
+			return
+		_web_on = true
+	_web_t -= delta
+	if _web_t > 0.0:
+		return
+	_web_t = 0.25
+	var s: Dictionary = sim.ship
+	var sp: Vector2 = s.get("pos", Vector2.ZERO)
+	var vp: Vector2 = get_viewport().get_visible_rect().size
+	var ws: Vector2 = DisplayServer.window_get_size()
+	var jv: Vector2 = hud.joy_vec if hud != null else Vector2.ZERO
+	var st: Dictionary = hud_state()
+	var d: Dictionary = {
+		"booted": true,
+		"t": float(world_time),
+		"fps": float(Engine.get_frames_per_second()),
+		"viewport": [vp.x, vp.y], "window": [ws.x, ws.y],
+		"pos": [sp.x, sp.y],
+		"heading": float(s.get("heading", 0.0)),
+		"speed": float(s.get("speed", 0.0)),
+		"sail_open": float(s.get("sail_open", 1.0)),
+		"sail_hp": float(s.get("sail_hp", 1.0)),
+		"hull": float(s.get("hull", 0.0)), "hull_max": float(s.get("hull_max", 0.0)),
+		"water": float(s.get("water", 0.0)),
+		"gold": float(Game.player.get("gold", 0.0)),
+		"renown": int(Game.player.get("renown", 0)),
+		"crew": int(st.get("crew", 0)), "crew_max": int(st.get("crew_max", 0)),
+		"day": int(Game.day), "clock": String(st.get("clock", "")),
+		"region": String(st.get("region", "")),
+		"point": String(st.get("point", "")),
+		"captured": _captured,
+		"dialog": not String(st.get("prompt", "")).is_empty(),
+		"prompt": String(st.get("prompt", "")),
+		"joy": [jv.x, jv.y],
+		"dist": float(cam_rig.dist) if cam_rig != null else 0.0,
+		"enemies": enemies.size(), "beasts": beasts.size(),
+		"chart": chart != null and chart.is_open(),
+		"crew_screen": crew_screen != null and crew_screen.is_open(),
+		"dialog_open": hud != null and not hud.dialog.is_empty(),
+		"rects": hud.touch_rects() if hud != null else {},
+		"log": String((log_lines as Array)[0]) if (log_lines as Array).size() > 0 else "",
+	}
+	JavaScriptBridge.eval("window.__pt = " + JSON.stringify(d) + ";", true)
+
+func _drive_player(delta: float) -> void:
+	var joy: Vector2 = hud.joy_vec
+	var throttle: float = -joy.y
+	var turn_in: float = joy.x
+	var spd: float = float(shipdef.get("speed", 5.0)) * float(Game.player.get("speed_mult", 1.0))
+	# dismasted: half the drive and half the helm until the rig is repaired
+	var dismast: float = DISMAST_FACTOR if float(sim.ship.get("sail_hp", 1.0)) < DISMAST_SAIL else 1.0
+	if dismast < 1.0 and world_time - _dismast_log_t > 14.0:
+		_dismast_log_t = world_time
+		_add_log("Dismasted — the rig is over the side", Color(0.9, 0.55, 0.35))
+	spd *= dismast
+	sim.ship.sail_open = clampf(throttle, 0.0, 1.0)
+	var hdg: float = float(sim.ship.heading)
+	var wf: Dictionary = _wind_field()
+	var force: float = 1.0
+	var pos_name: String = "running"
+	if wind != null:
+		var wdir: Vector2 = wf.get("dir", Vector2(1, 0))
+		pos_name = String(wind.point_of_sail(wdir, hdg))
+		force = float(wind.speed_factor(float(wf.get("speed", 8.0)), pos_name, 1.0))
+		if absf(angle_difference(hdg, _last_heading)) > 0.02 and absf(float(sim.ship.speed)) > 0.4:
+			var tc: float = wind.tack_cost(_last_heading, hdg, wdir)
+			if tc > 0.0:
+				sim.ship.speed = maxf(0.0, float(sim.ship.speed) - tc)
+				if world_time - _luff_log_t > 20.0:
+					_luff_log_t = world_time
+					_add_log("Sails luff as she comes about", Color(0.85, 0.8, 0.6))
+	_last_heading = hdg
+	sim.ship.speed = move_toward(float(sim.ship.speed), throttle * spd * force * Cargo.speed_factor(sim.ship.cargo, int(sim.ship.get("cargo_cap", 8))), spd * 0.55 * delta)
+	var frac: float = clampf(absf(float(sim.ship.speed)) / maxf(spd, 0.1), 0.0, 1.0)
+	if absf(float(sim.ship.speed)) > 0.05:
+		sim.ship.heading = float(sim.ship.heading) + turn_in * float(shipdef.get("turn", 1.2)) * float(Game.player.get("turn_mult", 1.0)) * dismast * delta * (0.25 + 0.75 * frac)
+	if bool(Game.player.get("course_on", false)):
+		var course: float = float(Game.player.get("course", sim.ship.heading))
+		course = wrapf(course + turn_in * 0.55 * delta, -PI, PI)
+		Game.player["course"] = course
+		var err: float = wrapf(course - float(sim.ship.heading), -PI, PI)
+		sim.ship.heading = float(sim.ship.heading) + clampf(err * 2.2, -1.0, 1.0) * float(shipdef.get("turn", 1.2)) * delta * (0.25 + 0.75 * frac)
+	var dir := Vector2(sin(float(sim.ship.heading)), -cos(float(sim.ship.heading)))
+	var next: Vector2 = sim.ship.pos + dir * float(sim.ship.speed) * delta
+	if world != null and world.is_land(next.x, next.y):
+		sim.ship.speed = -float(sim.ship.speed) * 0.2
+		sim.apply_hit(1.2, "round", next, {"leak_chance": 0.0})
+		if world_time - _ground_log_t > 2.5:
+			_ground_log_t = world_time
+			_add_log("Grounding — hull scraped", Color(0.9, 0.5, 0.3))
+		# slide along the coast instead of stopping dead
+		var slide_a: Vector2 = sim.ship.pos + Vector2(-dir.y, dir.x) * float(sim.ship.speed) * delta
+		var slide_b: Vector2 = sim.ship.pos - Vector2(-dir.y, dir.x) * float(sim.ship.speed) * delta
+		if not world.is_land(slide_a.x, slide_a.y):
+			next = slide_a
+		elif not world.is_land(slide_b.x, slide_b.y):
+			next = slide_b
+		else:
+			next = sim.ship.pos
+	sim.ship.pos = next
+	if wind != null:
+		var cur: Vector2 = wind.current(sim.ship.pos, Game.day)
+		var wdir2: Vector2 = wf.get("dir", Vector2(1, 0))
+		var lw: float = deg_to_rad(wind.leeway_angle(hdg, wdir2, absf(float(sim.ship.speed))))
+		var drift: Vector2 = wdir2 * sin(lw) * absf(float(sim.ship.speed))
+		var cand: Vector2 = sim.ship.pos + (cur + drift) * delta
+		if world == null or not world.is_land(cand.x, cand.y):
+			sim.ship.pos = cand
+		Game.player["wind_speed"] = float(wf.get("speed", 0.0))
+		Game.player["point_of_sail"] = pos_name
+		Game.player["drift"] = (cur + drift).length()
+	wake.push(sim.ship.pos - dir * 3.5, absf(float(sim.ship.speed)))
+	wake.tick(delta)
+	if hud.fire_flags.get("pump", false):
+		sim.pump_bilge(0, delta)
+	if hud.fire_flags.get("port", false):
+		_fire_side("port")
+	if hud.fire_flags.get("stbd", false):
+		_fire_side("starboard")
+	if hud.fire_flags.get("board", false) and _boarding == null and _board_cd <= 0.0:
+		_board_cd = 1.2
+		hud.fire_flags["board"] = false
+		_try_board()
+	_board_cd = maxf(0.0, _board_cd - delta)
+
+# ------------------------------------------------------------------ combat
+
+func _fire_side(side: String) -> void:
+	var idx_list: Array = []
+	for i in sim.ship.cannons.size():
+		var c: Dictionary = sim.ship.cannons[i]
+		if String(c["side"]) == side and float(c["cooldown"]) <= 0.0 and bool(c["loaded"]):
+			idx_list.append(i)
+	if idx_list.is_empty():
+		_add_log("Gun crews reloading", Color(0.7, 0.7, 0.6))
+		return
+	var target = _best_target()
+	for i in idx_list:
+		var dist: float = 120.0
+		var dir_deg: float = rad_to_deg(float(sim.ship.heading)) + (90.0 if side == "port" else -90.0)
+		if target != null:
+			var tp: Vector2 = target.sim.ship.pos
+			var to_t: Vector2 = tp - sim.ship.pos
+			dist = to_t.length()
+			dir_deg = rad_to_deg(atan2(to_t.x, -to_t.y))
+		var res: Dictionary = sim.fire(i, dir_deg, dist)
+		if not bool(res.get("ok", false)):
+			continue
+		_spawn_tracer(sim.ship.pos, float(res.get("dir_deg", dir_deg)), float(res.get("speed", 90.0)), target)
+		_muzzle_fx(sim.ship.pos, float(res.get("dir_deg", dir_deg)))
+		if target != null:
+			var chance: float = clampf(1.15 - dist / 320.0, 0.18, 0.92)
+			if _rng.randf() < chance:
+				var opts: Dictionary = {
+					"sail_damage": float(res.get("sail_damage", 0.0)),
+					"crew_damage": float(res.get("crew_damage", 0.0)),
+					"splash": float(res.get("splash", 0.0)),
+					"fire_time": float(res.get("fire_time", 12.0)),
+					"leak_chance": 0.55,
+				}
+				target.sim.apply_hit(float(res.get("damage", 8.0)), String(res.get("kind", "round")), target.sim.ship.pos, opts)
+				_hit_fx(target.sim.ship.pos, String(res.get("kind", "round")))
+			elif _rng.randf() < 0.45:
+				_splash(target.sim.ship.pos + Vector2(_rng.randf_range(-18, 18), _rng.randf_range(-18, 18)))
+	if target == null:
+		# no hull in range: the shot goes at whatever is breaking the water
+		_hit_beast(sim.ship.pos, rad_to_deg(float(sim.ship.heading)) + (90.0 if side == "port" else -90.0), idx_list.size())
+	cam_rig.add_shake(0.55)
+	_add_log("Port guns fired" if side == "port" else "Starboard guns fired", Color(0.9, 0.85, 0.7))
+
+func _best_target():
+	var best = null
+	var best_d: float = 260.0
+	for e in enemies:
+		if bool(e.get("dead", false)):
+			continue
+		var d: float = sim.ship.pos.distance_to(e.sim.ship.pos)
+		if d < best_d:
+			best_d = d
+			best = e
+	return best
+
+func _spawn_tracer(from: Vector2, dir_deg: float, speed: float, target) -> void:
+	var mi := MeshInstance3D.new()
+	var sm := SphereMesh.new()
+	sm.radius = 0.32
+	sm.height = 0.64
+	sm.radial_segments = 5
+	sm.rings = 2
+	mi.mesh = sm
+	var mat := StandardMaterial3D.new()
+	mat.albedo_color = Color(0.09, 0.08, 0.07)
+	mat.emission_enabled = true
+	mat.emission = Color(1.0, 0.55, 0.18)
+	mat.emission_energy_multiplier = 1.6
+	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	mi.material_override = mat
+	mi.position = Vector3(from.x, 3.0, from.y)
+	add_child(mi)
+	var dir := Vector2(sin(deg_to_rad(dir_deg)), -cos(deg_to_rad(dir_deg)))
+	var travel: float = 240.0
+	if target != null:
+		travel = from.distance_to(target.sim.ship.pos)
+	projectiles.append({"node": mi, "pos": from, "dir": dir, "speed": speed, "t": 0.0, "range": maxf(30.0, travel + 20.0)})
+
+func _update_projectiles(delta: float) -> void:
+	var i: int = projectiles.size() - 1
+	while i >= 0:
+		var p: Dictionary = projectiles[i]
+		var step: float = float(p["speed"]) * delta
+		p["t"] = float(p["t"]) + step
+		p["pos"] = p["pos"] + p["dir"] * step
+		var u: float = clampf(float(p.t) / maxf(float(p.range), 1.0), 0.0, 1.0)
+		p.node.position = Vector3(p.pos.x, 3.0 - 2.2 * u * u, p.pos.y)
+		if float(p.t) >= float(p.range):
+			_splash(p.pos)
+			p.node.queue_free()
+			projectiles.remove_at(i)
+		i -= 1
+
+func _splash(pos: Vector2) -> void:
+	if fx != null:
+		fx.splash(fx_pool, pos)
+		_fx_grow_views()
+
+## Black powder smoke at the broadside, offset half a beam along the firing direction.
+func _muzzle_fx(at: Vector2, dir_deg: float, beam_half: float = -1.0) -> void:
+	if fx == null:
+		return
+	var d := Vector2(sin(deg_to_rad(dir_deg)), -cos(deg_to_rad(dir_deg)))
+	var bh: float = beam_half
+	if bh <= 0.0:
+		var size: Dictionary = shipdef.get("size", {}) if shipdef != null else {}
+		bh = float(size.get("beam", 3.0)) * 0.5
+	fx.muzzle(fx_pool, at + d * bh, dir_deg, 1.0)
+
+func _hit_fx(pos: Vector2, kind: String = "round") -> void:
+	if fx != null:
+		fx.impact(fx_pool, pos, kind)
+		_fx_grow_views()
+	if kind == "grape":
+		_spawn_gore(pos, "blood")
+
+# ------------------------------------------------------------------ gore (contract round 3)
+## Blood slicks on the water and bodies that go over the side (scripts: none — a handful of
+## quads and a small box, so it costs nothing). A slick lasts 30 s and there are at most 24
+## of them; a body floats 20 s, then sinks. Both are world-space on the water: the ships are
+## drawn in a 3D scene and the contract's "per-ship decal" would need a dynamic child mesh
+## per hull, which is the same picture for ten times the bookkeeping.
+var gore: Array = []              # [{node, t, ttl, kind}]
+var _gore_blood_mesh: Mesh = null
+var _gore_body_mesh: Mesh = null
+var _gore_blood_mat: StandardMaterial3D = null
+var _gore_body_mat: StandardMaterial3D = null
+var _bodies_seen: Dictionary = {}
+const GORE_MAX_BLOOD := 24
+const GORE_BLOOD_TTL := 30.0
+const GORE_BODY_TTL := 20.0
+const GORE_MAX_BODIES := 12
+
+func _gore_meshes() -> void:
+	if _gore_blood_mesh == null:
+		# a flattened disc, not a quad: a rectangle reads as a taped-on card from above
+		var q := SphereMesh.new()
+		q.radius = 1.0
+		q.height = 0.08
+		q.radial_segments = 18
+		q.rings = 4
+		_gore_blood_mesh = q
+		_gore_blood_mat = StandardMaterial3D.new()
+		_gore_blood_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		_gore_blood_mat.albedo_color = Color(0.34, 0.03, 0.03, 0.92)
+		_gore_blood_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		_gore_blood_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	if _gore_body_mesh == null:
+		var b := BoxMesh.new()
+		b.size = Vector3(0.55, 0.32, 1.75)
+		_gore_body_mesh = b
+		_gore_body_mat = StandardMaterial3D.new()
+		_gore_body_mat.albedo_color = Color(0.55, 0.36, 0.28)
+		_gore_body_mat.roughness = 0.9
+
+func _spawn_gore(pos: Vector2, kind: String) -> void:
+	_gore_meshes()
+	var n := 0
+	var oldest: int = -1
+	for i in gore.size():
+		if String(gore[i]["kind"]) == kind:
+			n += 1
+			if oldest < 0:
+				oldest = i
+	var cap: int = GORE_MAX_BLOOD if kind == "blood" else GORE_MAX_BODIES
+	if n >= cap and oldest >= 0:
+		var dead = gore[oldest].get("node", null)
+		if dead != null and is_instance_valid(dead):
+			dead.queue_free()
+		gore.remove_at(oldest)
+	var mi := MeshInstance3D.new()
+	mi.mesh = _gore_blood_mesh if kind == "blood" else _gore_body_mesh
+	mi.material_override = _gore_blood_mat if kind == "blood" else _gore_body_mat
+	var jx: float = _rng.randf_range(-1.6, 1.6)
+	var jz: float = _rng.randf_range(-1.6, 1.6)
+	# a little above mean sea level: the swell runs about a metre either way, so a slick at
+	# y = 0 would be under the crests half the time
+	var y: float = 0.6 + _rng.randf_range(0.0, 0.09) if kind == "blood" else 0.5
+	mi.position = Vector3(pos.x + jx, y, pos.y + jz)
+	mi.rotation.y = _rng.randf_range(0.0, TAU)
+	# each slick its own size and oval: twenty-four identical discs read as a texture bug
+	var sx: float = _rng.randf_range(2.2, 4.4) if kind == "blood" else 1.0
+	var sz: float = _rng.randf_range(1.5, 3.0) if kind == "blood" else 1.0
+	mi.scale = Vector3(sx, 1.0, sz)
+	add_child(mi)
+	gore.append({"node": mi, "t": 0.0, "ttl": GORE_BLOOD_TTL if kind == "blood" else GORE_BODY_TTL,
+		"kind": kind, "sx": sx, "sz": sz})
+
+func _gore_tick(delta: float) -> void:
+	# a man whose health has run out goes over the side exactly once
+	for c in Game.player.get("crew", []):
+		if not (c is Dictionary):
+			continue
+		var cid: String = String((c as Dictionary).get("id", (c as Dictionary).get("name", "?")))
+		var hp: float = float((c as Dictionary).get("health", 1.0))
+		if hp <= 0.0 and not _bodies_seen.has(cid):
+			_bodies_seen[cid] = true
+			if sim != null:
+				_spawn_gore(sim.ship.pos, "body")
+			_add_log("%s goes over the side" % String((c as Dictionary).get("name", "A hand")), Color(0.85, 0.4, 0.35))
+		elif hp > 0.0 and _bodies_seen.has(cid):
+			_bodies_seen.erase(cid)
+	for i in range(gore.size() - 1, -1, -1):
+		var g: Dictionary = gore[i]
+		g["t"] = float(g["t"]) + delta
+		var node = g.get("node", null)
+		var t: float = float(g["t"])
+		var ttl: float = float(g["ttl"])
+		if t >= ttl:
+			if node != null and is_instance_valid(node):
+				node.queue_free()
+			gore.remove_at(i)
+			continue
+		if node != null and is_instance_valid(node):
+			var fade: float = clampf((ttl - t) / (ttl * 0.25), 0.0, 1.0)
+			node.scale = Vector3(float(g.get("sx", 1.0)) * fade, 1.0, float(g.get("sz", 1.0)) * fade)
+			if String(g["kind"]) == "body":
+				node.position.y = 0.5 - 0.05 * maxf(0.0, t - ttl * 0.7)
+
+## One shared mesh+material per particle kind; alpha rides on node.transparency.
+func _fx_kind(kind: String) -> Dictionary:
+	if _fx_shared.has(kind):
+		return _fx_shared[kind]
+	var mesh: Mesh
+	var mat := StandardMaterial3D.new()
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.vertex_color_use_as_albedo = false
+	var billboard := false
+	match kind:
+		"smoke":
+			var s := SphereMesh.new()
+			# 1.7 m across: black-powder smoke has to read at 120 m, where a 1 m
+			# puff is about eight pixels on the target display
+			s.radius = 0.85
+			s.height = 1.7
+			s.radial_segments = 6
+			s.rings = 3
+			mesh = s
+			# pale, sunlit grey — near-black smoke disappears against dark water
+			mat.albedo_color = Color(0.68, 0.66, 0.62)
+			mat.emission_enabled = true
+			mat.emission = Color(0.42, 0.40, 0.37)
+			mat.emission_energy_multiplier = 0.35
+			mat.roughness = 1.0
+			mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			billboard = true
+		"bubble":
+			var b := SphereMesh.new()
+			b.radius = 0.5
+			b.height = 1.0
+			b.radial_segments = 5
+			b.rings = 2
+			mesh = b
+			mat.albedo_color = Color(0.72, 0.86, 0.88)
+			mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			billboard = true
+		"spray":
+			# spray arcs up to ~2 m above the waterline (combat_fx._height). As a bare
+			# quad, flat or billboarded, it rendered as a hard-edged white square at
+			# close range; a generated radial-falloff texture turns the card into a
+			# soft round puff.
+			var q := QuadMesh.new()
+			q.size = Vector2(1.0, 1.0)
+			mesh = q
+			mat.albedo_texture = _fx_soft_texture()
+			mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+			mat.albedo_color = Color(0.94, 0.98, 1.0)
+			mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			billboard = true
+		"foam":
+			# A flat QuadMesh read as a white square from close up (dist <= 80): the foam
+			# is now a thin annulus lying on the water plane (XZ, y = 0), so the hole in
+			# the middle shows the sea and the ring scales uniformly with the particle.
+			mesh = CombatFX.foam_ring(0.24, 0.5, 28)
+			mat.albedo_color = Color(0.86, 0.94, 0.95)
+			mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			mat.billboard_mode = BaseMaterial3D.BILLBOARD_DISABLED
+		"spark", "ember":
+			var e := SphereMesh.new()
+			e.radius = 0.5
+			e.height = 1.0
+			e.radial_segments = 4
+			e.rings = 2
+			mesh = e
+			mat.albedo_color = Color(1.0, 0.62, 0.22) if kind == "spark" else Color(1.0, 0.38, 0.10)
+			mat.emission_enabled = true
+			mat.emission = mat.albedo_color
+			mat.emission_energy_multiplier = 2.2
+			mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			billboard = true
+		"splinter", "blood":
+			var bx := BoxMesh.new()
+			bx.size = Vector3(1.0, 0.16, 0.16)
+			mesh = bx
+			mat.albedo_color = Color(0.34, 0.22, 0.12) if kind == "splinter" else Color(0.35, 0.05, 0.04)
+			mat.roughness = 0.95
+			billboard = true
+		_:
+			var d := SphereMesh.new()
+			d.radius = 0.5
+			d.height = 1.0
+			d.radial_segments = 4
+			d.rings = 2
+			mesh = d
+			mat.albedo_color = Color(0.6, 0.6, 0.6)
+			billboard = true
+	if billboard:
+		mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+		mat.billboard_keep_scale = true
+	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	var rec := {"mesh": mesh, "mat": mat, "flat": false}
+	_fx_shared[kind] = rec
+	return rec
+
+## Radial-falloff white blob, generated once: the spray card's texture. A bare QuadMesh
+## has no alpha ramp, so it drew as a hard-edged white square at close range.
+var _fx_soft_tex: Texture2D = null
+
+func _fx_soft_texture() -> Texture2D:
+	if _fx_soft_tex != null:
+		return _fx_soft_tex
+	var n: int = 64
+	var img := Image.create_empty(n, n, false, Image.FORMAT_RGBA8)
+	var c: float = float(n - 1) * 0.5
+	for y in n:
+		for x in n:
+			var d: float = Vector2(float(x) - c, float(y) - c).length() / c
+			var a: float = clampf(1.0 - d, 0.0, 1.0)
+			img.set_pixel(x, y, Color(1.0, 1.0, 1.0, a * a))
+	_fx_soft_tex = ImageTexture.create_from_image(img)
+	return _fx_soft_tex
+
+func _fx_make_node(p: Dictionary) -> MeshInstance3D:
+	var kind: String = String(p.get("kind", "smoke"))
+	var rec: Dictionary = _fx_kind(kind)
+	var mi := MeshInstance3D.new()
+	mi.mesh = rec["mesh"]
+	mi.material_override = rec["mat"]
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	if bool(rec["flat"]):
+		mi.rotation_degrees = Vector3(-90, 0, 0)
+	add_child(mi)
+	return mi
+
+## Attach views for every pool particle that has none yet (new spawns sit at the tail).
+func _fx_grow_views() -> void:
+	while fx_views.size() < fx_pool.size():
+		var p: Dictionary = fx_pool[fx_views.size()]
+		fx_views.append({"p": p, "node": _fx_make_node(p)})
+
+func _fx_step(delta: float) -> void:
+	if fx == null:
+		return
+	fx.update(fx_pool, delta)
+	# dead particles leave the pool first; free their views, oldest evictions as well
+	var i: int = fx_views.size() - 1
+	while i >= 0:
+		var v: Dictionary = fx_views[i]
+		var p: Dictionary = v["p"]
+		if float(p.get("t", 0.0)) >= float(p.get("life", 1.0)):
+			v["node"].queue_free()
+			fx_views.remove_at(i)
+		i -= 1
+	while fx_views.size() > fx_pool.size():
+		var v0: Dictionary = fx_views[0]
+		v0["node"].queue_free()
+		fx_views.remove_at(0)
+	_fx_grow_views()
+	for v in fx_views:
+		var p: Dictionary = v["p"]
+		var n: Node3D = v["node"]
+		if n == null or not is_instance_valid(n):
+			continue
+		var h: Dictionary = fx.hint(p)
+		n.position = h["pos3"]
+		var sc: float = float(h["size"])
+		# every kind now uses a mesh that is correct under uniform scale: foam is an XZ
+		# annulus on the water plane and spray is a camera-facing card, so neither needs
+		# the old flat-quad scale (sc, sc, 1.0). Spray keeps its spin as screen roll.
+		n.scale = Vector3(sc, sc, sc)
+		n.transparency = clampf(1.0 - float(h["alpha"]), 0.0, 1.0)
+		if bool(h["flat"]) and String(p.get("kind", "")) == "spray":
+			n.rotation_degrees.z = float(h["spin"]) * 0.5
+
+# ------------------------------------------------------------------ boarding / loot
+
+func _try_board() -> void:
+	var e = _closest_enemy(70.0)
+	if e == null:
+		_add_log("No ship within grappling range", Color(0.7, 0.7, 0.6))
+		return
+	_boarding_target = e
+	_boarding = Boarding.new(sim.crew_alive(), e.sim.crew_alive(), 1.0 + 0.1 * float(Game.player.get("renown", 0)) / 250.0)
+	_add_log("Boarding %s!" % String(e.name), Color(0.95, 0.7, 0.4))
+	in_combat = true
+
+func _boarding_step(delta: float) -> void:
+	if _boarding == null:
+		return
+	var res: Dictionary = _boarding.step(delta)
+	if not bool(res.get("active", true)):
+		var winner: String = String(res.get("winner", ""))
+		if winner == "attacker":
+			_plunder(_boarding_target)
+		else:
+			_add_log("Repulsed — the deck is ours no longer", Color(0.85, 0.35, 0.3))
+		_boarding = null
+		_boarding_target = null
+		in_combat = false
+
+func _plunder(e) -> void:
+	if e == null:
+		return
+	var loot_gold: float = round(float(e.sim.ship.hull_max) * _rng.randf_range(1.6, 3.4))
+	var split: Dictionary = {"to_stash": loot_gold * 0.65 * 0.25, "to_purse": loot_gold * 0.65 * 0.75}
+	if fate != null:
+		split = fate.stash_share(loot_gold * 0.65, 0.25)
+	Game.player["gold"] = float(Game.player.get("gold", 0.0)) + float(split.get("to_purse", 0.0))
+	Game.player["stash"] = float(Game.player.get("stash", 0.0)) + float(split.get("to_stash", 0.0))
+	_recent_loot = minf(500.0, _recent_loot + float(split.get("to_purse", 0.0)) * 0.6)
+	Game.player["renown"] = int(Game.player.get("renown", 0)) + 4
+	Game.player["wanted"] = clampf(float(Game.player.get("wanted", 0.0)) + 9.0, 0.0, 100.0)
+	var cargo: Dictionary = {}
+	var goods: Dictionary = DB.section("goods")
+	var ids: Array = goods.keys()
+	var cap: int = int(sim.ship.get("cargo_cap", 8))
+	var cg: Dictionary = sim.ship.cargo
+	if not ids.is_empty():
+		var gid: String = String(ids[_rng.randi_range(0, ids.size() - 1)])
+		var want: int = _rng.randi_range(2, 6)
+		var took: int = Cargo.add(cg, cap, gid, want)
+		cargo[gid] = took
+		if took < want:
+			if took == 0:
+				_add_log("Hold is full — you leave the %s on deck" % gid, Color(0.9, 0.6, 0.4))
+				_offer_jettison()
+			else:
+				_add_log("Hold full: only %d of %d %s stowed" % [took, want, gid], Color(0.9, 0.75, 0.45))
+	_add_log("Plundered %s: %d gold, %d stashed" % [String(e.name), int(split.get("to_purse", 0.0)), int(split.get("to_stash", 0.0))], Color(0.9, 0.8, 0.45))
+	_contract_plunder_step()
+	_take_prisoners(e)
+	_plunder_rep(String(e.get("kind", "merchant")))
+	e["dead"] = true
+	_release_ship_node(e)
+
+## Word of a plunder reaches every crown or neutral port within a day's sail; a pirate
+## haven never thinks less of you for it. The reputation table lives in rep.gd.
+func _plunder_rep(kind: String) -> void:
+	var d: float = RepMod.delta_plunder(kind)
+	if d == 0.0 or sim == null:
+		return
+	for p in ports:
+		if String(p.get("faction", "neutral")) == "pirate":
+			continue
+		if sim.ship.pos.distance_to(p["pos"]) > 900.0:
+			continue
+		RepMod.add(Game.player, String(p["id"]), d)
+
+func _release_ship_node(e) -> void:
+	var n = e.get("node", null)
+	if n != null and is_instance_valid(n):
+		# send her down over 8 s instead of blinking out of existence
+		sinkers.append({
+			"node": n,
+			"t": 0.0,
+			"ttl": 8.0,
+			"pos": n.position,
+			"heading": n.rotation.y,
+			"draft": float(e.get("draft", 1.6)),
+			"length": float(e.get("length", 12.0)),
+			"spin": (1.0 if _rng.randf() < 0.5 else -1.0) * _rng.randf_range(0.12, 0.34),
+			"pitch": _rng.randf_range(0.06, 0.16),
+			"fx_t": 0.0,
+		})
+		e["node"] = null
+
+func _update_sinkers(delta: float) -> void:
+	var i: int = sinkers.size() - 1
+	while i >= 0:
+		var s: Dictionary = sinkers[i]
+		s["t"] = float(s["t"]) + delta
+		var u: float = clampf(float(s["t"]) / float(s["ttl"]), 0.0, 1.0)
+		var ease: float = u * u
+		var n: Node3D = s["node"]
+		if n == null or not is_instance_valid(n):
+			sinkers.remove_at(i)
+			i -= 1
+			continue
+		var pos: Vector3 = s["pos"]
+		n.position = Vector3(pos.x, -float(s["draft"]) * ease - 0.4 * ease, pos.z)
+		n.rotation.y = float(s["heading"])
+		n.rotation.z = float(s["spin"]) * ease
+		n.rotation.x = float(s["pitch"]) * ease
+		var sails := n.get_node_or_null("Sails")
+		if sails != null:
+			sails.scale = Vector3(1.0, lerpf(1.0, 0.2, ease), 1.0)
+		# foam collar + bubbles for the whole descent
+		s["fx_t"] = float(s["fx_t"]) - delta
+		if float(s["fx_t"]) <= 0.0 and fx != null and u < 0.95:
+			s["fx_t"] = 0.22
+			var wp := Vector2(pos.x, pos.z)
+			fx.sinking(fx_pool, wp + Vector2(_rng.randf_range(-3, 3), _rng.randf_range(-3, 3)), float(s["heading"]))
+		if u >= 1.0:
+			if fx != null:
+				fx.disintegrate(fx_pool, Vector2(pos.x, pos.z), 0.0)
+			n.queue_free()
+			sinkers.remove_at(i)
+		i -= 1
+
+func _closest_enemy(max_d: float):
+	var best = null
+	var bd: float = max_d
+	for e in enemies:
+		if bool(e.get("dead", false)):
+			continue
+		var d: float = sim.ship.pos.distance_to(e.sim.ship.pos)
+		if d < bd:
+			bd = d
+			best = e
+	return best
+
+func _capture_player() -> void:
+	_captured = true
+	var death_pos: Vector2 = sim.ship.pos
+	var roll: Dictionary = {"escaped": false, "chance": 0.22, "survivors": 1, "reason": "The sea took the deck before the boat was clear."}
+	if fate != null:
+		roll = fate.escape_roll(sim.crew_alive(), true, _rng)
+	# the purse goes down with the ship; only the hidden reserve survives
+	var purse: float = float(Game.player.get("gold", 0.0))
+	Game.player["gold"] = 0.0
+	if fate != null:
+		Game.player["corpse"] = fate.corpse_marker(death_pos, purse, sim.ship.cargo, Game.day)
+	else:
+		Game.player["corpse"] = {"pos": death_pos, "gold": purse, "cargo": {}, "day": Game.day,
+			"stale_after": Game.day + 3.0, "label": "Sunken purse"}
+	if bool(roll.get("escaped", false)):
+		_adrift(int(roll.get("survivors", 1)), String(roll.get("reason", "")))
+		return
+	_capture_flow(String(roll.get("reason", "")))
+
+func _adrift(survivors: int, reason: String) -> void:
+	var alive: Array = []
+	for m in Game.player.get("crew", []):
+		if float((m as Dictionary).get("health", 1.0)) > 0.05:
+			alive.append(m)
+	if alive.size() > survivors:
+		alive.resize(survivors)
+	if alive.is_empty():
+		alive = [_crew_gen.make(_rng, "deckhand", {})]
+	Game.player["crew"] = alive
+	shipdef = _ship_def("fisher")
+	sim.setup(shipdef, "Stolen Fisher", alive)
+	if not _guns_for(shipdef).is_empty():
+		sim.equip_cannons(_guns_for(shipdef))
+	sim.ship["cargo_cap"] = int(shipdef.get("cargo", 8))
+	sim.ship.hull = 22.0
+	sim.ship.pos = _safe_point_near(sim.ship.pos, 90.0)
+	Game.player["ship"] = sim.ship
+	_spawn_player_visual()
+	Game.player["wanted"] = maxf(0.0, float(Game.player.get("wanted", 0.0)) - 20.0)
+	Game.player["renown"] = int(Game.player.get("renown", 0)) + 2
+	_captured = false
+	_add_log("The ship went down — you took the boat", Color(0.9, 0.6, 0.35))
+	hud.set_dialog({"title": "The boat is away",
+		"text": "%s  %d souls clamber in with you. The purse is still on the deck below, and somebody will be drinking your share before the tide turns." % [reason, alive.size()],
+		"options": [{"label": "Row", "cb": func(): hud.set_dialog({})}]})
+
+func _capture_flow(reason: String) -> void:
+	var stash: float = float(Game.player.get("stash", 0.0))
+	var out: Dictionary = {"fate": "gallows", "ransom": 0.0, "reason": reason}
+	if fate != null:
+		out = fate.capture_outcome(int(Game.player.get("renown", 0)), Game.player.get("crew", []), stash)
+	var fate_str: String = String(out.get("fate", "gallows"))
+	var ransom: float = float(out.get("ransom", 0.0))
+	if fate_str == "fled":
+		_restart_local("Your name opens a door in the Provost's house: they let you walk out with the shirt on your back and no ship at all")
+		Game.player["renown"] = int(int(Game.player.get("renown", 0)) * 0.85)
+		_add_log("Fled the yardarm on your name alone", Color(0.85, 0.8, 0.55))
+		return
+	if fate_str == "ransom" and stash >= ransom and ransom > 0.0:
+		hud.set_dialog({"title": "The yardarm waits",
+			"text": "They have your ship and your crew. The Provost will hang you at dawn unless somebody with a name speaks for you. Your hidden reserve buys exactly one conversation.",
+			"options": [
+				{"label": "Ransom  %dg" % int(ransom), "cb": func(): _pay_ransom(ransom)},
+				{"label": "Say nothing", "cb": func(): _gallows()},
+			]})
+	else:
+		_gallows()
+
+func _pay_ransom(cost: float) -> void:
+	Game.player["stash"] = maxf(0.0, float(Game.player.get("stash", 0.0)) - cost)
+	_restart_local("The Provost takes your money and your ship, and hands you back your life")
+
+func _gallows() -> void:
+	if fate != null:
+		var res: Dictionary = fate.restart_penalty(Game.player)
+		var p2: Dictionary = res.get("player", Game.player)
+		for k in p2.keys():
+			Game.player[k] = p2[k]
+	else:
+		Game.player["renown"] = int(int(Game.player.get("renown", 0)) * 0.5)
+		Game.player["gold"] = 0.0
+	_restart_local("They hang you from the yardarm and leave the rope swinging over the water")
+	_add_log("You died. The name survives.", Color(0.9, 0.3, 0.25))
+
+func _restart_local(why: String) -> void:
+	var crew: Array = []
+	for m in Game.player.get("crew", []):
+		if float((m as Dictionary).get("health", 1.0)) > 0.05:
+			crew.append(m)
+	if crew.is_empty():
+		crew = [_crew_gen.make(_rng, "deckhand", {})]
+	Game.player["crew"] = crew
+	shipdef = _ship_def("fisher")
+	sim.setup(shipdef, "Stolen Fisher", crew)
+	if not _guns_for(shipdef).is_empty():
+		sim.equip_cannons(_guns_for(shipdef))
+	sim.ship["cargo_cap"] = int(shipdef.get("cargo", 8))
+	sim.ship.hull = float(sim.ship.hull_max) * 0.6
+	var haven: Dictionary = _nearest_haven()
+	sim.ship.pos = haven.get("pos", world.spawn_point() if world != null else Vector2.ZERO)
+	sim.ship.pos = _safe_point_near(sim.ship.pos, 40.0)
+	Game.player["ship"] = sim.ship
+	Game.player["wanted"] = 0.0
+	_spawn_player_visual()
+	_captured = false
+	hud.set_dialog({"title": "A stolen hull",
+		"text": "%s  You wake up in a fishing village with a stolen boat, %d gold in a hidden place and a name that is a little less famous than it was." % [why, int(float(Game.player.get("stash", 0.0)))],
+		"options": [{"label": "Start again", "cb": func(): hud.set_dialog({})}]})
+
+func _nearest_haven() -> Dictionary:
+	var best: Dictionary = {}
+	var bd: float = 1e12
+	for p in ports:
+		var d: float = sim.ship.pos.distance_to(p["pos"])
+		if d < bd:
+			bd = d
+			best = p
+	return best
+
+func _safe_point_near(pos: Vector2, radius: float) -> Vector2:
+	for i in 16:
+		var ang: float = _rng.randf() * TAU
+		var r: float = _rng.randf_range(radius * 0.4, radius)
+		var p: Vector2 = pos + Vector2(cos(ang), sin(ang)) * r
+		if world == null or not world.is_land(p.x, p.y):
+			return p
+	return pos
+
+# ------------------------------------------------------------------ enemy AI
+
+func _ai_step(delta: float) -> void:
+	_boarding_step(delta)
+	var player_ship: Dictionary = sim.ship
+	for e in enemies:
+		if bool(e.get("dead", false)):
+			continue
+		var es: Dictionary = e.sim.ship
+		var d: float = player_ship.pos.distance_to(es.pos)
+		var throttle: float = 0.55
+		var turn: float = 0.0
+		var ai = e.get("ai", null)
+		if ai != null:
+			var ctx: Dictionary = {
+				"dt": delta, "self": es, "player": player_ship,
+				"player_renown": int(Game.player.get("renown", 0)),
+				"distance": d, "region": _region(), "state": e.get("ai_state", {}),
+				"player_hostile": true,
+			}
+			var act: Dictionary = ai.think(delta, ctx)
+			e["ai_state"] = ctx["state"]
+			throttle = clampf(float(act.get("throttle", 0.55)), 0.0, 1.0)
+			turn = clampf(float(act.get("turn", 0.0)), -1.0, 1.0)
+			var mode: String = String(act.get("mode", "wander"))
+			if mode == "flee" and absf(turn) < 0.05:
+				turn = _steer_towards(es, es.pos * 2.0 - player_ship.pos)
+			if bool(act.get("surrender", false)):
+				_plunder(e)
+				continue
+			if bool(act.get("fire", false)) and d < 240.0:
+				_enemy_fire(e)
+			if mode == "board" and _rng.randf() < 0.2 * delta:
+				sim.apply_hit(5.0, "round", player_ship.pos, {"leak_chance": 0.4})
+		_enemy_move(e, throttle, turn, delta)
+		if float(es.hull) <= 0.0:
+			e["dead"] = true
+			_release_ship_node(e)
+			_add_log("%s is a wreck" % String(e.name), Color(0.8, 0.6, 0.4))
+
+func _steer_towards(es: Dictionary, target: Vector2) -> float:
+	var to_t: Vector2 = target - es.pos
+	var want: float = atan2(to_t.x, -to_t.y)
+	var diff: float = wrapf(want - float(es.heading), -PI, PI)
+	return clampf(diff * 1.6, -1.0, 1.0)
+
+func _enemy_move(e, throttle: float, turn: float, delta: float) -> void:
+	var es: Dictionary = e.sim.ship
+	var dmult: float = DISMAST_FACTOR if float(es.get("sail_hp", 1.0)) < DISMAST_SAIL else 1.0
+	var def_speed: float = float(e.get("speed", 5.0)) * dmult
+	es.speed = move_toward(float(es.speed), throttle * def_speed, def_speed * 0.5 * delta)
+	if absf(float(es.speed)) > 0.05:
+		es.heading = float(es.heading) + turn * float(e.get("turn", 1.1)) * dmult * delta
+	var dir := Vector2(sin(float(es.heading)), -cos(float(es.heading)))
+	var next: Vector2 = es.pos + dir * float(es.speed) * delta
+	if world != null and world.is_land(next.x, next.y):
+		es.speed = 0.0
+		es.heading = float(es.heading) + 1.2 * delta
+		return
+	es.pos = next
+	var n = e.get("node", null)
+	if n != null and is_instance_valid(n):
+		n.position = Vector3(es.pos.x, 0.0, es.pos.y)
+		n.rotation.y = PI * 0.5 - float(es.heading)
+		var sails: Node = n.get_node_or_null("Sails")
+		if sails != null:
+			sails.visible = float(es.sail_hp) > 0.05
+			sails.scale = Vector3(1.0, clampf(float(es.sail_hp) * 0.7 + 0.3, 0.3, 1.0), 1.0)
+			sails.rotation.z = DISMAST_TILT if dmult < 1.0 else 0.0
+
+func _enemy_fire(e) -> void:
+	var es: Dictionary = e.sim.ship
+	var d: float = sim.ship.pos.distance_to(es.pos)
+	if d > 200.0:
+		return
+	var fired: int = 0
+	for i in es.cannons.size():
+		var c: Dictionary = es.cannons[i]
+		if float(c["cooldown"]) <= 0.0 and bool(c["loaded"]):
+			var to_p: Vector2 = sim.ship.pos - es.pos
+			var res: Dictionary = e.sim.fire(i, rad_to_deg(atan2(to_p.x, -to_p.y)), d)
+			if bool(res.get("ok", false)):
+				fired += 1
+	if fired == 0:
+		return
+	var edir: float = rad_to_deg(atan2(sim.ship.pos.x - es.pos.x, -(sim.ship.pos.y - es.pos.y)))
+	_spawn_tracer(es.pos, edir, 90.0, null)
+	var edef: Dictionary = DB.ship(String(e.get("def_id", "")))
+	var esize: Dictionary = edef.get("size", {})
+	_muzzle_fx(es.pos, edir, float(esize.get("beam", 4.0)) * 0.5)
+	if _rng.randf() < clampf(1.2 - d / 260.0, 0.15, 0.9):
+		sim.apply_hit(6.0, "round", sim.ship.pos, {"leak_chance": 0.5})
+		_hit_fx(sim.ship.pos, "round")
+
+# ------------------------------------------------------------------ beasts
+
+func _beast_count() -> int:
+	var n: int = 0
+	for b in beasts:
+		if b.get("node") != null and is_instance_valid(b["node"]):
+			n += 1
+	return n
+
+func _beast_model(mk: String) -> Dictionary:
+	if _beast_mesh_cache.has(mk):
+		return _beast_mesh_cache[mk]
+	var built: Dictionary = MonsterMesh.build(mk, Game.seed_value)
+	_beast_mesh_cache[mk] = built
+	return built
+
+func _beast_material(mk: String) -> StandardMaterial3D:
+	if _beast_mats.has(mk):
+		return _beast_mats[mk]
+	var m := StandardMaterial3D.new()
+	m.vertex_color_use_as_albedo = true
+	m.roughness = 0.82
+	m.metallic = 0.04
+	if mk == "siren":
+		m.rim_enabled = true
+		m.rim = 0.5
+		m.rim_tint = 0.6
+	else:
+		m.rim_enabled = true
+		m.rim = 0.22
+	_beast_mats[mk] = m
+	return m
+
+## Spawn a real sea beast: "monster" -> kraken, "siren" -> siren. One at a time.
+func _spawn_beast(kind: String, pos: Vector2) -> void:
+	var mk: String = "kraken" if kind == "monster" else "siren"
+	var built: Dictionary = _beast_model(mk)
+	var mat: StandardMaterial3D = _beast_material(mk)
+	var node := Node3D.new()
+	node.name = "Beast_" + mk
+	var body := MeshInstance3D.new()
+	body.mesh = built["body"]
+	body.material_override = mat
+	node.add_child(body)
+	var parts: Array = []
+	var pd_list: Array = built.get("parts", [])
+	for i in pd_list.size():
+		var pd: Dictionary = pd_list[i]
+		var pm := MeshInstance3D.new()
+		pm.mesh = pd["mesh"]
+		pm.material_override = mat
+		pm.position = pd.get("offset", Vector3.ZERO)
+		node.add_child(pm)
+		parts.append({"node": pm, "phase": float(pd.get("phase", 0.0)),
+			"amp": float(pd.get("amp", 0.2)), "speed": float(pd.get("speed", 1.0))})
+	node.position = Vector3(pos.x, 0.0, pos.y)
+	node.scale = Vector3(1.15, 1.5, 1.15) if mk == "kraken" else Vector3(1.1, 1.25, 1.1)
+	add_child(node)
+	var ai = MonsterAI.new(_rng.randi()) if mk == "kraken" else SirenAI.new(_rng.randi())
+	beasts.append({
+		"node": node, "parts": parts, "kind": mk, "pos": pos,
+		"heading": _rng.randf() * TAU, "speed": 0.0, "ai": ai, "state": {},
+		"radius": float(built.get("radius", 8.0)), "hits": 0, "t": 0.0,
+		"retreat_t": 0.0, "attack_cd": 0.0, "message": "", "wake_t": 0.0,
+	})
+	_beast_cd = 0.0
+	_beast_churn_start(mk, float(built.get("radius", 8.0)))
+	_add_log("The sea boils — something vast breaks the surface." if mk == "kraken" else "A wordless song curls over the water.", Color(0.66, 0.5, 0.85))
+	_beast_msg = "The sea boils — something vast breaks the surface." if mk == "kraken" else "A wordless song curls over the water."
+
+func _crew_charisma() -> float:
+	var crew: Array = Game.player.get("crew", [])
+	if crew.is_empty():
+		return 0.5
+	var total: float = 0.0
+	for m in crew:
+		var skills: Dictionary = (m as Dictionary).get("skills", {})
+		total += clampf(float(skills.get("charisma", 0.0)), 0.0, 1.0)
+	return total / float(crew.size())
+
+func _hit_beast(from: Vector2, dir_deg: float, _n: int) -> void:
+	if beasts.is_empty():
+		return
+	var best: Dictionary = {}
+	var bd: float = 260.0
+	var want: Vector2 = Vector2(sin(deg_to_rad(dir_deg)), -cos(deg_to_rad(dir_deg)))
+	for b in beasts:
+		var p: Vector2 = b["pos"]
+		var to_b: Vector2 = p - from
+		var d: float = to_b.length()
+		if d > bd or d < 1.0:
+			continue
+		if to_b.normalized().dot(want) < 0.25:
+			continue
+		bd = d
+		best = b
+	if best.is_empty():
+		return
+	if _rng.randf() > 0.6:
+		_splash(best["pos"] + Vector2(_rng.randf_range(-10, 10), _rng.randf_range(-10, 10)))
+		return
+	best["hits"] = int(best["hits"]) + 1
+	_hit_fx(best["pos"], "round")
+	if int(best["hits"]) >= 3:
+		_add_log("The %s is hurt — it sounds and turns for the deep" % String(best["kind"]), Color(0.8, 0.75, 0.6))
+	else:
+		_add_log("Grapeshot tears the %s (%d/3)" % [String(best["kind"]), int(best["hits"])], Color(0.8, 0.75, 0.6))
+
+## One frame of the beast loop: AI think, movement, attacks, song, despawn.
+func _beast_step(delta: float) -> void:
+	_beast_cd = maxf(0.0, _beast_cd - delta)
+	if beasts.is_empty():
+		return
+	var crew_skill: float = _crew_charisma()
+	var i: int = beasts.size() - 1
+	while i >= 0:
+		var b: Dictionary = beasts[i]
+		b["t"] = float(b["t"]) + delta
+		b["attack_cd"] = maxf(0.0, float(b.get("attack_cd", 0.0)) - delta)
+		var node = b.get("node", null)
+		if node == null or not is_instance_valid(node):
+			beasts.remove_at(i)
+			_beast_churn_free()
+			i -= 1
+			continue
+		var bpos: Vector2 = b["pos"]
+		var bhdg: float = float(b["heading"])
+		var dist: float = bpos.distance_to(sim.ship.pos)
+		var self_d: Dictionary = {"pos": bpos, "heading": bhdg}
+		var ctx: Dictionary = {
+			"dt": delta, "self": self_d, "player": sim.ship, "distance": dist,
+			"state": b["state"], "damage_taken": int(b["hits"]),
+			"crew_skill": crew_skill,
+			"is_land": func(pt: Vector2) -> bool:
+				return world != null and world.is_land(pt.x, pt.y),
+			"to_open_water": func(pt: Vector2) -> Vector2:
+				return world.nearest_open_water(pt.x, pt.y, 300.0) if world != null else pt,
+		}
+		var act: Dictionary = b["ai"].think(delta, ctx)
+		b["state"] = ctx["state"]
+		var mode: String = String(act.get("mode", "lurk"))
+		var msg: String = String(act.get("message", ""))
+		if msg != "" and msg != _beast_msg and world_time - _beast_log_t > 8.0:
+			_beast_msg = msg
+			_beast_log_t = world_time
+			_add_log(msg, Color(0.7, 0.62, 0.86))
+		# movement
+		var mhat: float = float(act.get("throttle", 0.0))
+		var mturn: float = float(act.get("turn", 0.0))
+		var mspd: float = 6.8 if String(b["kind"]) == "kraken" else 3.4
+		b["speed"] = move_toward(float(b["speed"]), mhat * mspd, mspd * 0.8 * delta)
+		b["heading"] = bhdg + mturn * 1.1 * delta
+		var dir := Vector2(sin(float(b["heading"])), -cos(float(b["heading"])))
+		var next: Vector2 = bpos + dir * float(b["speed"]) * delta
+		if world == null or not world.is_land(next.x, next.y):
+			b["pos"] = next
+		else:
+			b["speed"] = 0.0
+		# wake: water thrown up where the body moves
+		b["wake_t"] = float(b.get("wake_t", 0.0)) - delta
+		if float(b["speed"]) > 1.2 and float(b["wake_t"]) <= 0.0 and fx != null:
+			b["wake_t"] = 0.3
+			var rr: float = float(b["radius"]) * 0.7
+			fx.splash(fx_pool, b["pos"] + Vector2(_rng.randf_range(-rr, rr), _rng.randf_range(-rr, rr)))
+			_fx_grow_views()
+		# kraken: the foam collar rides the water even while the body circles slowly
+		if String(b["kind"]) == "kraken":
+			_beast_churn_step(b, delta)
+		# kraken: mauls the hull at close range
+		if mode == "attack" and dist < float(b["radius"]) + 18.0 and float(b["attack_cd"]) <= 0.0:
+			b["attack_cd"] = 2.4
+			sim.apply_hit(5.0, "round", sim.ship.pos, {"leak_chance": 0.5})
+			_hit_fx(sim.ship.pos, "grape")
+			_splash(sim.ship.pos)
+			cam_rig.add_shake(0.85)
+			_add_log("Tentacles smash the hull — 5 damage", Color(0.9, 0.5, 0.4))
+		# siren: pulls at the helm and takes the weak-willed over the side
+		if mode == "lure":
+			var pull: float = clampf(float(act.get("pull", 0.0)), 0.0, 1.0)
+			if pull > 0.05:
+				var to_s: Vector2 = (b["pos"] - sim.ship.pos).normalized()
+				sim.ship.pos = sim.ship.pos + to_s * pull * 6.0 * delta
+			var deserters: int = int(act.get("deserters", 0))
+			for k in deserters:
+				_siren_deserter()
+		# despawn
+		var gone: bool = false
+		if String(b["kind"]) == "siren" and b["ai"].has_method("is_gone") and bool(b["ai"].is_gone()):
+			gone = true
+		if gone or mode == "retreat" or dist > 900.0:
+			b["retreat_t"] = float(b["retreat_t"]) + delta
+		else:
+			b["retreat_t"] = 0.0
+		if float(b["retreat_t"]) > 9.0 or dist > 900.0:
+			if mode == "retreat" and String(b["kind"]) == "kraken":
+				Game.player["renown"] = int(Game.player.get("renown", 0)) + 10
+				_add_log("The kraken sounds and is gone. +10 renown", Color(0.85, 0.8, 0.5))
+			if String(b["kind"]) == "siren" and gone:
+				_add_log("The song fades under the swell", Color(0.7, 0.62, 0.86))
+			beasts.remove_at(i)
+			_beast_churn_free()
+			i -= 1
+			continue
+		# animate
+		var t: float = float(b["t"])
+		node.position = Vector3(float(b["pos"].x), sin(t * 1.3) * 0.14, float(b["pos"].y))
+		node.rotation.y = -float(b["heading"])
+		node.rotation.z = sin(t * 0.9) * 0.045
+		for part in b["parts"]:
+			var pn = part["node"]
+			if pn != null and is_instance_valid(pn):
+				pn.rotation.x = sin(t * float(part["speed"]) + float(part["phase"])) * float(part["amp"])
+				pn.rotation.z = cos(t * float(part["speed"]) * 0.7 + float(part["phase"])) * float(part["amp"]) * 0.6
+		i -= 1
+
+## ---------------------------------------------------------------- kraken churn
+## Foam the kraken drags through the water while it circles. The wake only fires
+## above 1.2 m/s, so a kraken idling at the surface left bare water around its
+## body and the tentacles read as props floating on a clean sheet. Two thin
+## CombatFX rings ride just above the swell at the body radius, counter-rotating,
+## and a splash breaks on the ring edge twice a second even at zero speed.
+## The rings sit at 2.1 / 2.4 m because the water sums to a 1.6 m crest: at the
+## waterline the opaque sea swallowed them completely (the map marker needed the
+## same lift, and a first version at 0.5 / 0.75 m was invisible in a live shot).
+var _churn: Array = []
+var _churn_t: float = 0.0
+
+
+func _beast_churn_start(mk: String, radius: float) -> void:
+	_beast_churn_free()
+	if mk != "kraken":
+		return
+	var spec := [
+		{"inner": 0.55, "outer": 1.0, "alpha": 0.22, "spin": 0.30, "y": 1.15, "holes": 0.55},
+		{"inner": 0.86, "outer": 1.20, "alpha": 0.13, "spin": -0.22, "y": 1.35, "holes": 0.70},
+	]
+	for s in spec:
+		var mi := MeshInstance3D.new()
+		mi.mesh = CombatFX.foam_ring(float(s["inner"]), float(s["outer"]), 44, float(s["holes"]))
+		var m := StandardMaterial3D.new()
+		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		m.albedo_color = Color(0.86, 0.94, 0.95, float(s["alpha"]))
+		m.cull_mode = BaseMaterial3D.CULL_DISABLED
+		mi.material_override = m
+		mi.position = Vector3(0.0, float(s["y"]), 0.0)
+		mi.scale = Vector3(radius * 1.5, 1.0, radius * 1.5)
+		add_child(mi)
+		_churn.append({"node": mi, "mat": m, "base_alpha": float(s["alpha"]),
+			"spin": float(s["spin"]), "y": float(s["y"])})
+
+
+func _beast_churn_free() -> void:
+	for c in _churn:
+		var mi = c.get("node", null)
+		if mi != null and is_instance_valid(mi):
+			mi.queue_free()
+	_churn.clear()
+	_churn_t = 0.0
+
+
+func _beast_churn_step(b: Dictionary, delta: float) -> void:
+	if _churn.is_empty():
+		return
+	var pos: Vector2 = b["pos"]
+	var radius: float = float(b["radius"])
+	var t: float = float(b["t"])
+	_churn_t += delta
+	var active: float = clampf(float(b["speed"]) / 4.0, 0.22, 1.0)
+	for c in _churn:
+		var mi = c.get("node", null)
+		if mi == null or not is_instance_valid(mi):
+			continue
+		mi.position = Vector3(pos.x, float(c["y"]), pos.y)
+		mi.rotation.y = t * float(c["spin"])
+		var pulse: float = 1.0 + 0.10 * sin(t * 1.7 + float(c["spin"]) * 6.0)
+		mi.scale = Vector3(radius * 1.5 * pulse, 1.0, radius * 1.5 * pulse)
+		var m = c.get("mat", null)
+		if m != null:
+			var a: float = float(c["base_alpha"]) * (0.5 + 0.5 * active) \
+				* (0.75 + 0.25 * sin(t * 2.3))
+			m.albedo_color = Color(0.86, 0.94, 0.95, a)
+	# a splash on the ring edge even when the body is standing still: two per
+	# second is what actually reads as boiling water (the arcs only frame it)
+	if _churn_t > 0.28:
+		_churn_t = 0.0
+		var ang: float = t * 2.1 + float(_rng.randi_range(0, 6)) * 0.9
+		var off := Vector2(cos(ang), sin(ang)) * radius * 1.02
+		if fx != null:
+			fx.splash(fx_pool, pos + off)
+			_fx_grow_views()
+
+
+func _siren_deserter() -> void:
+	var crew: Array = Game.player.get("crew", [])
+	var alive: Array = []
+	for m in crew:
+		if float((m as Dictionary).get("health", 1.0)) > 0.3:
+			alive.append(m)
+	if alive.size() <= 2:
+		return
+	var pick: Dictionary = alive[_rng.randi_range(0, alive.size() - 1)]
+	crew.erase(pick)
+	Game.player["crew"] = crew
+	sim.ship.crew = crew
+	if crew_screen != null and crew_screen.is_open():
+		crew_screen.refresh(crew, sim.ship, _crew_state())
+	_add_log("%s walked into the water, eyes open, smiling" % String(pick.get("name", "A hand")), Color(0.7, 0.6, 0.85))
+
+# ------------------------------------------------------------------ spawning
+
+func _spawn_enemies(delta: float) -> void:
+	_spawn_t -= delta
+	if _spawn_t > 0.0:
+		return
+	_spawn_t = 5.0
+	var alive: int = 0
+	for e in enemies:
+		if not bool(e.get("dead", false)):
+			alive += 1
+	var wanted: float = float(Game.player.get("wanted", 0.0))
+	var heat: float = _heat_of()
+	if wanted >= 60.0 and alive < 7:
+		var fleet: Array = _navy_brain.fleet_for(wanted, heat, DB.section("navy_tiers"))
+		if fleet.size() > 0:
+			var n: int = mini(2, fleet.size())
+			for i in n:
+				_spawn_ship("naval", String(fleet[i]), _spawn_point_around(340.0, 470.0))
+			_add_log("Hunter fleet on your trail", Color(0.9, 0.35, 0.3))
+			return
+	if alive >= 4:
+		return
+	var intents: Array = _director.ambient(_rng.randi(), _region(), wanted, heat, DB.section("navy_tiers"), {"day_frac": fmod(world_time * 60.0, 86400.0) / 86400.0})
+	if intents.is_empty():
+		return
+	var it: Dictionary = intents[0]
+	var kind: String = String(it.get("kind", "merchant"))
+	var dist: float = float(it.get("distance", 360.0))
+	var pos: Vector2 = _spawn_point_around(dist * 0.85, dist * 1.15)
+	if kind == "naval":
+		var sid_n: String = String(it.get("ship_id", ""))
+		if sid_n == "":
+			sid_n = _naval_def()
+		_spawn_ship("naval", sid_n, pos)
+	elif kind == "monster" or kind == "siren":
+		if _beast_count() >= 1:
+			return
+		_spawn_beast(kind, pos)
+	else:
+		var sid: String = String(it.get("ship_id", ""))
+		if sid == "":
+			sid = _merchant_def()
+		_spawn_ship("merchant", sid, pos)
+
+func _heat_of() -> float:
+	return clampf(float(Game.player.get("wanted", 0.0)) * 1.2, 0.0, 100.0)
+
+func _merchant_def() -> String:
+	var pool := ["fisher", "sloop_a", "sloop_b"]
+	return String(pool[_rng.randi_range(0, pool.size() - 1)])
+
+func _naval_def() -> String:
+	return "naval_cutter" if float(Game.player.get("wanted", 0.0)) < 60.0 else "naval_frigate"
+
+func _spawn_point_around(rmin: float, rmax: float) -> Vector2:
+	for i in 12:
+		var ang: float = _rng.randf() * TAU
+		var r: float = _rng.randf_range(rmin, rmax)
+		var p: Vector2 = sim.ship.pos + Vector2(cos(ang), sin(ang)) * r
+		if world != null and not world.is_land(p.x, p.y):
+			return p
+	return sim.ship.pos + Vector2(rmax, 0)
+
+func _spawn_ship(kind: String, def_id: String, pos: Vector2) -> void:
+	var def: Dictionary = DB.ship(def_id)
+	if def.is_empty():
+		def = _ship_def("skiff")
+	var s = ShipSim.new(_rng.randi())
+	s.setup(def, _ship_name(), _enemy_crew(mini(int(def.get("crew_max", 4)), 3 + int(def.get("tier", 0)) * 2)))
+	if not _guns_for(def).is_empty():
+		s.equip_cannons(_guns_for(def))
+	s.ship.pos = pos
+	s.ship.heading = _rng.randf() * TAU
+	var node := Node3D.new()
+	var size: Dictionary = def.get("size", {"length": 12.0, "beam": 3.6, "masts": 1})
+	var flag_col: String = "#b8322a"
+	if kind == "naval":
+		flag_col = "#2a4a8a"
+	elif kind == "merchant":
+		flag_col = "#c8a04a"
+	elif kind == "pirate":
+		flag_col = "#1a1a1a"
+	var built: Dictionary = ShipMesh.build(float(size.get("length", 12.0)), float(size.get("beam", 3.6)), int(size.get("masts", 1)), {
+		"class": def_id,
+		"cannons": maxi(1, int(def.get("cannon_slots", 1))),
+		"flag_colour": flag_col,
+	})
+	var hull := MeshInstance3D.new()
+	hull.mesh = built["hull"]
+	hull.material_override = ShipMesh.hull_material(true)
+	node.add_child(hull)
+	var sails := MeshInstance3D.new()
+	sails.name = "Sails"
+	sails.mesh = built["sails"]
+	sails.material_override = ShipMesh.sail_material()
+	node.add_child(sails)
+	if built.has("flag") and built["flag"] != null:
+		var flag := MeshInstance3D.new()
+		flag.name = "Flag"
+		flag.mesh = built["flag"]
+		flag.material_override = ShipMesh.sail_material()
+		node.add_child(flag)
+	node.position = Vector3(pos.x, 0.0, pos.y)
+	add_child(node)
+	enemies.append({
+		"node": node, "sim": s, "kind": kind, "def_id": def_id,
+		"name": s.ship.name, "speed": float(def.get("speed", 5.0)),
+		"turn": float(def.get("turn", 1.1)), "dead": false,
+		"draft": float(built.get("draft", 1.5)), "length": float(built.get("length", 12.0)),
+		"ai": _make_ai(kind, def), "ai_state": {},
+	})
+
+func _make_ai(kind: String, def: Dictionary):
+	if kind == "naval":
+		return NavyAI.new(_rng.randi())
+	return MerchantAI.new(def, _rng.randi())
+
+func _enemy_crew(n: int) -> Array:
+	var out: Array = []
+	var archs := ["deckhand", "gunner", "fighter"]
+	for i in clampi(n, 2, 10):
+		out.append(_crew_gen.make(_rng, String(archs[i % archs.size()]), {}))
+	return out
+
+func _ship_name() -> String:
+	var first := ["Salty", "Broken", "Golden", "Black", "Red", "Mad", "Saint", "Crooked"]
+	var second := ["Maiden", "Gull", "Promise", "Fortune", "Widow", "Raven", "Cutter", "Dove"]
+	return "%s %s" % [String(first[_rng.randi_range(0, first.size() - 1)]), String(second[_rng.randi_range(0, second.size() - 1)])]
+
+# ------------------------------------------------------------------ world, ports
+
+func _sync_ports() -> void:
+	if world == null:
+		return
+	for p in ports:
+		var id: String = String(p["id"])
+		if port_nodes.has(id):
+			continue
+		var n := Node3D.new()
+		var pos: Vector2 = p["pos"]
+		n.position = Vector3(pos.x, 0.0, pos.y)
+		add_child(n)
+		var lab := Label3D.new()
+		lab.text = String(p["name"])
+		lab.font_size = 44
+		lab.pixel_size = 0.02
+		var land: Vector2 = world.nearest_land(pos.x, pos.y, 700.0)
+		lab.position = Vector3(land.x - pos.x, 9.0, land.y - pos.y)
+		lab.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+		lab.modulate = Color(0.95, 0.87, 0.62)
+		lab.outline_size = 8
+		lab.outline_modulate = Color(0.05, 0.05, 0.06, 0.85)
+		n.add_child(lab)
+		port_nodes[id] = n
+
+func _sync_towns() -> void:
+	if world == null:
+		return
+	for p in ports:
+		var id: String = String(p["id"])
+		if towns.has(id):
+			continue
+		if sim.ship.pos.distance_to(p["pos"]) > 1100.0:
+			continue
+		var mesh: ArrayMesh = PortTown.build(world, p)
+		var mi := MeshInstance3D.new()
+		mi.mesh = mesh
+		add_child(mi)
+		towns[id] = mi
+
+func _dock_logic() -> void:
+	_near_port = {}
+	_prompt = ""
+	var best: Dictionary = {}
+	var bd: float = 80.0
+	for p in ports:
+		var d: float = sim.ship.pos.distance_to(p["pos"])
+		if d < bd:
+			bd = d
+			best = p
+	if not best.is_empty():
+		_near_port = best
+		_prompt = "DOCK  ·  %s" % String(best["name"])
+
+func on_dock_pressed() -> void:
+	if _near_port.is_empty():
+		return
+	if Game.player.has("contract_active"):
+		Game.player["contract_visits"] = int(Game.player.get("contract_visits", 0)) + 1
+	_open_port_dialog(_near_port)
+
+func _open_port_dialog(p: Dictionary) -> void:
+	sim.ship.speed = 0.0
+	var svc: Array = p.get("services", [])
+	var opts: Array = []
+	if svc.has("market"):
+		opts.append({"label": "Market", "cb": func(): _market_screen(p)})
+	if svc.has("shipyard"):
+		opts.append({"label": "Shipyard", "cb": func(): _yard_screen(p)})
+	if svc.has("tavern"):
+		opts.append({"label": "Tavern", "cb": func(): _tavern_screen(p)})
+	if svc.has("governor"):
+		opts.append({"label": "Governor", "cb": func(): _gov_screen(p)})
+	opts.append({"label": "Charts & shore", "cb": func(): _chart_screen(p)})
+	if (Game.player.get("prisoners", []) as Array).size() > 0:
+		opts.append({"label": "Prisoners  (%d)" % (Game.player.get("prisoners", []) as Array).size(), "cb": func(): _prisoner_screen(p)})
+	opts.append({"label": "Set sail", "cb": func(): hud.set_dialog({})})
+	var f: String = String(p.get("faction", "neutral"))
+	var pid: String = String(p.get("id", "port"))
+	var rep: float = RepMod.rep_of(Game.player, pid)
+	var standing: String = "Neutral"
+	if RepMod.market_closed(rep):
+		standing = "Hated"
+	elif rep >= 60.0:
+		standing = "Harbour friend"
+	elif rep >= 25.0:
+		standing = "Welcome"
+	elif rep <= -40.0:
+		standing = "Watched"
+	elif rep < 0.0:
+		standing = "Cold"
+	var text: String = "The quay stinks of tar, salt and other men's business. %s colours hang over the warehouses, and the harbourmaster counts your guns before your face.\nStanding here: %s (%d)." % [f.capitalize(), standing, int(rep)]
+	if RepMod.market_closed(rep):
+		text += " The market is shut against you — prices run 25 per cent over the board."
+	hud.set_dialog({"title": String(p["name"]), "text": text, "options": opts})
+
+func _market_dialog(p: Dictionary) -> void:
+	var goods: Dictionary = DB.section("goods")
+	var keys: Array = goods.keys()
+	var options: Array = []
+	var offers: Array = []
+	for i in 4:
+		offers.append(String(keys[_rng.randi_range(0, keys.size() - 1)]))
+	for gid in offers:
+		var g: Dictionary = goods.get(gid, {})
+		var price: float = float(g.get("base_price", 10.0)) * _rng.randf_range(0.85, 1.25)
+		options.append({"label": "%s  %dg" % [String(g.get("name", gid)), int(price)],
+			"cb": func():
+				var g2: Dictionary = DB.section("goods").get(gid, {})
+				var pr: float = float(g2.get("base_price", 10.0)) * _rng.randf_range(0.85, 1.25)
+				if float(Game.player.get("gold", 0.0)) >= pr:
+					Game.player["gold"] = float(Game.player.get("gold", 0.0)) - pr
+					var cg: Dictionary = sim.ship.cargo
+					cg[gid] = int(cg.get(gid, 0)) + 1
+					_add_log("Bought 1 %s for %d gold" % [String(g2.get("name", gid)), int(pr)], Color(0.85, 0.85, 0.7))
+				else:
+					_add_log("Not enough gold", Color(0.85, 0.5, 0.4))})
+	options.append({"label": "Back", "cb": func(): _open_port_dialog(p)})
+	hud.set_dialog({"title": "Market — " + String(p["name"]),
+		"text": "Crates, casks and a rumour of scandal. Prices drift with the wind and the war.",
+		"options": options})
+
+func _yard_dialog(p: Dictionary) -> void:
+	var ships: Array = DB.section("ships").values()
+	var options: Array = []
+	for def in ships:
+		if int(def.get("tier", 0)) > int(p.get("size", 1)) + 1:
+			continue
+		var cost: float = float(def.get("cost", 0))
+		if cost <= 0.0:
+			continue
+		options.append({"label": "%s  %dg" % [String(def.get("name", "Ship")), int(cost)],
+			"cb": func():
+				if float(Game.player.get("gold", 0.0)) >= cost:
+					_buy_ship(def)
+				else:
+					_add_log("Not enough gold for that hull", Color(0.85, 0.5, 0.4))})
+		if options.size() >= 4:
+			break
+	options.append({"label": "Back", "cb": func(): _open_port_dialog(p)})
+	hud.set_dialog({"title": "Shipyard — " + String(p["name"]),
+		"text": "The yard swings its cranes. A bigger hull means more guns, more berths — and more mouths to feed.",
+		"options": options})
+
+func _buy_ship(def: Dictionary) -> void:
+	Game.player["gold"] = float(Game.player.get("gold", 0.0)) - float(def.get("cost", 0))
+	shipdef = def
+	var crew: Array = Game.player.get("crew", [])
+	sim.setup(def, String(def.get("name", "New hull")), crew)
+	if not _guns_for(def).is_empty():
+		sim.equip_cannons(_guns_for(def))
+	sim.ship.pos = _near_port.get("pos", sim.ship.pos)
+	_spawn_player_visual()
+	_add_log("Bought %s" % String(def.get("name", "ship")), Color(0.9, 0.85, 0.5))
+
+func _tavern_dialog(p: Dictionary) -> void:
+	var options: Array = []
+	var pods: Array = _crew_gen.crew_pool(_rng, "deckhand", 2)
+	pods.append_array(_crew_gen.crew_pool(_rng, "gunner", 1))
+	for m in pods:
+		var m2: Dictionary = m
+		options.append({"label": "Hire %s" % String(m2.get("name", "?")).split(" ")[0],
+			"cb": func():
+				var c: Dictionary = _crew_gen.make(_rng, String(m2.get("archetype", "deckhand")), {})
+				var cl: Array = Game.player.get("crew", [])
+				cl.append(c)
+				Game.player["crew"] = cl
+				sim.ship.crew = cl
+				_add_log("%s signs on" % String(c.get("name", "A hand")), Color(0.85, 0.85, 0.7))})
+	options.append({"label": "Back", "cb": func(): _open_port_dialog(p)})
+	hud.set_dialog({"title": "Tavern — " + String(p["name"]),
+		"text": "\"Rum's cheap and the talk's cheaper.\" They look for work the Crown would call theft, and they take shares instead of wages.",
+		"options": options})
+
+func _gov_dialog(p: Dictionary) -> void:
+	var bribe: float = round(float(Game.player.get("wanted", 0.0)) * 22.0 + 50.0)
+	var options: Array = [
+		{"label": "Bribe %dg" % int(bribe), "cb": func():
+			if float(Game.player.get("gold", 0.0)) >= bribe:
+				Game.player["gold"] = float(Game.player.get("gold", 0.0)) - bribe
+				Game.player["wanted"] = maxf(0.0, float(Game.player.get("wanted", 0.0)) - 35.0)
+				_add_log("The Governor looks the other way", Color(0.85, 0.85, 0.7))
+			else:
+				_add_log("You cannot afford his silence", Color(0.85, 0.5, 0.4))},
+		{"label": "Back", "cb": func(): _open_port_dialog(p)},
+	]
+	hud.set_dialog({"title": "Governor — " + String(p["name"]),
+		"text": "A portrait of the Empress, a chart with too many red marks, and a man who prices silence by the barrel.",
+		"options": options})
+
+# ------------------------------------------------------------------ days, heat, hud
+
+func _tick_days(delta: float) -> void:
+	_day_t += delta * GAME_MINUTES_PER_SEC
+	# region events: a roll every ~1.6 game hours while under way, only when nothing else is
+	# asking the player a question (a port dialog, a fight, a sinking ship)
+	_event_t += delta * GAME_MINUTES_PER_SEC
+	if _event_t >= EVENT_ROLL_MINUTES:
+		_event_t = 0.0
+		_try_region_event()
+	if _day_t < 60.0:
+		return
+	_day_t -= 60.0
+	Game.day = Game.day + 1.0 / 24.0
+	Game.player["title"] = String(RepMod.title_for(int(Game.player.get("renown", 0))).get("title", "Deckhand"))
+	var crew: Array = Game.player.get("crew", [])
+	var per_day: float = 0.12 * float(crew.size())
+	Game.player["rations"] = maxf(0.0, float(Game.player.get("rations", 0.0)) - per_day)
+	Game.player["water"] = maxf(0.0, float(Game.player.get("water", 0.0)) - per_day * 1.3)
+	if float(Game.player.get("rations", 0.0)) <= 0.0:
+		for c in crew:
+			c["morale"] = maxf(0.0, float(c.get("morale", 0.7)) - 0.02)
+		if _rng.randf() < 0.25:
+			_add_log("Bellies empty — the crew mutters", Color(0.9, 0.55, 0.35))
+	var ratio: float = clampf(float(Game.player.get("rations", 0.0)) / maxf(1.0, 0.12 * float(crew.size()) * 3.0), 0.0, 1.0)
+	var risk: float = _roster.mutiny_risk(crew, float(Game.player.get("gold", 0.0)), ratio, _recent_loot)
+	Game.player["mutiny_risk"] = risk
+	if _rng.randf() < risk / 24.0:
+		_mutiny(risk)
+	_step_expeditions()
+
+func _mutiny(risk: float) -> void:
+	var crew: Array = Game.player.get("crew", [])
+	if crew.size() <= 1:
+		return
+	var idx: int = _rng.randi_range(0, crew.size() - 1)
+	var leaver: Dictionary = crew[idx]
+	var stolen: float = float(Game.player.get("gold", 0.0)) * 0.30
+	Game.player["gold"] = maxf(0.0, float(Game.player.get("gold", 0.0)) - stolen)
+	crew.remove_at(idx)
+	Game.player["crew"] = crew
+	sim.ship.crew = crew
+	_add_log("Mutiny: %s took %d gold and a boat" % [String(leaver.get("name", "A sailor")), int(stolen)], Color(0.9, 0.4, 0.3))
+	if crew_screen != null and crew_screen.is_open():
+		crew_screen.refresh(crew, sim.ship, _crew_state())
+	hud.set_dialog({"title": "Mutiny",
+		"text": "%s had enough. He takes a boat, thirty percent of the purse, and every word about how you sail. Risk was %d percent." % [String(leaver.get("name", "A sailor")), int(risk * 100.0)],
+		"options": [{"label": "Let him go", "cb": func(): hud.set_dialog({})}]})
+
+# ------------------------------------------------------------------ region events (round 2)
+
+## Roll a region event and, when one comes up, ask the player what to do. Quietly does
+## nothing while a dialog is already open, in a fight, sinking or captured.
+func _try_region_event() -> void:
+	if _events == null or sim == null or sim.ship.is_empty() or hud == null:
+		return
+	if _captured or in_combat or sim.is_sinking():
+		return
+	if not hud.dialog.is_empty():
+		return
+	var ctx: Dictionary = _event_ctx(_rng.randi())
+	var ev: Dictionary = _events.roll(_rng, _region(), ctx)
+	if ev.is_empty():
+		return
+	_show_region_event(ev)
+
+func _show_region_event(ev: Dictionary) -> void:
+	var opts: Array = []
+	var seed_int: int = _rng.randi()
+	for o in ev.get("options", []):
+		if not (o is Dictionary):
+			continue
+		var oid: String = String((o as Dictionary).get("id", ""))
+		var cost: String = String((o as Dictionary).get("cost", "None"))
+		var label: String = String((o as Dictionary).get("label", oid))
+		if cost != "" and cost != "None":
+			label += "  — " + cost
+		opts.append({"label": label, "cb": func(): _resolve_region_event(ev, oid, seed_int)})
+	if opts.is_empty():
+		return
+	hud.set_dialog({"title": String(ev.get("title", "At sea")),
+		"text": String(ev.get("text", "")), "options": opts})
+
+func _event_ctx(seed_int: int) -> Dictionary:
+	var crew: Array = Game.player.get("crew", [])
+	var morale: float = 0.7
+	if not crew.is_empty():
+		var m: float = 0.0
+		for c in crew:
+			m += float(c.get("morale", 0.7))
+		morale = m / float(crew.size())
+	return {
+		"seed": seed_int,
+		"crew": crew,
+		"gold": float(Game.player.get("gold", 0.0)),
+		"rations": float(Game.player.get("rations", 0.0)),
+		"hull_frac": float(sim.ship.get("hull", 1.0)) / maxf(1.0, float(sim.ship.get("hull_max", 1.0))),
+		"sail_frac": float(sim.ship.get("sail_hp", 1.0)),
+		"cargo": sim.ship.get("cargo", {}),
+		"morale": morale,
+		"renown": int(Game.player.get("renown", 0)),
+		"wanted": float(Game.player.get("wanted", 0.0))
+	}
+
+func _resolve_region_event(ev: Dictionary, oid: String, seed_int: int) -> void:
+	var res: Dictionary = EventResolve.resolve(ev, oid, _event_ctx(seed_int))
+	if not bool(res.get("ok", false)):
+		_add_log(String(res.get("error", "No order was given")), Color(0.85, 0.5, 0.4))
+		hud.set_dialog({})
+		return
+	_apply_event_deltas(res.get("deltas", {}))
+	var text: String = String(res.get("text", ""))
+	_add_log(text, Color(0.82, 0.80, 0.70))
+	hud.set_dialog({"title": String(ev.get("title", "At sea")), "text": text,
+		"options": [{"label": "Carry on", "cb": func(): hud.set_dialog({})}]})
+
+func _apply_event_deltas(d: Dictionary) -> void:
+	Game.player["gold"] = maxf(0.0, float(Game.player.get("gold", 0.0)) + float(d.get("gold", 0.0)))
+	Game.player["rations"] = maxf(0.0, float(Game.player.get("rations", 0.0)) + float(d.get("rations", 0.0)))
+	Game.player["wanted"] = clampf(float(Game.player.get("wanted", 0.0)) + float(d.get("heat", 0.0)), 0.0, 100.0)
+	Game.player["renown"] = maxi(0, int(Game.player.get("renown", 0)) + int(round(float(d.get("renown", 0.0)))))
+	var hull_d: float = float(d.get("hull", 0.0))
+	if hull_d != 0.0:
+		sim.ship.hull = clampf(float(sim.ship.hull) + hull_d, 1.0, float(sim.ship.hull_max))
+	var crew: Array = Game.player.get("crew", [])
+	var lost: int = mini(int(d.get("crew_lost", 0)), maxi(0, crew.size() - 1))
+	for i in lost:
+		var idx: int = _rng.randi_range(0, crew.size() - 1)
+		var gone: Dictionary = crew[idx]
+		crew.remove_at(idx)
+		_add_log("%s is lost with the weather" % String(gone.get("name", "A hand")), Color(0.85, 0.45, 0.35))
+	Game.player["crew"] = crew
+	sim.ship.crew = crew
+	var mor: float = float(d.get("morale", 0.0))
+	if mor != 0.0:
+		for c in crew:
+			c["morale"] = clampf(float(c.get("morale", 0.7)) + mor, 0.0, 1.0)
+	var cl: int = int(d.get("cargo_lost", 0))
+	var cargo: Dictionary = sim.ship.get("cargo", {})
+	for i in cl:
+		var keys: Array = cargo.keys()
+		if keys.is_empty():
+			break
+		var k: String = String(keys[_rng.randi_range(0, keys.size() - 1)])
+		cargo[k] = int(cargo[k]) - 1
+		if int(cargo[k]) <= 0:
+			cargo.erase(k)
+
+func _chart_screen(p: Dictionary) -> void:
+	var cost: int = 140
+	var maps: Array = Game.player.get("maps", [])
+	var options: Array = [{"label": "Buy a chart  %dg" % cost, "cb": func(): _buy_chart(cost)}]
+	if not maps.is_empty():
+		options.append({"label": "Sell a chart  %dg" % (cost / 2), "cb": func(): _sell_chart(cost / 2)})
+	options.append({"label": "Landing party", "cb": func(): _landing_dialog(p)})
+	options.append({"label": "Back", "cb": func(): _open_port_dialog(p)})
+	var active = Game.player.get("active_map", null)
+	var line: String = "Charts of the coast, sold by men who have never been there. A good one costs more than the rum you will drink looking for it."
+	if active is Dictionary:
+		line = "%s  %s" % [String((active as Dictionary).get("name", "Chart")), _treasure.hint(active)]
+	hud.set_dialog({"title": "Charts — " + String(p["name"]), "text": line, "options": options})
+
+func _buy_chart(cost: int) -> void:
+	if float(Game.player.get("gold", 0.0)) < float(cost):
+		_add_log("Not enough gold for a chart", Color(0.85, 0.5, 0.4))
+		return
+	Game.player["gold"] = float(Game.player.get("gold", 0.0)) - float(cost)
+	var target: Vector2 = _random_land_point(1400.0)
+	var m: Dictionary = _treasure.make_map(target, _rng.randi_range(180, 900), Game.day, _rng)
+	var maps: Array = Game.player.get("maps", [])
+	maps.append(m)
+	Game.player["maps"] = maps
+	Game.player["active_map"] = m
+	_add_log("Bought %s — %s" % [String(m.get("name", "a chart")), _treasure.hint(m)], Color(0.85, 0.85, 0.7))
+
+func _sell_chart(cost: int) -> void:
+	var maps: Array = Game.player.get("maps", [])
+	if maps.is_empty():
+		return
+	maps.remove_at(0)
+	Game.player["maps"] = maps
+	Game.player["gold"] = float(Game.player.get("gold", 0.0)) + float(cost)
+	if Game.player.get("active_map") == null or not maps.has(Game.player.get("active_map")):
+		Game.player["active_map"] = maps[0] if not maps.is_empty() else null
+	_add_log("Sold a chart for %d gold" % cost, Color(0.85, 0.85, 0.7))
+
+func _random_land_point(max_dist: float) -> Vector2:
+	for i in 40:
+		var ang: float = _rng.randf() * TAU
+		var r: float = _rng.randf_range(150.0, max_dist)
+		var p: Vector2 = sim.ship.pos + Vector2(cos(ang), sin(ang)) * r
+		if world != null and world.is_land(p.x, p.y):
+			return p
+	if world != null:
+		return world.nearest_land(sim.ship.pos.x, sim.ship.pos.y)
+	return sim.ship.pos
+
+func _dig_ready() -> bool:
+	var m = Game.player.get("active_map", null)
+	if not (m is Dictionary):
+		return false
+	var md: Dictionary = m
+	if bool(md.get("dug", false)) or bool(md.get("found", false)):
+		return false
+	return sim.ship.pos.distance_to(md.get("pos", Vector2.ZERO)) <= 35.0
+
+func _dig() -> void:
+	var m = Game.player.get("active_map", null)
+	if not (m is Dictionary):
+		return
+	var md: Dictionary = m
+	var tool: float = 1.0
+	var crew: Array = Game.player.get("crew", [])
+	for mm in crew:
+		if mm is Dictionary and String((mm as Dictionary).get("archetype", "")) == "carpenter":
+			tool = 1.25
+	var r: Dictionary = _treasure.dig_at(md, sim.ship.pos, tool)
+	if bool(r.get("ok", false)):
+		var gold: int = int(r.get("gold", 0))
+		var split: Dictionary = {"to_stash": gold * 0.25, "to_purse": gold * 0.75}
+		if fate != null:
+			split = fate.stash_share(float(gold), 0.25)
+		Game.player["gold"] = float(Game.player.get("gold", 0.0)) + float(split.get("to_purse", 0.0))
+		Game.player["stash"] = float(Game.player.get("stash", 0.0)) + float(split.get("to_stash", 0.0))
+		Game.player["renown"] = int(Game.player.get("renown", 0)) + 3
+		_add_log("Dug up %d gold" % gold, Color(0.95, 0.85, 0.4))
+		hud.set_dialog({"title": "The sand gives it up",
+			"text": "%d gold in a oilskin sack, exactly where the chart lied about it. %d went into the hidden reserve before anyone else saw." % [gold, int(split.get("to_stash", 0.0))],
+			"options": [{"label": "Pocket it", "cb": func(): hud.set_dialog({})}]})
+	else:
+		_add_log(String(r.get("reason", "Nothing here")), Color(0.8, 0.7, 0.5))
+
+func _landing_dialog(p: Dictionary) -> void:
+	var crew: Array = Game.player.get("crew", [])
+	var fitr: Dictionary = _exped.fit(crew, sim.ship)
+	if not bool(fitr.get("ok", false)):
+		_add_log(String(fitr.get("reason", "no party")), Color(0.85, 0.5, 0.4))
+		return
+	var allowed: int = int(fitr.get("allowed", 2))
+	var options: Array = []
+	var target: Vector2 = _random_land_point(900.0)
+	options.append({"label": "Send 2 hands", "cb": func(): _dispatch_party(p, 2, target)})
+	if allowed >= 4:
+		options.append({"label": "Send 4 hands", "cb": func(): _dispatch_party(p, 4, target)})
+	options.append({"label": "Back", "cb": func(): _chart_screen(p)})
+	hud.set_dialog({"title": "Shore party",
+		"text": "There is a cove south of here with fresh water and old walls. Two hours out, back before dark — if the jungle does not take its share first.",
+		"options": options})
+
+func _dispatch_party(_p: Dictionary, n: int, target: Vector2) -> void:
+	var crew: Array = Game.player.get("crew", [])
+	var indices: Array = []
+	for i in crew.size():
+		if indices.size() >= n:
+			break
+		if float((crew[i] as Dictionary).get("health", 1.0)) > 0.05:
+			indices.append(i)
+	if indices.size() < 2:
+		_add_log("Not enough fit hands for a shore party", Color(0.85, 0.5, 0.4))
+		return
+	var gear: Array = ["rope", "cutlass"]
+	var ex: Dictionary = _exped.dispatch(crew, indices, target, gear, _rng, Game.day)
+	var exps: Array = Game.player.get("expeditions", [])
+	exps.append(ex)
+	Game.player["expeditions"] = exps
+	_add_log("Shore party away — %d hands, back within %d hours" % [indices.size(), int(ex.get("eta_hours", 3.0))], Color(0.8, 0.85, 0.75))
+
+func _step_expeditions() -> void:
+	var exps: Array = Game.player.get("expeditions", [])
+	if exps.is_empty():
+		return
+	var ctx: Dictionary = {"danger": clampf(float(_region().get("danger", 0.3)), 0.0, 1.0), "has_ammo": true, "traits": []}
+	var keep: Array = []
+	for ex in exps:
+		if not (ex is Dictionary):
+			continue
+		var e2: Dictionary = _exped.step(ex, 1.0, ctx, _rng)
+		if String(e2.get("state", "")) == "home":
+			_landing_return(e2)
+		else:
+			keep.append(e2)
+	Game.player["expeditions"] = keep
+
+func _landing_return(exp: Dictionary) -> void:
+	var res: Dictionary = exp.get("result", {})
+	var gold: int = int(res.get("gold", 0))
+	Game.player["gold"] = float(Game.player.get("gold", 0.0)) + float(gold)
+	var pris: int = int(res.get("prisoners", 0))
+	var crew: Array = Game.player.get("crew", [])
+	for i in pris:
+		if crew.size() >= int(sim.ship.get("crew_max", 4)):
+			break
+		var pris_member: Dictionary = _crew_gen.make(_rng, "deckhand", {"loyalty_min": 0.0})
+		pris_member["loyalty"] = 0.15
+		pris_member["name"] = String(pris_member.get("name", "Prisoner"))
+		crew.append(pris_member)
+	Game.player["crew"] = crew
+	sim.ship.crew = crew
+	_add_log("Shore party back: %d gold, %d prisoners" % [gold, pris], Color(0.9, 0.85, 0.55))
+	# write the party's wounds and deaths back onto the roster
+	var members: Array = exp.get("members", [])
+	var dead_now: int = 0
+	for mm in members:
+		if not (mm is Dictionary):
+			continue
+		var mid: String = String((mm as Dictionary).get("id", ""))
+		var hp: float = float((mm as Dictionary).get("health", 1.0))
+		if mid == "":
+			continue
+		for c in crew:
+			if String((c as Dictionary).get("id", "")) == mid:
+				(c as Dictionary)["health"] = hp
+				if hp <= 0.05:
+					(c as Dictionary)["dead"] = true
+					dead_now += 1
+				break
+	if dead_now > 0:
+		_add_log("%d hands did not come back" % dead_now, Color(0.9, 0.45, 0.35))
+	if crew_screen != null and crew_screen.is_open():
+		crew_screen.refresh(crew, sim.ship, _crew_state())
+	hud.set_dialog({"title": "The shore party is back",
+		"text": _exped.outcome_line(res),
+		"options": [{"label": "Count it", "cb": func(): hud.set_dialog({})}]})
+
+func _captain_look() -> Dictionary:
+	var crew: Array = Game.player.get("crew", [])
+	for m in crew:
+		if m is Dictionary and float((m as Dictionary).get("health", 1.0)) > 0.05:
+			var look = (m as Dictionary).get("look", {})
+			if look is Dictionary:
+				return look
+	return {}
+
+func _corpse_distance() -> float:
+	var c = Game.player.get("corpse", null)
+	if c == null or not (c is Dictionary):
+		return -1.0
+	return sim.ship.pos.distance_to((c as Dictionary).get("pos", Vector2.ZERO))
+
+func _recover_corpse() -> void:
+	var c = Game.player.get("corpse", null)
+	if c == null or not (c is Dictionary):
+		return
+	var m: Dictionary = c
+	var dist: float = sim.ship.pos.distance_to(m.get("pos", Vector2.ZERO))
+	if Game.day >= float(m.get("stale_after", 1e9)):
+		Game.player.erase("corpse")
+		_add_log("Your old purse is gone — someone else found it", Color(0.7, 0.5, 0.4))
+		return
+	if dist <= 40.0:
+		Game.player["gold"] = float(Game.player.get("gold", 0.0)) + float(m.get("gold", 0.0))
+		var cargo = m.get("cargo", {})
+		if cargo is Dictionary:
+			var cg: Dictionary = sim.ship.cargo
+			for k in (cargo as Dictionary).keys():
+				cg[k] = int(cg.get(k, 0)) + int(cargo[k])
+		Game.player.erase("corpse")
+		_add_log("Recovered %d gold from the wreck" % int(m.get("gold", 0.0)), Color(0.9, 0.85, 0.5))
+
+func _heat_tick(delta: float) -> void:
+	var w: float = float(Game.player.get("wanted", 0.0))
+	if w > 0.0 and _near_port.is_empty():
+		Game.player["wanted"] = maxf(0.0, w - 0.006 * delta * 10.0)
+
+func _is_chased() -> bool:
+	if _closest_enemy(400.0) != null:
+		return true
+	return float(Game.player.get("wanted", 0.0)) > 40.0
+
+func _offer_jettison() -> void:
+	var cap: int = int(sim.ship.get("cargo_cap", 8))
+	hud.set_dialog({"title": "The hold is full",
+		"text": "%d of %d crates stowed. Something has to go over the side — or you leave loot behind." % [Cargo.used(sim.ship.cargo), cap],
+		"options": [
+			{"label": "Throw a quarter overboard", "cb": func(): _jettison(0.25)},
+			{"label": "Throw half overboard", "cb": func(): _jettison(0.5)},
+			{"label": "Keep it, sail heavy", "cb": func(): hud.set_dialog({})}]})
+
+func _jettison(frac: float) -> void:
+	var r: Dictionary = Cargo.jettison(sim.ship.cargo, frac)
+	var thrown: int = int(r.get("thrown", 0))
+	if thrown <= 0:
+		_add_log("Nothing to throw overboard", Color(0.8, 0.8, 0.7))
+		return
+	var lost_kn: float = float(shipdef.get("speed", 5.0)) * Cargo.FULL_LOAD_PENALTY * Cargo.load_ratio(sim.ship.cargo, int(sim.ship.get("cargo_cap", 8)))
+	_add_log("Over the side: %d crates (%s) — %.1f kn lighter" % [thrown, ", ".join(r.get("goods", [])), lost_kn], Color(0.85, 0.8, 0.55))
+	_recent_loot = maxf(0.0, _recent_loot - 8.0)
+	if hud.dialog.get("title", "") == "The hold is full":
+		hud.set_dialog({})
+
+func _toggle_helm() -> void:
+	var on: bool = bool(Game.player.get("course_on", false))
+	if on:
+		Game.player["course_on"] = false
+		_add_log("Helm freed — you steer", Color(0.8, 0.8, 0.7))
+	else:
+		Game.player["course_on"] = true
+		Game.player["course"] = float(sim.ship.heading)
+		_add_log("Helm lashed — she holds %s" % _course_name(float(sim.ship.heading)), Color(0.8, 0.85, 0.7))
+
+func _course_name(hdg: float) -> String:
+	var deg: float = fposmod(rad_to_deg(hdg), 360.0)
+	var pts: Array = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
+	return "%s %d°" % [String(pts[int(round(deg / 22.5)) % 16]), int(round(deg))]
+
+func _wind_field() -> Dictionary:
+	if wind == null:
+		return {"dir": Vector2(1, 0), "speed": 8.0, "gust": 0.0, "deg": 90.0, "name": "No wind"}
+	if world_time - _wind_cache_t < 0.25 and not _wind_cache.is_empty():
+		return _wind_cache
+	_wind_cache_t = world_time
+	_wind_cache = wind.field(sim.ship.pos, Game.day * 24.0)
+	return _wind_cache
+
+func _region() -> Dictionary:
+	if world == null:
+		return {"name": "Open Sea", "danger": 0.0, "faction": "neutral"}
+	return world.region(sim.ship.pos.x, sim.ship.pos.y)
+
+func _refresh_focus() -> void:
+	cam_rig.set_focus(Vector3(sim.ship.pos.x, 0.0, sim.ship.pos.y))
+	water.set_focus(sim.ship.pos)
+	terrain.update(sim.ship.pos, 3)
+	# the sea follows the wind: swell height, whitecaps and drift all read from it
+	if wind != null and water.has_method("set_wind"):
+		var wf: Dictionary = _wind_field()
+		water.set_wind(float(wf.get("speed", 10.0)), wf.get("dir", Vector2(1, 0)))
+		water.set_wave_time(world_time * 1.0)
+
+func _add_log(text: String, color: Color = Color(0.9, 0.88, 0.8)) -> void:
+	log_lines.push_front(text)
+	if log_lines.size() > 4:
+		log_lines.resize(4)
+
+func zoom_camera(f: float) -> void:
+	cam_rig.zoom_by(f)
+
+func _toggle_crew() -> void:
+	if crew_screen == null:
+		return
+	if crew_screen.is_open():
+		crew_screen.close()
+		return
+	crew_screen.open(Game.player.get("crew", []), sim.ship, _crew_state())
+
+func _crew_state() -> Dictionary:
+	sim.ship["rations"] = float(Game.player.get("rations", 0.0))
+	sim.ship["water_store"] = float(Game.player.get("water", 0.0))
+	return {
+		"gold": float(Game.player.get("gold", 0.0)),
+		"recent_loot": _recent_loot,
+		"day": Game.day,
+		"clock": _clock_string(),
+		"captain": String(sim.ship.get("name", "Captain")),
+	}
+
+func _clock_string() -> String:
+	var mins: int = int(fmod(float(Game.player.get("clock_min", 480.0)), 1440.0))
+	return "%02d:%02d" % [mins / 60, mins % 60]
+
+func _toggle_chart() -> void:
+	if chart == null:
+		return
+	if chart.is_open():
+		chart.hide_chart()
+		return
+	var list: Array = []
+	for e in enemies:
+		if bool(e.get("dead", false)):
+			continue
+		list.append({"pos": e.sim.ship.pos, "naval": String(e.kind) == "naval",
+			"def_id": String(e.def_id), "heading": float(e.sim.ship.heading),
+			"kind": String(e.kind), "name": String(e.name)})
+	chart.refresh(world, sim.ship.pos, float(sim.ship.heading), list)
+	chart.show_chart()
+
+func _sync_crew_figures() -> void:
+	if crew_root == null or not is_instance_valid(crew_root):
+		return
+	var want: int = clampi((sim.crew_alive() as Array).size(), 0, 14)
+	var have: int = crew_root.get_child_count()
+	while have > want:
+		var last := crew_root.get_child(have - 1)
+		crew_root.remove_child(last)
+		last.queue_free()
+		have -= 1
+	if have < want:
+		var built: Dictionary = sim.ship.get("built", {})
+		var deck_y: float = float(built.get("deck_y", 0.6))
+		var L: float = float(built.get("length", 7.0))
+		for i in range(have, want):
+			var fig := MeshInstance3D.new()
+			fig.mesh = CrewFigure.build(CrewFigure.sample_look(i))["mesh"]
+			fig.material_override = crew_mat
+			fig.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			var t: float = (float(i) + 0.5) / float(want) - 0.5
+			fig.position = Vector3(t * L * 0.55, deck_y, 0.22 if i % 2 == 0 else -0.22)
+			fig.rotation.y = randf_range(-0.6, 0.6)
+			crew_root.add_child(fig)
+	crew_root.visible = cam_rig.dist < 110.0
+
+func _update_wrecks(delta: float) -> void:
+	var i: int = wrecks.size() - 1
+	while i >= 0:
+		var w: Dictionary = wrecks[i]
+		w["t"] = float(w["t"]) + delta
+		w["node"].position += Vector3(w["slope"].x, -1.2, w["slope"].y) * delta
+		if float(w["t"]) > float(w["ttl"]):
+			w["node"].queue_free()
+			wrecks.remove_at(i)
+		i -= 1
+
+# ------------------------------------------------------------------ econ screens
+
+func _market_screen(p: Dictionary) -> void:
+	_price.begin_visit()
+	var rep: float = RepMod.rep_of(Game.player, String(p.get("id", "port")))
+	if RepMod.market_closed(rep):
+		hud.set_dialog({"title": "Market — " + String(p["name"]),
+			"text": "The factors see your name on the harbour list and the shutters come down. Nobody here will buy from you or sell to you until your standing recovers (it is %d)." % int(round(rep)),
+			"options": [{"label": "Back", "cb": func(): _open_port_dialog(p)}]})
+		return
+	_price.rep_mult = RepMod.price_mult(rep)
+	_price.sell_bonus = 1.0
+	var goods: Dictionary = DB.section("goods")
+	var offers: Array = []
+	for gid in goods.keys():
+		if _price.stock(p, String(gid)) > 0:
+			offers.append([String(gid), _price.price(p, String(gid), true)])
+	offers.sort_custom(func(a, b): return float(a[1]) < float(b[1]))
+	var options: Array = []
+	for i in mini(5, offers.size()):
+		var gid: String = offers[i][0]
+		var pr: float = float(offers[i][1])
+		var gname: String = String(goods.get(gid, {}).get("name", gid))
+		options.append({"label": "%s  %dg" % [gname, int(pr)], "cb": func(): _buy_good(p, gid, gname)})
+	var cargo: Dictionary = sim.ship.get("cargo", {})
+	if cargo.size() > 0:
+		options.append({"label": "Sell all cargo", "cb": func(): _sell_cargo(p)})
+	options.append({"label": "Back", "cb": func(): _open_port_dialog(p)})
+	var standing: String = "Standing here: %+d%s." % [int(round(rep)), ", and they price by it" if rep < -60.0 else (", and they price by it" if rep >= 60.0 else "")]
+	hud.set_dialog({"title": "Market — " + String(p["name"]),
+		"text": "Crates, casks and a rumour of scandal. Prices move with every ship that ties up, and the harbourmaster takes his cut before the stuff hits the quay. " + standing,
+		"options": options})
+
+func _buy_good(p: Dictionary, gid: String, gname: String) -> void:
+	Game.player["ship"] = sim.ship
+	var r: Dictionary = _price.buy(Game.player, p, gid, 1, false)
+	if bool(r.get("ok", false)):
+		_add_log("Bought 1 %s for %d gold" % [gname, int(r.get("cost", 0))], Color(0.85, 0.85, 0.7))
+	else:
+		_add_log(String(r.get("error", "No deal")), Color(0.85, 0.5, 0.4))
+
+func _sell_cargo(p: Dictionary) -> void:
+	var cargo: Dictionary = sim.ship.get("cargo", {})
+	var total: int = 0
+	var bonus: float = RepMod.contraband_bonus(int(Game.player.get("renown", 0)))
+	for gid in cargo.keys():
+		var qty: int = int(cargo[gid])
+		if qty <= 0:
+			continue
+		Game.player["ship"] = sim.ship
+		_price.sell_bonus = 1.0 + (bonus if _price.is_contraband(String(gid)) else 0.0)
+		var r: Dictionary = _price.sell(Game.player, p, String(gid), qty, false)
+		if bool(r.get("ok", false)):
+			total += int(r.get("revenue", 0))
+	_price.sell_bonus = 1.0
+	if total > 0:
+		_add_log("Sold the lot for %d gold" % total, Color(0.85, 0.85, 0.7))
+	else:
+		_add_log("Nobody is buying today", Color(0.85, 0.5, 0.4))
+
+func _yard_screen(p: Dictionary) -> void:
+	var ids: Array = _yard_m.available(DB.section("ships"), p, int(Game.player.get("renown", 0)), float(Game.player.get("gold", 0.0)))
+	var options: Array = []
+	for sid in ids:
+		var def: Dictionary = DB.ship(String(sid))
+		if def.is_empty():
+			continue
+		var cost: float = _yard_m.price(def, p)
+		var sname: String = String(def.get("name", sid))
+		options.append({"label": "%s  %dg" % [sname, int(cost)], "cb": func(): _buy_ship_econ(p, String(sid), sname)})
+		if options.size() >= 4:
+			break
+	var rc: float = _yard_m.repair_cost(sim.ship, p)
+	if rc > 0.5:
+		options.append({"label": "Repair  %dg" % int(rc), "cb": func(): _repair_ship(p, rc)})
+	options.append({"label": "Fit-out", "cb": func(): _fitout_screen(p)})
+	if options.size() < 2:
+		options.append({"label": "Nothing in the yard", "cb": func(): _open_port_dialog(p)})
+	options.append({"label": "Back", "cb": func(): _open_port_dialog(p)})
+	hud.set_dialog({"title": "Shipyard — " + String(p["name"]),
+		"text": "The yard swings its cranes over half-finished ribs of oak. A bigger hull means more guns, more berths — and more mouths to feed.",
+		"options": options})
+
+func _buy_ship_econ(p: Dictionary, sid: String, sname: String) -> void:
+	Game.player["ship"] = sim.ship
+	var r: Dictionary = _yard_m.buy(Game.player, p, sid)
+	if not bool(r.get("ok", false)):
+		_add_log(String(r.get("error", "No deal")), Color(0.85, 0.5, 0.4))
+		return
+	var ns: Dictionary = r.get("new_ship", {})
+	shipdef = DB.ship(sid)
+	var crew: Array = Game.player.get("crew", [])
+	sim.setup(shipdef, String(ns.get("name", sname)), crew)
+	if not _guns_for(shipdef).is_empty():
+		sim.equip_cannons(_guns_for(shipdef))
+	sim.ship["cargo_cap"] = int(shipdef.get("cargo", 8))
+	if ns.get("cargo") is Dictionary:
+		sim.ship.cargo = (ns["cargo"] as Dictionary).duplicate(true)
+	sim.ship.pos = p["pos"]
+	_spawn_player_visual()
+	_apply_fitout(false)
+	_add_log("Bought %s" % sname, Color(0.9, 0.85, 0.5))
+
+func _repair_ship(p: Dictionary, _quote: float) -> void:
+	Game.player["ship"] = sim.ship
+	var r: Dictionary = _yard_m.repair(Game.player, p)
+	if bool(r.get("ok", false)):
+		_add_log("Hull patched for %d gold" % int(r.get("cost", 0)), Color(0.8, 0.85, 0.7))
+	else:
+		_add_log(String(r.get("error", "No work today")), Color(0.85, 0.5, 0.4))
+
+func _tavern_screen(p: Dictionary) -> void:
+	var options: Array = []
+	var pool: Array = _tavern_m.crew_for_hire(p, int(Game.player.get("renown", 0)), 3, _rng)
+	var cheap: float = RepMod.crew_price_mult(RepMod.rep_of(Game.player, String(p.get("id", "port"))))
+	for m in pool:
+		if not (m is Dictionary):
+			continue
+		var member: Dictionary = m
+		var cost: float = _tavern_m.hire_cost(member) * cheap
+		var first: String = String(member.get("name", "A hand")).split(" ")[0]
+		options.append({"label": "Hire %s  %dg" % [first, int(cost)], "cb": func(): _hire_member(member, cost)})
+	options.append({"label": "Buy a round of rum", "cb": func(): _grog()})
+	options.append({"label": "Contract board", "cb": func(): _contracts_screen(p)})
+	options.append({"label": "Back", "cb": func(): _open_port_dialog(p)})
+	hud.set_dialog({"title": "Tavern — " + String(p["name"]),
+		"text": "\"Rum's cheap and the talk's cheaper.\" They look for work the Crown would call theft, and they take shares instead of wages. A round of rum lifts the mood and sinks the aim.",
+		"options": options})
+
+func _hire_member(member: Dictionary, cost: float) -> void:
+	if float(Game.player.get("gold", 0.0)) < cost:
+		_add_log("Not enough gold for the signing purse", Color(0.85, 0.5, 0.4))
+		return
+	Game.player["gold"] = float(Game.player.get("gold", 0.0)) - cost
+	var cl: Array = Game.player.get("crew", [])
+	cl.append(member)
+	Game.player["crew"] = cl
+	sim.ship.crew = cl
+	_add_log("%s signs on" % String(member.get("name", "A hand")), Color(0.85, 0.85, 0.7))
+
+func _grog() -> void:
+	var r: Dictionary = _tavern_m.grog_issue(Game.player, sim.ship.crew)
+	_add_log("Rum served to %d souls, morale %+d" % [int(r.get("crew_served", 0)), int(float(r.get("morale_after", 0.0)) * 100.0) - 100], Color(0.9, 0.8, 0.5))
+
+func _gov_screen(p: Dictionary) -> void:
+	var cost: float = _gov_m.bribe_cost(float(Game.player.get("wanted", 0.0)), int(Game.player.get("renown", 0))) * RepMod.bribe_mult(int(Game.player.get("renown", 0)))
+	var options: Array = [
+		{"label": "Bribe  %dg" % int(cost), "cb": func(): _bribe(cost)},
+		{"label": "Back", "cb": func(): _open_port_dialog(p)},
+	]
+	hud.set_dialog({"title": "Governor — " + String(p["name"]),
+		"text": "A portrait of the Empress, a chart with too many red marks, and a man who prices silence by the barrel.",
+		"options": options})
+
+func _bribe(cost: float) -> void:
+	var r: Dictionary = _gov_m.bribe(Game.player, float(Game.player.get("wanted", 0.0)), String(_region().get("id", "")))
+	if bool(r.get("ok", false)):
+		# a Corsair's name is worth a discount: the governor's book charges full price, so
+		# hand back the difference between what was on the placard and what he took
+		var took: float = float(r.get("cost", cost))
+		if took > cost:
+			Game.player["gold"] = float(Game.player.get("gold", 0.0)) + (took - cost)
+		_add_log("The Governor looks the other way for %d gold" % int(cost), Color(0.85, 0.85, 0.7))
+	else:
+		_add_log(String(r.get("error", "His price is higher")), Color(0.85, 0.5, 0.4))
+
+# ------------------------------------------------------------------ prisoners, contracts, fit-out
+
+## The enemy crew below decks: as many as the cabins hold, ransomed later on a quay.
+func _take_prisoners(e) -> void:
+	if e == null:
+		return
+	var cap: int = _prisoner_cap()
+	if cap <= 0:
+		return
+	var pris: Array = Game.player.get("prisoners", [])
+	var crew: Array = e.sim.ship.crew
+	var taken: int = 0
+	for m in crew:
+		if pris.size() >= cap:
+			break
+		var md: Dictionary = m
+		if float(md.get("health", 1.0)) <= 0.05:
+			continue
+		var p: Dictionary = md.duplicate(true)
+		p["prisoner"] = true
+		p["ransom"] = _prisoner.ransom_value(p)
+		pris.append(p)
+		taken += 1
+	if taken > 0:
+		Game.player["prisoners"] = pris
+		if pris.size() >= cap:
+			_add_log("%d prisoners taken below — the irons are full" % taken, Color(0.8, 0.78, 0.62))
+		else:
+			_add_log("%d prisoners taken below" % taken, Color(0.8, 0.78, 0.62))
+
+func _prisoner_cap() -> int:
+	var lay = Layout.new(shipdef)
+	var alloc: Dictionary = lay.apply(Game.player.get("alloc", lay.default_alloc()))
+	var st: Dictionary = lay.stats(alloc)
+	return int(st.get("prisoner_cap", 0))
+
+func _prisoner_screen(p: Dictionary) -> void:
+	var pris: Array = Game.player.get("prisoners", [])
+	var cap: int = _prisoner_cap()
+	var options: Array = []
+	for m in pris:
+		var who: Dictionary = m
+		var first: String = String(who.get("name", "A prisoner")).split(" ")[0]
+		var r: float = _prisoner.ransom_value(who)
+		options.append({"label": "%s  ransom %dg" % [first, int(r)], "cb": func(): _prisoner_detail(p, who)})
+	if pris.size() > cap:
+		var over: int = pris.size() - cap
+		options.append({"label": "Maroon %d over the berths" % over, "cb": func(): _prisoner_maroon_excess(p)})
+	options.append({"label": "Back", "cb": func(): _open_port_dialog(p)})
+	var text: String = "%d souls in irons, room for %d. A ransom is paid by a factor on the quay; a pressed man signs at 0.15 loyalty; a slave dealer only deals where the black market has a door." % [pris.size(), cap]
+	hud.set_dialog({"title": "Prisoners — " + String(p["name"]), "text": text, "options": options})
+
+func _prisoner_detail(p: Dictionary, m: Dictionary) -> void:
+	var first: String = String(m.get("name", "A prisoner")).split(" ")[0]
+	var ransom: float = _prisoner.ransom_value(m)
+	var svc: Array = p.get("services", [])
+	var options: Array = [
+		{"label": "Ransom  %dg" % int(ransom), "cb": func(): _prisoner_ransom(p, m)},
+		{"label": "Press into service", "cb": func(): _prisoner_impress(p, m)},
+		{"label": "Maroon (heat +2, +1 renown)", "cb": func(): _prisoner_maroon(p, m)},
+		{"label": "Back", "cb": func(): _prisoner_screen(p)},
+	]
+	if svc.has("black_market"):
+		var price: float = _prisoner.slave_price(m, int(Game.player.get("renown", 0)), true)
+		options.append({"label": "Sell  %dg" % int(price), "cb": func(): _prisoner_sell(p, m)})
+	hud.set_dialog({"title": "In irons — " + first,
+		"text": "%s, %s. Skill: gunner %.2f, sailor %.2f. Injury: %s." % [String(m.get("name", "A prisoner")), String(m.get("archetype", "hand")), float(m.get("skills", {}).get("gunner", 0.0)), float(m.get("skills", {}).get("sailor", 0.0)), String(m.get("injury", "none"))],
+		"options": options})
+
+func _prisoner_remove(m: Dictionary) -> void:
+	var pris: Array = Game.player.get("prisoners", [])
+	pris.erase(m)
+	Game.player["prisoners"] = pris
+
+func _prisoner_ransom(p: Dictionary, m: Dictionary) -> void:
+	var r: Dictionary = _prisoner.apply_ransom(Game.player, m)
+	_prisoner_remove(m)
+	RepMod.add(Game.player, String(p.get("id", "port")), 3.0)
+	_add_log(String(r.get("text", "Ransom paid")), Color(0.85, 0.85, 0.6))
+	_prisoner_screen(p)
+
+func _prisoner_impress(p: Dictionary, m: Dictionary) -> void:
+	var st: Dictionary = Layout.new(shipdef).stats(Layout.new(shipdef).apply(Game.player.get("alloc", {})))
+	var cap: int = int(st.get("crew_max", 4))
+	if (sim.crew_alive() as Array).size() >= cap:
+		_add_log("No berth left for him — not even a hammock", Color(0.85, 0.6, 0.4))
+		_prisoner_screen(p)
+		return
+	var c: Dictionary = _prisoner.impress(m)
+	var crew: Array = Game.player.get("crew", [])
+	crew.append(c)
+	Game.player["crew"] = crew
+	sim.ship.crew = crew
+	_prisoner_remove(m)
+	_add_log("%s is pressed into service (loyalty 0.15)" % String(m.get("name", "A prisoner")), Color(0.8, 0.8, 0.7))
+	_prisoner_screen(p)
+
+func _prisoner_sell(p: Dictionary, m: Dictionary) -> void:
+	var price: float = _prisoner.slave_price(m, int(Game.player.get("renown", 0)), true)
+	Game.player["gold"] = float(Game.player.get("gold", 0.0)) + price
+	var svc: Array = p.get("services", [])
+	var fav: String = String(p.get("faction", "neutral"))
+	if fav == "crown":
+		Game.player["wanted"] = clampf(float(Game.player.get("wanted", 0.0)) + 6.0, 0.0, 100.0)
+	_prisoner_remove(m)
+	_add_log("%s sold for %d gold at the back door" % [String(m.get("name", "A prisoner")).split(" ")[0], int(price)], Color(0.85, 0.85, 0.6))
+	_prisoner_screen(p)
+
+func _prisoner_maroon(p: Dictionary, m: Dictionary) -> void:
+	var r: Dictionary = _prisoner.maroon(m)
+	Game.player["wanted"] = clampf(float(Game.player.get("wanted", 0.0)) + float(r.get("heat", 2.0)) * 1.5, 0.0, 100.0)
+	Game.player["renown"] = int(Game.player.get("renown", 0)) + int(r.get("renown", 1))
+	_prisoner_remove(m)
+	RepMod.add(Game.player, String(p.get("id", "port")), -2.0)
+	_add_log(String(r.get("text", "Marooned")), Color(0.85, 0.7, 0.5))
+	_prisoner_screen(p)
+
+func _prisoner_maroon_excess(p: Dictionary) -> void:
+	var pris: Array = Game.player.get("prisoners", [])
+	var cap: int = _prisoner_cap()
+	var n: int = 0
+	while pris.size() > cap and n < 12:
+		var m: Dictionary = pris[pris.size() - 1]
+		var r: Dictionary = _prisoner.maroon(m)
+		Game.player["wanted"] = clampf(float(Game.player.get("wanted", 0.0)) + float(r.get("heat", 2.0)) * 1.5, 0.0, 100.0)
+		Game.player["renown"] = int(Game.player.get("renown", 0)) + int(r.get("renown", 1))
+		pris.remove_at(pris.size() - 1)
+		n += 1
+	Game.player["prisoners"] = pris
+	_add_log("%d marooned to make room in the irons" % n, Color(0.85, 0.7, 0.5))
+	_prisoner_screen(p)
+
+# --- contract board
+
+func _contract_ready(c: Dictionary) -> bool:
+	var kind: String = String(c.get("kind", "bounty"))
+	if kind == "escort":
+		return int(Game.player.get("contract_visits", 0)) >= 1
+	if kind == "smuggle":
+		var gid: String = String(c.get("target", "")).replace("cargo_", "")
+		return int(sim.ship.cargo.get(gid, 0)) >= 5
+	return int(Game.player.get("contract_progress", 0)) >= 2
+
+func _contracts_screen(p: Dictionary) -> void:
+	var active: Dictionary = Game.player.get("contract_active", {})
+	var options: Array = []
+	var text: String = ""
+	if active.is_empty():
+		var board_list: Array = _contracts.board(p, int(Game.player.get("renown", 0)))
+		for c in board_list:
+			var cc: Dictionary = c
+			var title: String = String(cc.get("title", "Job"))
+			var reward: float = float(cc.get("reward", 0.0))
+			options.append({"label": "%s  %dg" % [title, int(reward)], "cb": func(): _contract_take(p, cc)})
+		text = "Pins and tape on the wall: %d offers. Take one, do the work, and bring the story back to this bar. One contract at a time." % board_list.size()
+	else:
+		var at: String = String(active.get("title", "Contract"))
+		var ready: bool = _contract_ready(active)
+		options.append({"label": "Turn in %s" % at if ready else "Turn in %s (not yet)" % at, "cb": func(): _contract_turn_in(p)})
+		options.append({"label": "Abandon it", "cb": func(): _contract_abandon(p)})
+		text = "%s  %s" % [String(active.get("desc", "")), "The keeper opens the book — the work is done." if ready else "Not finished yet."]
+	options.append({"label": "Back", "cb": func(): _open_port_dialog(p)})
+	hud.set_dialog({"title": "Contract board — " + String(p["name"]), "text": text, "options": options})
+
+func _contract_take(p: Dictionary, c: Dictionary) -> void:
+	if not _contracts.accept(Game.player, c):
+		_add_log("Not yet — that one wants a bigger name, or the last fragment", Color(0.85, 0.6, 0.4))
+		_contracts_screen(p)
+		return
+	var cc: Dictionary = c.duplicate(true)
+	Game.player["contract_active"] = cc
+	Game.player["contract_title"] = String(cc.get("title", ""))
+	Game.player["contract_progress"] = 0
+	Game.player["contract_visits"] = 0
+	_add_log("Contract taken: %s (%dg on delivery)" % [String(cc.get("title", "Job")), int(cc.get("reward", 0))], Color(0.85, 0.85, 0.6))
+	_contracts_screen(p)
+
+func _contract_turn_in(p: Dictionary) -> void:
+	var c: Dictionary = Game.player.get("contract_active", {})
+	if c.is_empty():
+		_contracts_screen(p)
+		return
+	if not _contract_ready(c):
+		_add_log("The job is not done yet", Color(0.85, 0.6, 0.4))
+		_contracts_screen(p)
+		return
+	var r: Dictionary = _contracts.complete(Game.player, c)
+	Game.player.erase("contract_active")
+	Game.player.erase("contract_title")
+	Game.player.erase("contract_progress")
+	Game.player.erase("contract_visits")
+	_add_log(String(r.get("text", "Paid.")), Color(0.9, 0.85, 0.55))
+	hud.set_dialog({"title": "Contract paid",
+		"text": String(r.get("text", "")),
+		"options": [
+			{"label": "Back to the board", "cb": func(): _contracts_screen(p)},
+			{"label": "Back to the quay", "cb": func(): _open_port_dialog(p)}]})
+
+func _contract_abandon(p: Dictionary) -> void:
+	Game.player.erase("contract_active")
+	Game.player.erase("contract_title")
+	Game.player.erase("contract_progress")
+	Game.player.erase("contract_visits")
+	_add_log("The contract is abandoned; the keeper tears the page", Color(0.8, 0.7, 0.6))
+	_contracts_screen(p)
+
+func _contract_plunder_step() -> void:
+	if Game.player.get("contract_active", {}) != null and Game.player.has("contract_active"):
+		Game.player["contract_progress"] = int(Game.player.get("contract_progress", 0)) + 1
+
+# --- fit-out (deck space allocation)
+
+func _fitout_screen(p: Dictionary) -> void:
+	var lay = Layout.new(shipdef)
+	var alloc: Dictionary = lay.apply(Game.player.get("alloc", lay.default_alloc()))
+	Game.player["alloc"] = alloc
+	var st: Dictionary = lay.stats(alloc)
+	var cats: Array = [["cannon_bays", "Cannon bays"], ["crew_berths", "Berths"], ["cargo_holds", "Holds"], ["cabins", "Cabins"], ["sail_deck", "Sail deck"]]
+	var options: Array = []
+	for c in cats:
+		var key: String = c[0]
+		var nm: String = c[1]
+		options.append({"label": "+ %s  (%d)" % [nm, int(alloc.get(key, 0))], "cb": func(): _fitout_bump(p, key, 1)})
+		options.append({"label": "- %s" % nm, "cb": func(): _fitout_bump(p, key, -1)})
+	options.append({"label": "Yard plan (reset)", "cb": func(): _fitout_reset(p)})
+	options.append({"label": "Back", "cb": func(): _open_port_dialog(p)})
+	var text: String = "Deck space %d of %d used.  %d guns, %d berths, hold %d, %d irons, speed x%.2f, turn x%.2f." % [lay.used(alloc), lay.space_total(), int(st.get("cannon_slots", 0)), int(st.get("crew_max", 0)), int(st.get("cargo", 0)), int(st.get("prisoner_cap", 0)), float(st.get("speed_mult", 1.0)), float(st.get("turn_mult", 1.0))]
+	hud.set_dialog({"title": "Fit-out — " + String(p["name"]), "text": text, "options": options})
+
+func _fitout_bump(p: Dictionary, key: String, delta: int) -> void:
+	var lay = Layout.new(shipdef)
+	var alloc: Dictionary = lay.apply(Game.player.get("alloc", lay.default_alloc()))
+	var na: Dictionary = alloc.duplicate(true)
+	na[key] = int(na.get(key, 0)) + delta
+	if not lay.is_legal(na):
+		_add_log("No deck space left for that" if delta > 0 else "Cannot take that away", Color(0.85, 0.6, 0.4))
+		_fitout_screen(p)
+		return
+	Game.player["alloc"] = na
+	_apply_fitout(true)
+	_fitout_screen(p)
+
+func _fitout_reset(p: Dictionary) -> void:
+	var lay = Layout.new(shipdef)
+	Game.player["alloc"] = lay.default_alloc()
+	_apply_fitout(true)
+	_fitout_screen(p)
+
+func _apply_fitout(announce: bool = true) -> Dictionary:
+	var lay = Layout.new(shipdef)
+	var alloc: Dictionary = lay.apply(Game.player.get("alloc", lay.default_alloc()))
+	Game.player["alloc"] = alloc
+	var st: Dictionary = lay.stats(alloc)
+	sim.ship["crew_max"] = int(st.get("crew_max", 4))
+	sim.ship["cargo_cap"] = int(st.get("cargo", 8))
+	sim.ship["ration_cap"] = int(st.get("ration_cap", 24))
+	Game.player["speed_mult"] = float(st.get("speed_mult", 1.0))
+	Game.player["turn_mult"] = float(st.get("turn_mult", 1.0))
+	Game.player["morale_bonus"] = float(st.get("morale", 0.0))
+	_refit_guns(int(st.get("cannon_slots", shipdef.get("cannon_slots", 1))))
+	if announce:
+		_add_log("Refitted: %d guns, %d berths, hold %d, speed x%.2f" % [int(st.get("cannon_slots", 0)), int(st.get("crew_max", 0)), int(st.get("cargo", 0)), float(st.get("speed_mult", 1.0))], Color(0.85, 0.85, 0.6))
+	return st
+
+func _refit_guns(want: int) -> void:
+	var guns: Array = _guns_for(shipdef)
+	if guns.is_empty() or want <= 0:
+		return
+	sim.equip_cannons(guns.slice(0, mini(want, guns.size())))
+
+# ------------------------------------------------------------------ hud state
+
+func hud_state() -> Dictionary:
+	if sim == null or sim.ship.is_empty():
+		return {}
+	var s: Dictionary = sim.ship
+	var region := _region()
+	var blips: Array = []
+	for p in ports:
+		var rel: Vector2 = (p["pos"] - s.pos) / 700.0
+		if absf(rel.x) < 1.0 and absf(rel.y) < 1.0:
+			blips.append({"p": rel, "c": Color(0.85, 0.69, 0.29), "r": 3.5})
+	for e in enemies:
+		if bool(e.get("dead", false)):
+			continue
+		var rel2: Vector2 = (e.sim.ship.pos - s.pos) / 700.0
+		if absf(rel2.x) < 1.0 and absf(rel2.y) < 1.0:
+			var col: Color = Color(0.85, 0.3, 0.25) if String(e.kind) == "naval" else Color(0.75, 0.6, 0.3)
+			var esize: Dictionary = DB.ship(String(e.def_id)).get("size", {})
+			var elen: float = float(esize.get("length", 12.0))
+			blips.append({"p": rel2, "c": col, "r": clampf(1.5 + elen * 0.055, 2.0, 6.0),
+				"tri": true, "hdg": float(e.sim.ship.heading), "len": elen})
+	for b in beasts:
+		var relb: Vector2 = (b["pos"] - s.pos) / 700.0
+		if absf(relb.x) < 1.0 and absf(relb.y) < 1.0:
+			blips.append({"p": relb, "c": Color(0.62, 0.45, 0.85), "r": 4.5})
+	Game.player["ship_def"] = String(shipdef.get("id", "skiff"))
+	var psize: Dictionary = shipdef.get("size", {})
+	blips.append({"p": Vector2.ZERO, "c": Color(0.9, 0.95, 0.9), "r": 3.0, "tri": true,
+		"hdg": float(s.heading), "len": float(psize.get("length", 6.5))})
+	var secs: float = fmod(world_time * 60.0, 86400.0)
+	var clock: String = "%02d:%02d" % [int(secs / 3600.0) % 24, int(fmod(secs, 3600.0) / 60.0)]
+	return {
+		"gold": Game.player.get("gold", 0.0),
+		"renown": Game.player.get("renown", 0),
+		"wanted": Game.player.get("wanted", 0.0),
+		"crew": (sim.crew_alive() as Array).size(), "crew_max": s.get("crew_max", 0),
+		"day": int(Game.day), "clock": clock,
+		"hull": s.hull, "hull_max": s.hull_max,
+		"sail_hp": s.sail_hp, "water": s.water,
+		"leaks": (s.leaks as Array).size(), "pumpers": 1 if hud.fire_flags.get("pump", false) else 0,
+		"ship_name": s.name, "ship_class": String(shipdef.get("name", "")),
+		"region": region.get("name", "Open Sea"), "danger": region.get("danger", 0.0),
+		"blips": blips, "prompt": _prompt, "in_combat": in_combat,
+		"log": log_lines, "speed": s.speed,
+		"dig_ready": _dig_ready(),
+		"stash": float(Game.player.get("stash", 0.0)),
+		"deaths": int(Game.player.get("deaths", 0)),
+		"corpse_dist": _corpse_distance(),
+		"captain_look": _captain_look(),
+		"wind": _wind_cache,
+		"point": String(Game.player.get("point_of_sail", "running")),
+		"drift": float(Game.player.get("drift", 0.0)),
+		"course_on": bool(Game.player.get("course_on", false)),
+		"course": _course_name(float(Game.player.get("course", sim.ship.heading))),
+		"rations": int(Game.player.get("rations", 0.0)),
+		"water_store": int(Game.player.get("water", 0.0)),
+		"days_food": float(Game.player.get("rations", 0.0)) / maxf(0.01, 0.12 * float(Game.player.get("crew", []).size())),
+		"days_water": float(Game.player.get("water", 0.0)) / maxf(0.01, 0.12 * 1.3 * float(Game.player.get("crew", []).size())),
+		"mutiny_risk": float(Game.player.get("mutiny_risk", 0.0)),
+		"cargo_used": Cargo.used(sim.ship.cargo),
+		"cargo_cap": int(sim.ship.get("cargo_cap", 8)),
+		"cargo_ratio": Cargo.load_ratio(sim.ship.cargo, int(sim.ship.get("cargo_cap", 8))),
+		"kn_lost": float(shipdef.get("speed", 5.0)) * Cargo.FULL_LOAD_PENALTY * Cargo.load_ratio(sim.ship.cargo, int(sim.ship.get("cargo_cap", 8))),
+		"chased": _is_chased(),
+		"prisoners": (Game.player.get("prisoners", []) as Array).size(),
+		"contract": String(Game.player.get("contract_title", "")),
+		"title": String(RepMod.title_for(int(Game.player.get("renown", 0))).get("title", "Deckhand")),
+		"at_port": not _near_port.is_empty(),
+		"port_name": String(_near_port.get("name", "")),
+		"rep_here": RepMod.rep_of(Game.player, String(_near_port.get("id", "port"))) if not _near_port.is_empty() else -999.0,
+	}

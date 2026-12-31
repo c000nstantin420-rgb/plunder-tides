@@ -1,0 +1,333 @@
+# Activity log — Plunder Tides
+
+## Night 1 (2026-12-31)
+
+### 01:25–01:35 — Skeleton (orchestrator)
+- Project created at /home/constantin/Documents/plunder-tides (Godot 4.7.2, GL Compatibility).
+- Autoloads DB / Bus / Game / Save, save_lib with Vector2 JSON roundtrip.
+- `tests/run_all.sh` + `tests/test_selftest.gd` → `RESULT passes=4 fails=0`, `ALL SUITES OK`.
+
+### 01:30–02:00 — Render layer (orchestrator)
+- scripts/render/ship_mesh.gd: procedural low-poly hull (14 stations x 8 profile), deck, bowsprit,
+  rails, masts, two square sails per mast. Vertex-colour materials, cache per size.
+- scripts/render/water.gdshader + water_body.gd: camera-following 128x128 grid (420 m), analytic
+  wave normals, depth tint from vertex colour, crest and shore foam, wind streaks.
+- scripts/render/terrain_chunks.gd: 256 m chunks, 20 samples, vertex-colour bands + slope darkening.
+- scripts/render/camera_rig.gd: fixed-north top-down, pitch 56°, fov 38, soft follow, pinch zoom 34–320.
+- scripts/render/wake_trail.gd + wake.gdshader: foam ribbon from aged points, noise-broken alpha.
+- scripts/render/crew_figure.gd: procedural low-poly crew bodies from the `look` dict (skin/hair/hat/
+  beard/shirt/height/build), ~30 boxes per figure, deck placement, hidden beyond 110 m.
+- scripts/render/port_town.gd: merged ArrayMesh per port — quay, houses with gable roofs, lit
+  windows, lighthouse, moored boats, anchored to `world.nearest_land`.
+- scripts/ui/hud.gd: canvas-drawn HUD (top bar, wanted, minimap with contact chevrons, ship panel,
+  joystick, PORT/STBD/BOARD/PUMP, DOCK, zoom, dialog box with options).
+- scripts/ui/chart.gd: chart overlay (M) — islands from chunk features, ports, trade routes,
+  region danger haze, player triangle, legend.
+
+### 02:00–02:40 — Wave 1 subagents (4 parallel), results verified by the orchestrator
+| module | files | test |
+|---|---|---|
+| world gen | scripts/world/world_gen.gd (802 lines) | `RESULT passes=27 fails=0` (553 ms, 200 chunks in 50–63 ms) |
+| data | scripts/data/{ships,cannons,goods,crew_archetypes,upgrades,navy_tiers}.gd | `RESULT passes=83 fails=0` |
+| crew gen | scripts/crew/crew_gen.gd + scripts/data/crew_names.gd | `RESULT passes=23 fails=0` (987 distinct names per 1000) |
+| combat sim | scripts/combat/{ship_sim,boarding}.gd | `RESULT passes=111 fails=0` (flood 833.4 s, 8 hits to sink) |
+
+Measured: sloop 12-pdr sinks the skiff in 7 hits; skiff 4-pdr needs 50 hits on a sloop.
+
+### 02:40–03:20 — Integration (orchestrator)
+- scripts/main.gd rewritten around ShipSim: player ship, enemy spawns (merchant/naval), salvo fire
+  with tracer + splash, boarding via Boarding, plunder with gold/cargo/heat/renown, capture on
+  hull 0 (respawn at spawn point, gold -40, wanted -25), port dialogs (market / yard / tavern /
+  governor), day tick with rations, heat decay, chart overlay.
+- Verified live: 3 enemies spawn within 450 m; 4x 4-pdr hits → enemy hull 130 → 118 and 3 leaks;
+  boarding 3 vs 10 crew loses as expected (log "Repulsed"); gold/renown unchanged on a loss.
+- Screenshots inspected: shots/boot2.png (ship + HUD), shots/sail3.png (water), shots/port3.png
+  (quay + boats), shots/port4.png (town + lighthouse at 160 m), shots/combat2.png, shots/chart2.png.
+- Fixes this round: water LIGHT identifier (spatial shader), wake hidden under waves (raised to y=1.0),
+  wake banding (noise alpha), guns had no stats (equip_cannons now passes full cannon defs),
+  merchant flee only when the player is a threat, board flag consumed once, enemy crew scaled by tier,
+  top bar spacing, off-screen contact chevrons, chart island clutter (min radius 26 m, label culling,
+  danger as circles).
+
+### 03:20–04:00 — AI + economy wired into the loop (orchestrator)
+- Enemy AI now comes from scripts/ai/*: merchant (flee only when the player is a threat,
+  renown surrender), navy (broadside orbit, boarding, retreat), director (0-3 spawn intents,
+  hunter fleet at wanted >= 60 spawning 2 ships via `fleet_for`). local fallback AI removed.
+- Economy screens now use scripts/econ/*: market (`begin_visit`, price, stock, buy, sell),
+  shipyard (`available`, `price`, `buy`, `repair_cost`, `repair`), tavern (`crew_for_hire`,
+  `hire_cost`, `grog_issue`), governor (`bribe_cost`, `bribe`).
+- Verified live: market over Ravenmouth lists 6 options, buying rum took 60 -> 42.9 gold and
+  put rum in the hold; tavern 5 options; governor 2 options; repair quote 0 at full hull.
+  Godot errors: only the V-Sync driver warning.
+- Dialog layout fix: panel height now derives from the option count (up to 4 columns x N rows);
+  before the fix a 6-option market overflowed its frame (shots/market1.png vs market2.png).
+
+### 04:00 — test state
+- `bash tests/run_all.sh`: all suites green EXCEPT `tests/test_roster.gd` (171 passes / 5 fails)
+  which is still being written by the running subagent. Do not trust that suite until the child
+  reports; it also flags `DB.` inside scripts/ui/crew_screen.gd (autoload in a UI module).
+
+### 04:00–05:00 — Sinking, lifeboats, hidden reserve, souls-like loop (orchestrator + subagent)
+- `scripts/loop/fate.gd` (subagent, `RESULT passes=307 fails=0`): `escape_roll`, `stash_share`,
+  `corpse_marker`, `can_recover`, `capture_outcome`, `restart_penalty`.
+- Scene wiring in `scripts/main.gd`:
+  - plunder splits 25 % into `Game.player.stash`, 75 % into the purse (`shots` check: "Bought rum"
+    run showed 60 -> 42.9 gold; plunder log now reads "N gold, M stashed").
+  - hull 0 no longer teleports you home: `fate.escape_roll` decides lifeboat vs capture.
+  - escape: crew trimmed to survivors, hull becomes a stolen fisher with 22 hull, wanted -20,
+    renown +2, purse dropped as a wreck marker.
+  - capture: `capture_outcome` → ransom dialog only at renown >= 400 AND mean crew skill >= 0.5
+    (ransom = min(stash x 0.8, 400 + renown)), else gallows → `restart_penalty` (renown halved,
+    stash halved, deaths +1, wrecked ship becomes a stolen fisher at the nearest haven).
+  - third outcome 'fled' (renown >= 700 and stash > 0): the name talks you out of the noose —
+    renown x 0.85, stash untouched, ship lost. Measured: renown 800 → 680, stash 100 → 100,
+    log "Fled the yardarm on your name alone".
+  - wreck recovery: walking within 40 m restores the purse + cargo; stale after 3 game days;
+    chart draws a red cross with the gold amount; HUD shows "WRECK <n>m" and "DEATHS n".
+- Measured in the live build (1280x800, llvmpipe): sink at gold 240 / stash 300 → purse 0,
+  wreck marker 240 g, escape succeeded → fisher hull 22, crew 3 → 2, stash 300 intact;
+  gallows path halved renown, ransom dialog appeared with crew mean skill 0.9 (720 g) and was
+  absent at mean skill 0.23 — the gate works as designed.
+
+### Test state at 05:00
+- `bash tests/run_all.sh` → `ALL SUITES OK`, 1191 assertions: fate 307, roster 206, econ 155,
+  combat 111, quests 95, ai 93, data 83, portrait 55, layout 32, world 27, crew 23, selftest 4.
+
+### 05:00–06:00 — Crew screen, portraits, mutiny wired into the loop
+- `scripts/ui/crew_screen.gd` is now a live overlay: `crew_screen` child of main, opened with C or
+  the CREW button, ESC closes it, refreshed every 0.75 s while open.
+- `scripts/ui/portrait_gen.gd` drives the captain bust in the ship panel (42x42, cached by
+  look signature) — 96x96 ImageTexture, so it also feeds the roster rows later.
+- `_crew_state()` copies `Game.player.rations` / `.water` into `sim.ship.rations` /
+  `sim.ship.water_store` before opening the overlay (without this the panel read "0.0 days"
+  for both — first screenshot showed it, fixed).
+- Mutiny is real now: every game hour `roster.mutiny_risk(crew, gold, rations_ratio,
+  recent_loot)` is rolled at `risk/24`; on a hit one random crew member leaves with 30 % of the
+  purse and a dialog names the risk percentage. `_recent_loot` decays 12 g/s and rises on plunder.
+- Screenshots: `shots/crew1.png` (roster: 3 rows, busts, skill bars, MOR/HPT/LOY, provisions,
+  mutiny 47 %, "Muster stations"), `shots/hud_portrait1.png` / `hud_portrait2.png` (bust in the
+  ship panel; first pass overlapped the HULL bar, now 42x42 at py+2).
+
+### Test state at 06:00
+- `ALL SUITES OK`, 1192 assertions (adds traits-parity work and treasure/expedition modules to
+  two subagents still running).
+
+### 06:00–06:30 — Traits, treasure charts, shore parties in the loop
+- `scripts/data/traits.gd` (subagent, `RESULT passes=119 fails=0`): 16 traits with weights,
+  `weight()/ids()/display()`; `roster.gd` now reads it instead of its local table.
+- Fixed a content bug the trait sweep exposed: `crew_gen.gd` rolled from 10 ids of which four
+  (`steady`, `lucky`, `veteran`, `saint`) never existed in the data — those 40 % of crew read
+  neutral everywhere. Now rolls the real 16 ids, morale/loyalty/effort come from trait weights,
+  and `tests/test_crew_gen.gd` was updated (23/0).
+- Treasure (`scripts/quest/treasure.gd`, 134/0) is wired: port option "Charts & shore" buys a
+  chart for 140 g; the active chart shows a hint line ("South-west, 835 fathoms, beneath the
+  split rock"), draws a circled X with the distance on the chart, and enables `DIG [F]` within
+  35 m. Dig splits 25 % into the hidden reserve (measured: 894 g dug -> 670.5 purse + 223.5 stash).
+- Shore parties (`scripts/quest/expedition.gd`, 180/0): `_dispatch_party` sends 2-4 hands with
+  rope + cutlass, `_step_expeditions` runs them hourly with the region danger, `_landing_return`
+  pays gold, adds goods, takes prisoners into the crew and writes wounds/deaths back onto the
+  roster by member id (measured: 534 g, 2 wounded, 0 dead; earlier run 331 g with 2 dead).
+- Screenshots: `shots/chart_x1.png` (chart with "X 1212m" marker, no legend overlap).
+
+### Test state at 06:30
+- `ALL SUITES OK`, 1598 assertions over 15 suites (traits 119, expedition 180, treasure 134,
+  fate 307, roster 206, econ 155, combat 111, quests 95, ai 93, data 83, portrait 56, layout 32,
+  world 27, crew 23, selftest 4).
+
+### Open for the next session
+1. `scripts/ship/layout.gd` fit-out UI in the shipyard screen (allocation sliders/steppers).
+2. Prisoner handling screen: sell to a slave market, press into service, ransom.
+3. Tuning: skiff 4-pdr vs sloop (3 dmg vs 130 hull) — gate by port tier or teach "rob fishers first";
+   measure hits-to-sink for every ship pair in a test.
+4. Sirens and sea monsters exist as AI modules but never spawn as entities (only a log line).
+5. Uninstall the Godot dev bridge (`godot_health uninstall_bridge`) before any export.
+
+### 03:08–03:18 — Coordinator pass 2 yielded to a live concurrent session
+- Baseline measured before yielding: `bash tests/run_all.sh` -> `ALL SUITES OK`, 16 suites,
+  1762 assertions (wind 137 added since the last log entry), 12.2 s wall.
+- A second coordinator session was already running in this tree while this pass started:
+  it created `scripts/render/props.gd` 03:07, `scripts/sea/wind.gd` 03:07,
+  `scripts/ui/chart.gd`+`hud.gd` 03:06, `scripts/ship/cargo.gd` + `tests/test_cargo.gd` 03:12,
+  `scripts/render/buildings.gd` 03:13, `scripts/render/ocean.gd` 03:14 and edited
+  `main.gd` 03:12/03:14 and `terrain_chunks.gd` 03:16, with live headless probes in between.
+  Two writers on one tree = lost updates, so this pass wrote nothing into the project.
+- Verified read-only in the live build (1280x800, llvmpipe, `:99`): `shots/g3_shore.png`.
+  Terrain bands + surf ring + props do render; the chunk stats for the port chunk are
+  beach 52 / grass 229 / jungle 162 verts, 11 props (5 palms), 965 tris.
+  Spawn view shows no land because the nearest coast is ~90 m out and the half-view is
+  ~66 m at dist 120 — framing, not a missing-feature bug.
+- Concrete defect found and left unfixed on purpose (owner is the live session):
+  `scripts/ui/hud.gd:270,272` draws the point of sail at `kx+36` and the helm text at
+  `kx+100`; "BROAD REACH" at 10 px is ~66 px wide, so it prints over "HELM MAN".
+
+### 06:02 — Baseline check (orchestrator, cron)
+- A windowed Godot from the 05:30 pass was still running at 352 % CPU for 32 min with no file
+  newer than 25 min → zombie, killed (see `.hermes/plans/BUSY.md`, now deleted: the tree is quiet).
+- `bash tests/run_all.sh` → `ALL SUITES OK`, 20 suites, 2370 assertions, 0 fails.
+
+### 06:05–08:50 — Wave 5: prisoners, balance gate, leviathans, fit-out, contracts
+Contract: `.hermes/plans/plunder-tides-wave5-contract.md` (3 children, 3 owned file sets,
+no overlap with `main.gd`). Measured wall clock 14 min, all three returned.
+
+| child | files | RESULT |
+|---|---|---|
+| A prisoners | `scripts/crew/prisoner.gd` (ransom_value/impress/maroon/slave_price/capacity/excess/take/apply_ransom), `tests/test_prisoner.gd` | `passes=77 fails=0` |
+| B balance | `tests/test_balance.gd`, tuned `scripts/data/cannons.gd` (24-pdr 18→21, 32-pdr 24→40) and `scripts/data/ships.gd` (line_a 880→760, line_b 820→740 hull) | `passes=188 fails=0`, 256 pairs, 4.3 s |
+| C leviathans | `scripts/render/monster_mesh.gd` (kraken 4392 v / 1464 t / r 8.96 m / surface 0.99 m, siren 2214 v / 738 t / r 3.84 m / 1.44 m), `tests/test_monster_art.gd` | `passes=153 fails=0` |
+
+Balance matrix (hits to sink, best legal round gun, point blank): sloop→skiff 7, skiff→sloop 50,
+sloop→sloop 17, brig→sloop 12, galleon→brig 13, frigate→galleon 20, line→frigate 15,
+flagship→line 19. All 256 pairs identical on a second run.
+
+Orchestrator integration in `scripts/main.gd` (nothing else touched):
+- **Beasts are real entities** (`beasts[]`, `_spawn_beast/_beast_step/_hit_beast`): a director
+  intent "monster"/"siren" now spawns the mesh + `MonsterAI`/`SirenAI` instead of a log line.
+  One at a time; blips drawn purple; kraken claws 5 dmg / 2.4 s at < radius+18 m, 3 hits drive it
+  off (+10 renown); siren pulls the ship (pull × 6 m/s), takes low-charisma crew over the side,
+  and vanishes after 20 s without prey. Wake splashes every 0.3 s while moving.
+- **Prisoners**: plunder takes the enemy crew up to `cabins × 2` into
+  `Game.player["prisoners"]` (ransom pre-rolled); port dialog "Prisoners (n)" → ransom /
+  press (loyalty 0.15) / sell at a black market / maroon (heat +2 → wanted, +1 renown) /
+  maroon the excess.
+- **Contract board**: tavern option → board(4–8 offers) → accept (one active) → turn in on
+  bounty (2 ships plundered), escort (one docking), smuggle (5 units of the target good).
+- **Fit-out**: shipyard option → +/− per deck category, legal moves only, applies cannon count,
+  crew_max, cargo_cap, ration_cap, speed/turn multipliers, prisoner cap; saved in
+  `Game.player["alloc"]` and re-applied on ship purchase.
+- `hud_state()` gained `prisoners` and `contract`.
+
+Live probes through MCP (1280x800 llvmpipe on `:99`, headless errors clean, only the X11
+V-Sync warning):
+- `_spawn_beast("monster", ship+30)`: hull 60 → 45 (3 hits × 5), 1 leak, log "Tentacles smash
+  the hull — 5 damage" ×3; kraken mesh 7 parts animated.
+- Fit-out on a skiff: default `{cannon_bays 1, berths 2, holds 1, cabins 1}` = 5/5 spaces;
+  `+ sail_deck` rejected ("No deck space left"); `− cabins` then `+ sail_deck` accepted →
+  speed ×1.08, turn ×1.06, prisoner cap 2 → 0.
+- Contract: board 6 offers; took bounty "The Wreckers of Black Rock"; set progress 2; turn-in →
+  gold 60 → 400, renown 0 → 3, active cleared.
+- Prisoners: plunder sloop → 2 prisoners (cap 2, ransoms 57.6 / 76 g); ransom → gold +57.6;
+  press → crew 3 → 4 at loyalty 0.15.
+- Siren spawns at 16 m and enters the lure (in_range_t 3.7 s, pull > 0).
+
+Screenshots inspected (vision, defects named not scored):
+- `shots/k3_kraken.png` — kraken mound + tentacle spikes render at dist 61 (first two frames
+  showed nothing: the beast had swum out of the 1280x800 frame, confirmed by
+  `cam.unproject_position` → y=1517; framing, not a missing feature).
+- `shots/k5_attack2.png` — after scaling the node 1.15×1.5×1.15 and adding wake splashes the
+  block reads better; still a low-poly dome with stiff spikes, foam quads read as flat white
+  squares at dist 78 (kept as an open art defect, not faked).
+- `shots/f1_fitout.png` — 12 buttons, all inside the panel, labels readable, no truncation.
+- `shots/p1_prisoners.png` — "Edith ransom 57g / Hendrika ransom 76g / Back", no overlap.
+- `shots/q6_town_wide.png` (HUD hidden, ship at (150,119), dist 300) — Ravenmouth: houses,
+  rusty roofs, dirt streets, quay, striped lighthouse, warehouse, chimney smoke all read.
+  Defects: the breakwater is 68.6 m long (10 points, harbour mouth → (150,160)) and crosses a
+  neighbouring islet; roofs clip through walls; the town hides behind the top bar + region strip
+  at dist ≤ 135 (town centre projects to y=63 at dist 110 — framing, use dist ≥ 220).
+
+### Test state at 08:50
+- `ALL SUITES OK`, 26 suites, **3048 assertions**, 0 fails.
+  (balance 188, monster_art 153, prisoner 77, city_art 139, ship_art 247, combat_fx 166,
+  fate 307, roster 206, expedition 180, economy 155, ocean 155, wind 137, treasure 134 …)
+
+## Day 1 morning (2026-12-31, 07:57–10:40, orchestrator)
+
+### Sea colour: the fog was greying the ocean
+- Measured before: water pixels at four points of the port frame read sRGB (80,78,77),
+  (75,68,71), (69,66,70), (66,60,65) — neutral grey, HSV saturation 0.08–0.18.
+- Cause: `lighting.gd` golden_hour fog `Color(0.60,0.55,0.50)` at density 0.00055. At the
+  game's 250–420 m view distance that mixes 11–20 % warm grey into every water pixel, which
+  is the same size as the water's own albedo — the sea lost its hue to the haze.
+- Fix: golden_hour `fog_colour` → `Color(0.52,0.56,0.60)`, `fog_density` 0.00055 → 0.00018.
+  Same four points after: (23,30,53), (20,28,48), (25,33,40), (29,39,56) — blue dominant.
+- `water.gdshader`: deep_color (0.014,0.078,0.140); fresnel sheen 0.72 → 0.52 (it was
+  desaturating the grazing view); swell swing 0.72..1.20 → 0.80..1.13 (the 1.67x luminance
+  swing is what read as white paint strokes); foam_amount 0.80 → 0.66; foam mix 0.92 → 0.80.
+  Bright (>150) pixels in the left water window: 4.2 % → 0.9 %.
+- `tests/test_lighting.gd`: 3 assertions pin it — fog transmittance >= 0.90 at 420 m,
+  `fog_colour.b >= r`, `b - r >= -0.10`. `RESULT passes=70 fails=0` (was 67/0).
+
+### Port art: defects 1–3 in GRAPHICS_PLAN are already fixed (measured, not assumed)
+- Breakwater: Ravenmouth (tier 2) 26.4 m / 11 points, Hawkhaven (tier 4) 37.7 m / 15 points;
+  worst station height −2.1 m … −3.1 m (every station stands in water, none bridges an islet).
+  The 68.6 m wall in the old note is gone.
+- Quay: every point has land 13 m inland — min inland height 7.0 m (Ravenmouth), 8.8 m
+  (Hawkhaven), 7.6 m (Galewick), 8.9 m (Gallowsstrand). No floating causeway.
+
+### Chart (M) rebuilt: land, danger, routes, labels
+- Land: two passes — shore polygons for every island, then land polygons shrunk 7 % inside
+  them. Overlapping islands merge into one coastline; the per-island ring that read as
+  "polka dots" is gone. Shape jitter is now a hash of the island id (was `randf()` per
+  redraw, so the coast reshuffled every time the chart opened).
+- Danger: one exact 768 m rect per region at alpha <= 0.14 + 1 px outline (was a 476 m radius
+  disc per cell, 0.13 alpha, so neighbouring discs stacked into a red soup) and at most two
+  labels on the most dangerous cells (was one per cell above 0.6).
+- Routes: 1.0 px, alpha 0.34, only when both ends are on the chart (was 1.4 px, 0.55, lines
+  running off the frame).
+- Port labels: nearest first, measured with `Font.get_string_size`, skipped when the label
+  rect collides with one already drawn, capped at 8. 7 labels now, 0 overlaps.
+- Vision verdict on `run1010_chart4.png`: "merged coastlines … functional, usable for
+  plotting a course".
+
+### HUD + port dialog
+- `hud.gd`: the WANTED bar prints its value inside the bar (right-aligned at `wx + 186`).
+  An empty meter used to read as an empty text box in every vision pass.
+- `main.gd _open_port_dialog`: adds the per-port standing line ("Standing here: Neutral (0)")
+  and a sentence when the market is closed to you (`RepMod.rep_of` + `RepMod.market_closed`).
+
+### Scene facts measured this run
+- Port dialog: 6 options, standing line present in `hud.dialog.text`.
+- Chart open path: `_mask_rows` experiment measured 17,600 `world.height()` calls at 252 ms
+  on the Pi — too slow to build on open, which is why the chart draws island polygons
+  instead of a sampled height mask.
+- Test state at 10:35: `ALL SUITES OK` (test_lighting 70/0 after the added assertions).
+
+### Open (unchanged, now the real list)
+- Export for iPad/tailnet (bridge must be uninstalled before an export build).
+- Player ship readability at map zoom (dist >= 200): the skiff is a brown dot on a navy sea.
+- Breakwater/jetty stone slabs interpenetrate at close range (`buildings.gd` rock jitter).
+- Kraken foam quads still read as flat white squares at dist <= 80 (was already open).
+
+
+### 10:50–11:25 — Export smoke test, map marker, water shelf (orchestrator)
+- Baseline: leftover windowed Godot from 10:18 killed (352 % CPU). `bash tests/run_all.sh`
+  → `ALL SUITES OK` before any edit.
+- **Export smoke test (previous item 1) — closed.** The 10:03 build was already bridge-free;
+  verified all three copies: `build/index.pck` = `www/index.pck` = the file served by the gate
+  (`/pt/<secret>/index.pck`, 200, 1 677 832 B) = the funnel copy
+  `https://raspberrypi.tailaf9790.ts.net:10000/pt/<secret>/index.pck` (200, 1 679 784 B after
+  the rebuild). `grep -ac godot_dev_bridge www/index.pck` → `0`; `/pt/` without the token → 403.
+  Trap found: `https://<host>/pt/...` (port 443) goes to another nginx and answers 401 — the
+  funnel mounts `/pt` on **port 10000** only.
+- **Player ship at map zoom (item 2) — fixed.** Measured before: hull projects to 12.5 px
+  wide x 52.6 px tall at dist 250 (3.8 m half-beam, 56° pitch), ring radius 22.5 px. The
+  ring was also cut into arcs by the swell (marker sat at y 0.22, crests top out at 1.6 m).
+  Fix in `main.gd`: `Marker` lifted to y 2.2, scaled every frame to a screen-constant
+  `32 * dist / (inner_radius * focal)` → 32.0 px ring radius measured at dist 250 and 320,
+  plus a flat gold `Bow` wedge at +X (5.3..7.6 m, touching the ring outer edge).
+  Crop check at dist 250 (`c6_macro.png`): ring complete, wedge touching and pointing with
+  the bow.
+- **Water.** `water.gdshader`: (a) crest foam multiplied by a ~280 m `vnoise` patch mask —
+  the 62 m swell painted a perfectly even stripe every 62 m across the whole 420 m sheet;
+  measured foam coverage in the sea crop 4.37 % → 3.39 % (p99 luminance unchanged at 199).
+  (b) reef band widened `1 - smoothstep(0, 0.30, d)` → `0, 0.55` (5.4 m → 9.9 m, i.e. three
+  grid cells instead of one) and mixed 0.45 instead of 0.55, so the turquoise shelf fades
+  instead of ending on the 3.3 m vertex grid.
+- **Breakwater (item 3) — verified, no change needed.** At dist 120 (`c9_port.png`) the mole
+  reads as one continuous wall; `test_breakwater_stones.gd` (SAT on the rotated footprints)
+  already asserts zero pairwise overlap.
+- **Kraken (item 4) — checked.** At dist 78 the frozen frame shows the creature (olive, spiked
+  dome, 15.6 x 16.0 m AABB). The foam collar is emitted on emergence only (`_beast_step`), so
+  a circling kraken shows no waterline ring — left as the next art item, not a regression.
+- Rebuilt the web export after the edits (`tools/build_web.sh`): pck 1 679 784 B,
+  sha256 `0798978259312cd614251a2fe4dcf3bacdac55d8d8aaafac2ff0fc34908be4c7`,
+  0 bridge strings, served copy identical.
+- Final: `bash tests/run_all.sh` → `ALL SUITES OK`; `godot_run action=stop` after the checks.
+- **Browser smoke test of the export** (headless Chromium 156 + CDP, swiftshader WebGL2,
+  via `~/.hermes/cache/scratch/pt_web_boot.py`): the harness' own browser answers
+  "WebGL2 missing", a plain `chromium --headless=new --enable-unsafe-swiftshader` does not.
+  Page loaded through the funnel, canvas 1280x800, `__pt` = `{"booted":true,"day":1,
+  "gold":60,"hull":60,"crew":3,"enemies":1,"region":"Mond Kanal","dist":120, "rects":{10
+  hit rects}}`, screenshot `shots/c14_web_boot.png` is a rendered frame. `fps: 1` there is
+  the software rasteriser, not the target platform. Note: the web boot starts on the
+  "Fishing Skiff" (hold 0/8) while the desktop window had loaded a save with a "Coastal
+  Skiff" (0/6) — save vs fresh boot, not a build difference.
