@@ -3,6 +3,12 @@ extends CanvasLayer
 ## Emitted when the player dismisses a panel with the close button. main owns the actual
 ## `hud.set_dialog({})`, so the HUD stays free of game state.
 signal dialog_closed
+## Emitted when a helm control is pressed and `main` does not offer a matching method. The
+## orchestrator can wire either side: `main._course_nudge(deg)`, `main._course_autopilot(on)`,
+## `main._course_set()`, or these signals.
+signal course_nudge(delta_deg)
+signal course_autopilot(on)
+signal course_set_course
 
 const PortraitGen = preload("res://scripts/ui/portrait_gen.gd")
 ## HUD + touch controls. Reads the live game state from `main`, draws panels with canvas
@@ -33,6 +39,8 @@ var dialog: Dictionary = {}
 var _dlg_btns: Array = []
 var _dlg_extra: Array = []
 var _dlg_rect: Rect2 = Rect2()
+var _course_on: bool = false          # last autopilot state seen, drives the AUTO label
+var _helm_panel: Rect2 = Rect2()      # where the wind + helm panel sits this frame
 
 func _ready() -> void:
 	layer = 10
@@ -238,6 +246,14 @@ func _make_buttons() -> void:
 	var b_chart := _mk_btn("CHART  [M]", -146, -476, -48, -426)
 	var b_dig := _mk_btn("DIG [F]", -152, -420, -48, -370)
 	var b_helm := _mk_btn("AUTO-HELM", -258, -420, -158, -370)
+	# --- helm strip (wave 6): four 56 px course nudges plus AUTO and SET, in the wind panel
+	# that sits above CREW. Two rows of 56 px targets; nothing here is smaller than 56 px.
+	var b_cl5 := _mk_btn("-5", -268, -599, -212, -543)
+	var b_cl1 := _mk_btn("-1", -204, -599, -148, -543)
+	var b_cr1 := _mk_btn("+1", -140, -599, -84, -543)
+	var b_cr5 := _mk_btn("+5", -76, -599, -20, -543)
+	var b_auto := _mk_btn("AUTO", -268, -539, -152, -483)
+	var b_set := _mk_btn("SET", -144, -539, -20, -483)
 	b_dig.name = "DigBtn"
 	b_dig.visible = false
 	b_dig.pressed.connect(func():
@@ -273,9 +289,17 @@ func _make_buttons() -> void:
 	b_crew.pressed.connect(func():
 		if main != null:
 			main._toggle_crew())
+	b_cl5.pressed.connect(func(): _course_act("nudge", -5.0))
+	b_cl1.pressed.connect(func(): _course_act("nudge", -1.0))
+	b_cr1.pressed.connect(func(): _course_act("nudge", 1.0))
+	b_cr5.pressed.connect(func(): _course_act("nudge", 5.0))
+	b_auto.pressed.connect(func(): _course_act("auto", not _course_on))
+	b_set.pressed.connect(func(): _course_act("set"))
 	_touch_btns = {"port": b_port, "stbd": b_stbd, "board": b_board, "pump": b_pump,
 		"dock": b_dock, "crew": b_crew, "chart": b_chart, "dig": b_dig, "helm": b_helm,
-		"zoom_in": b_zoom_in, "zoom_out": b_zoom_out}
+		"zoom_in": b_zoom_in, "zoom_out": b_zoom_out,
+		"course_left5": b_cl5, "course_left1": b_cl1, "course_right1": b_cr1,
+		"course_right5": b_cr5, "auto": b_auto, "set_course": b_set}
 
 ## Touch rectangle of every live HUD control in viewport (canvas) coordinates, plus the
 ## joystick and any dialog option buttons, for the web test bridge. Buttons that are
@@ -365,6 +389,13 @@ func _draw_hud() -> void:
 		var on: bool = bool(st.get("course_on", false))
 		hb.text = ("AUTO %s" % String(st.get("course", ""))) if on else "AUTO-HELM"
 		hb.add_theme_color_override("font_color", C_GOLD if on else C_TEXT)
+	# the panel's own AUTO button shows the state it is in; "AUTO" alone would not say
+	# whether the helm is already lashed.
+	_course_on = bool(st.get("course_on", false))
+	var ab = _touch_btns.get("auto")
+	if ab != null and is_instance_valid(ab):
+		ab.text = "AUTO ON" if _course_on else "AUTO"
+		ab.add_theme_color_override("font_color", C_GOLD if _course_on else C_TEXT)
 	# wanted
 	var wx: float = sz.x - 330.0
 	c.draw_string(_font, Vector2(wx, 20), "WANTED", HORIZONTAL_ALIGNMENT_LEFT, -1, 11, C_MUTED)
@@ -373,6 +404,11 @@ func _draw_hud() -> void:
 	c.draw_string(_font, Vector2(wx + 186, 40), "%d" % int(round(float(st.get("wanted", 0.0)))),
 		HORIZONTAL_ALIGNMENT_RIGHT, -1, 12, C_MUTED)
 	c.draw_string(_font, Vector2(wx + 210, 34), "D%d  %s" % [int(st.get("day", 1)), String(st.get("clock", "00:00"))], HORIZONTAL_ALIGNMENT_LEFT, -1, 15, C_MUTED)
+
+	# --- route preview (wave 6): the parent publishes the polyline in screen space, so the
+	#     HUD only styles it. Drawn before every panel: a panel may cover the line, never the
+	#     other way round.
+	_draw_route_line(c, _route_screen(st, sz), Color(0.96, 0.79, 0.32, 0.85), 2.0, 7.0, 5.0)
 
 	# --- ship panel (bottom-left above joystick)
 	var px: float = 254.0
@@ -478,15 +514,21 @@ func _draw_hud() -> void:
 	c.draw_rect(mp, Color(0.03, 0.09, 0.12, 0.86))
 	var blips: Array = st.get("blips", [])
 	for bl in blips:
-		var p: Vector2 = bl["p"]
-		var col: Color = bl["c"]
-		var bp: Vector2 = mp.position + Vector2(ms * 0.5, ms * 0.5) + p * (ms * 0.5)
-		if bool(bl.get("tri", false)):
-			_minimap_ship(c, bp, float(bl.get("hdg", 0.0)), col, float(bl.get("r", 3.0)), float(bl.get("len", 12.0)))
-		else:
-			c.draw_circle(bp, float(bl.get("r", 3.0)), col)
+		if _blip_is_self(bl):
+			continue
+		_minimap_blip(c, mp, ms, bl)
+	# route preview on the chart: above the contacts, under your own marker
+	_draw_route_line(c, _route_minimap(st, sz, mp, ms), Color(0.96, 0.80, 0.34, 0.92), 1.6, 5.0, 3.5)
+	for bl in blips:
+		if not _blip_is_self(bl):
+			continue
+		_minimap_blip(c, mp, ms, bl)
 	c.draw_rect(mp, Color(0.85, 0.69, 0.29, 0.5), false, 1.0)
 	c.draw_string(_font, mp.position + Vector2(6, ms - 6), "N", HORIZONTAL_ALIGNMENT_LEFT, -1, 11, C_MUTED)
+
+	# --- wind + helm panel, above the CREW row
+	_helm_panel = _helm_panel_rect(sz)
+	_draw_helm_panel(c, _helm_panel, st)
 
 	# contacts outside the frame get an edge chevron
 	for bl in blips:
@@ -570,3 +612,293 @@ func _draw_dialog(c: Control) -> void:
 	c.draw_string(_font_bold, r.position + Vector2(24, 40), title.to_upper(), HORIZONTAL_ALIGNMENT_LEFT, r.size.x - 48, 22, C_GOLD)
 	var body: String = String(dialog.get("text", ""))
 	c.draw_multiline_string(_font, r.position + Vector2(24, 74), body, HORIZONTAL_ALIGNMENT_LEFT, r.size.x - 48, 15, 3, Color(0.89, 0.87, 0.79))
+
+# ------------------------------------------------------- wave 6: helm, course and route preview
+
+func _course_act(kind: String, arg: Variant = null) -> void:
+	match kind:
+		"nudge":
+			if main != null and main.has_method("_course_nudge"):
+				main.call("_course_nudge", float(arg))
+			else:
+				course_nudge.emit(float(arg))
+		"auto":
+			var on: bool = bool(arg)
+			if main != null and main.has_method("_course_autopilot"):
+				main.call("_course_autopilot", on)
+			else:
+				course_autopilot.emit(on)
+		"set":
+			if main != null and main.has_method("_course_set"):
+				main.call("_course_set")
+			else:
+				course_set_course.emit()
+
+
+## Route preview. The parent publishes `hud_state()["route"]` in one of two shapes:
+##   {"points": [Vector2 ...] screen space, "rel": [Vector2 ...] blip units (metres / 700)}
+##   [Vector2 ...]  screen space only — the minimap then derives its own copy
+## Any entry may also be a {"p": Vector2} Dictionary. Missing or odd shapes read as "no
+## route", so the HUD never crashes on a half-wired state.
+func _route_raw(st: Dictionary, key: String) -> Array:
+	var raw: Variant = st.get("route", null)
+	if raw is Dictionary:
+		raw = (raw as Dictionary).get(key, (raw as Dictionary).get("pts", []))
+	var out: Array = []
+	if not (raw is Array):
+		return out
+	for e in (raw as Array):
+		if e is Vector2:
+			out.append(e)
+		elif e is Dictionary and (e as Dictionary).get("p", null) is Vector2:
+			out.append((e as Dictionary)["p"])
+	return out
+
+
+## Screen-space polyline, clamped inside the viewport so a mark at the edge stays visible.
+func _route_screen(st: Dictionary, sz: Vector2) -> Array:
+	var out: Array = []
+	var pad: float = 8.0
+	for e in _route_raw(st, "points"):
+		var p: Vector2 = e
+		out.append(Vector2(clampf(p.x, pad, maxf(pad, sz.x - pad)), clampf(p.y, pad, maxf(pad, sz.y - pad))))
+	return _dedupe(out)
+
+
+## The same polyline in minimap pixels. Blip units win when the parent supplies them; without
+## them the viewport half-width stands in for the minimap's 700 m radius.
+func _route_minimap(st: Dictionary, sz: Vector2, mp: Rect2, ms: float) -> Array:
+	var world: Array = []
+	var rv: Variant = st.get("route", null)
+	if rv is Dictionary and (rv as Dictionary).get("rel", null) is Array:
+		for e in ((rv as Dictionary)["rel"] as Array):
+			if e is Vector2:
+				world.append(mp.position + Vector2(ms * 0.5, ms * 0.5) + (e as Vector2) * (ms * 0.5))
+	else:
+		var half: float = maxf(sz.x * 0.5, 1.0)
+		for e in _route_screen(st, sz):
+			var rel: Vector2 = ((e as Vector2) - sz * 0.5) / half
+			world.append(mp.position + Vector2(ms * 0.5, ms * 0.5) + rel * (ms * 0.5))
+	var out: Array = []
+	for e in world:
+		var p: Vector2 = e
+		out.append(Vector2(clampf(p.x, mp.position.x + 2.0, mp.end.x - 2.0),
+			clampf(p.y, mp.position.y + 2.0, mp.end.y - 2.0)))
+	return _dedupe(out)
+
+
+func _dedupe(pts: Array) -> Array:
+	var out: Array = []
+	for e in pts:
+		var p: Vector2 = e
+		if out.is_empty() or (out[out.size() - 1] as Vector2).distance_to(p) > 0.75:
+			out.append(p)
+	return out
+
+
+## Split a polyline into the dash segments of a `dash`/`gap` pattern, measured along the path
+## so the rhythm does not restart on every vertex.
+func _dashed_segments(pts: Array, dash: float, gap: float) -> Array:
+	var out: Array = []
+	var d: float = maxf(dash, 0.5)
+	var g: float = maxf(gap, 0.5)
+	var period: float = d + g
+	var walked: float = 0.0
+	for i in range(1, pts.size()):
+		var a: Vector2 = pts[i - 1]
+		var b: Vector2 = pts[i]
+		var seg: float = a.distance_to(b)
+		if seg < 0.001:
+			continue
+		var dirv: Vector2 = (b - a) / seg
+		var t: float = 0.0
+		while t < seg - 0.001:
+			var pat: float = fposmod(walked + t, period)
+			if pat < d:
+				var take: float = minf(d - pat, seg - t)
+				out.append([a + dirv * t, a + dirv * (t + take)])
+				t += take
+			else:
+				t += minf(period - pat, seg - t)
+		walked += seg
+	return out
+
+
+## A flat arrow head of the given size pointing along `dir`, tip at `tip`.
+func _arrow_head(tip: Vector2, dir: Vector2, size: float) -> PackedVector2Array:
+	var d: Vector2 = dir
+	if d.length() < 0.0001:
+		d = Vector2.RIGHT
+	else:
+		d = d.normalized()
+	var side := Vector2(-d.y, d.x)
+	return PackedVector2Array([tip, tip - d * size + side * size * 0.55, tip - d * size - side * size * 0.55])
+
+
+func _draw_route_line(c: CanvasItem, pts: Array, col: Color, width: float, dash: float, gap: float) -> void:
+	if pts.size() < 2:
+		return
+	for s in _dashed_segments(pts, dash, gap):
+		c.draw_line(s[0], s[1], col, width, true)
+	var tip: Vector2 = pts[pts.size() - 1]
+	var prev: Vector2 = pts[pts.size() - 2]
+	c.draw_colored_polygon(_arrow_head(tip, tip - prev, 11.0), col)
+	c.draw_circle(pts[0], 2.6, col)
+	c.draw_arc(tip, 7.0, 0.0, TAU, 20, Color(col.r, col.g, col.b, 0.55), 1.2)
+
+
+# --------------------------------------------------------------- wind + helm panel (above CREW)
+
+## 534 x 126, right-anchored, ending 2 px above the CREW row (y 322 on the 1280x800 target).
+## It sits between the minimap (bottom edge 194) and CREW (top edge 324), so it covers water
+## only, never another panel.
+func _helm_panel_rect(sz: Vector2) -> Rect2:
+	return Rect2(sz.x - 546.0, sz.y - 604.0, 534.0, 126.0)
+
+
+func _helm_values(st: Dictionary) -> Dictionary:
+	var wf: Variant = st.get("wind", {})
+	var wind_dir := Vector2(1, 0)
+	var wind_speed: float = 0.0
+	if wf is Dictionary:
+		var wd: Dictionary = wf
+		if wd.get("dir", null) is Vector2:
+			wind_dir = wd["dir"]
+		wind_speed = _num(wd.get("speed", 0.0), 0.0)
+	var kn: float = _num(st.get("speed_kn", -1.0), -1.0)
+	if kn < 0.0:
+		kn = _num(st.get("speed", 0.0), 0.0) * 1.9438
+	var v := {
+		"heading": _heading_from_state(st),
+		"kn": kn,
+		"point": String(st.get("point", "running")),
+		"course": String(st.get("course", "")),
+		"course_deg": _num(st.get("course_deg", -1.0), -1.0),
+		"eta": _num(st.get("eta_s", -1.0), -1.0),
+		"vmg": _num(st.get("vmg", 0.0), 0.0),
+		"dist": _num(st.get("target_dist", -1.0), -1.0),
+		"wind_dir": wind_dir,
+		"wind_speed": wind_speed,
+		"autopilot": bool(st.get("course_on", false))
+	}
+	return v
+
+
+## Own heading: `heading` (rad) when the parent publishes it, else `course_deg`, else the
+## player's own minimap blip, which main.gd already sends with p == 0.
+func _heading_from_state(st: Dictionary) -> float:
+	if st.get("heading", null) is float or st.get("heading", null) is int:
+		return _num(st.get("heading", 0.0), 0.0)
+	if st.get("course_deg", null) is float or st.get("course_deg", null) is int:
+		return deg_to_rad(_num(st.get("course_deg", 0.0), 0.0))
+	for e in st.get("blips", []):
+		if e is Dictionary and _blip_is_self(e):
+			return _num((e as Dictionary).get("hdg", 0.0), 0.0)
+	return 0.0
+
+
+func _blip_is_self(bl: Dictionary) -> bool:
+	if bool(bl.get("self", false)):
+		return true
+	var p: Variant = bl.get("p", null)
+	return p is Vector2 and (p as Vector2).is_zero_approx()
+
+
+func _minimap_blip(c: CanvasItem, mp: Rect2, ms: float, bl: Dictionary) -> void:
+	var p: Vector2 = bl.get("p", Vector2.ZERO)
+	var col: Color = bl.get("c", C_TEXT)
+	var bp: Vector2 = mp.position + Vector2(ms * 0.5, ms * 0.5) + p * (ms * 0.5)
+	if bool(bl.get("tri", false)):
+		_minimap_ship(c, bp, float(bl.get("hdg", 0.0)), col, float(bl.get("r", 3.0)), float(bl.get("len", 12.0)))
+	else:
+		c.draw_circle(bp, float(bl.get("r", 3.0)), col)
+
+
+func _draw_helm_panel(c: CanvasItem, r: Rect2, st: Dictionary) -> void:
+	var v: Dictionary = _helm_values(st)
+	c.draw_rect(r, C_BG)
+	c.draw_rect(Rect2(r.position, Vector2(4, r.size.y)), C_GOLD)
+	c.draw_rect(r, Color(0.85, 0.69, 0.29, 0.4), false, 1.0)
+	var rose := Vector2(r.position.x + 52.0, r.position.y + 63.0)
+	_draw_compass(c, rose, 40.0, float(v["heading"]), v["wind_dir"], float(v["wind_speed"]))
+	var tx: float = rose.x + 52.0
+	c.draw_string(_font_bold, Vector2(tx, r.position.y + 26), String(v["point"]).to_upper().replace("_", " "),
+		HORIZONTAL_ALIGNMENT_LEFT, 160, 13, C_GOLD)
+	c.draw_string(_font, Vector2(tx, r.position.y + 46), "%.1f kn   %s" % [float(v["kn"]), _fmt_course(v)],
+		HORIZONTAL_ALIGNMENT_LEFT, 160, 12, C_TEXT)
+	c.draw_string(_font, Vector2(tx, r.position.y + 64), "ETA %s   VMG %.1f" % [_fmt_eta(float(v["eta"])), float(v["vmg"])],
+		HORIZONTAL_ALIGNMENT_LEFT, 160, 11, C_MUTED)
+	var dist_txt: String = _fmt_dist(float(v["dist"]))
+	if dist_txt != "":
+		c.draw_string(_font, Vector2(tx, r.position.y + 82), "TARGET  " + dist_txt,
+			HORIZONTAL_ALIGNMENT_LEFT, 160, 10, Color(0.80, 0.72, 0.50))
+	c.draw_string(_font, Vector2(tx, r.position.y + 102), "helm " + ("AUTO" if bool(v["autopilot"]) else "MAN"),
+		HORIZONTAL_ALIGNMENT_LEFT, 160, 10, C_MUTED)
+
+
+## Compass rose: the true wind arrow comes in from the rim on the bearing it blows FROM, your
+## own heading runs out to the rim, and the no-go cone around the wind is outlined so the
+## player can see why the helm will not point any closer.
+func _draw_compass(c: CanvasItem, centre: Vector2, radius: float, heading: float, wind_dir: Vector2, wind_speed: float) -> void:
+	c.draw_circle(centre, radius, Color(0.06, 0.14, 0.19, 0.62))
+	c.draw_arc(centre, radius, 0.0, TAU, 40, Color(0.55, 0.68, 0.72, 0.45), 1.0)
+	for i in 8:
+		var a: float = TAU * float(i) / 8.0
+		var d := Vector2(sin(a), -cos(a))
+		c.draw_line(centre + d * (radius - 5.0), centre + d * (radius - 1.0), Color(0.55, 0.68, 0.72, 0.45), 1.0)
+	for pair in [["N", 0.0], ["E", 90.0], ["S", 180.0], ["W", 270.0]]:
+		var ang: float = deg_to_rad(float(pair[1]))
+		var p: Vector2 = centre + Vector2(sin(ang), -cos(ang)) * (radius - 13.0)
+		c.draw_string(_font, p + Vector2(-8, 4), String(pair[0]), HORIZONTAL_ALIGNMENT_CENTER, 16, 9, C_MUTED)
+	var w: Vector2 = wind_dir
+	if w.length() > 0.001:
+		w = w.normalized()
+		var from_dir: Vector2 = -w
+		var cone: float = deg_to_rad(35.0)
+		for sgn in [1.0, -1.0]:
+			var a2: float = atan2(from_dir.x, -from_dir.y) + sgn * cone
+			c.draw_line(centre + Vector2(sin(a2), -cos(a2)) * 12.0, centre + Vector2(sin(a2), -cos(a2)) * (radius - 2.0),
+				Color(0.85, 0.35, 0.25, 0.45), 1.0)
+		var tail: Vector2 = centre + from_dir * (radius - 7.0)
+		var tip: Vector2 = centre + from_dir * (radius * 0.16)
+		c.draw_line(tail, tip, C_BLUE, 2.0, true)
+		var perp := Vector2(-from_dir.y, from_dir.x)
+		c.draw_colored_polygon(PackedVector2Array([tip - from_dir * 8.0, tip + perp * 4.5, tip - perp * 4.5]), C_BLUE)
+		c.draw_circle(tail, 2.4, C_BLUE)
+		var kn: float = wind_speed * 1.9438
+		c.draw_string(_font, centre + Vector2(-20, radius + 11), "%d kn" % int(round(kn)), HORIZONTAL_ALIGNMENT_CENTER, 40, 9, Color(0.55, 0.70, 0.80))
+	var hd := Vector2(sin(heading), -cos(heading))
+	c.draw_line(centre, centre + hd * (radius - 6.0), C_GOLD, 2.5, true)
+	c.draw_circle(centre + hd * (radius - 4.0), 3.0, C_GOLD)
+	c.draw_circle(centre, 2.2, Color(0.92, 0.90, 0.82))
+
+
+func _fmt_course(v: Dictionary) -> String:
+	var s: String = String(v.get("course", ""))
+	if s != "":
+		return s
+	var cd: float = float(v.get("course_deg", -1.0))
+	if cd >= 0.0:
+		return "%d°" % int(round(fposmod(cd, 360.0)))
+	return "—"
+
+
+func _fmt_eta(eta: float) -> String:
+	if eta < 0.0:
+		return "—"
+	var total: int = int(round(eta))
+	if total < 60:
+		return "%d s" % total
+	var m: int = total / 60
+	if m < 60:
+		return "%d:%02d" % [m, total % 60]
+	return "%dh%02d" % [m / 60, m % 60]
+
+
+func _fmt_dist(d: float) -> String:
+	if d < 0.0:
+		return ""
+	if d >= 1000.0:
+		return "%.1f km" % (d / 1000.0)
+	return "%d m" % int(round(d))
+

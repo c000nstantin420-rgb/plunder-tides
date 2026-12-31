@@ -13,6 +13,10 @@ const CrewFigure = preload("res://scripts/render/crew_figure.gd")
 const PortTown = preload("res://scripts/render/port_town.gd")
 const ShipSim = preload("res://scripts/combat/ship_sim.gd")
 const Boarding = preload("res://scripts/combat/boarding.gd")
+const Duel = preload("res://scripts/combat/duel.gd")
+const CombatScreen = preload("res://scripts/ui/combat_screen.gd")
+const PirateFlag = preload("res://scripts/render/pirate_flag.gd")
+const PiratesMod = preload("res://scripts/ai/pirates.gd")
 const CrewGenScript = preload("res://scripts/crew/crew_gen.gd")
 const MerchantAI = preload("res://scripts/ai/merchant.gd")
 const NavyAI = preload("res://scripts/ai/navy.gd")
@@ -67,6 +71,12 @@ var _rng := RandomNumberGenerator.new()
 var _crew_gen = null
 var _boarding = null
 var _boarding_target = null
+var combat = null
+var duel = null
+var _duel_target = null
+var _pirates = null
+var _flag_rng: RandomNumberGenerator = null
+var _flag_mod = null
 var _prompt: String = ""
 var _ground_log_t: float = -10.0
 var _omen_t: float = -100.0
@@ -89,11 +99,14 @@ var _roster = RosterMod.new()
 var _treasure = Treasure.new()
 var _exped = Expedition.new()
 var wind = null
+var course = null
 const Cargo = preload("res://scripts/ship/cargo.gd")
 const WIND_PATH := "res://scripts/sea/wind.gd"
+const COURSE_PATH := "res://scripts/sea/course.gd"
 var _last_heading: float = 0.0
 var _luff_log_t: float = -50.0
 var _wind_cache: Dictionary = {}
+var _course_step_cache: Dictionary = {}
 var _wind_cache_t: float = -1.0
 
 # combat feedback (scripts/render/combat_fx.gd) + sinking wrecks
@@ -141,6 +154,13 @@ func _ready() -> void:
 				return world != null and world.is_land(pt.x, pt.y))
 		if wind.has_method("set_region_namer") and world != null and world.has_method("region"):
 			wind.set_region_namer(Callable(world, "region"))
+	# helm/course module (wave 6): owns the held course, the target and the route preview
+	if ResourceLoader.exists(COURSE_PATH):
+		var CS = load(COURSE_PATH)
+		course = CS.new(wind, func(pt: Vector2) -> bool:
+			return world != null and world.is_land(pt.x, pt.y))
+		if sim != null and not sim.ship.is_empty():
+			course.set_course_deg(rad_to_deg(float(sim.ship.heading)))
 	_setup_env()
 	fx = CombatFX.new(Game.seed_value)
 	_fx_shared.clear()
@@ -171,6 +191,15 @@ func _ready() -> void:
 	chart = Chart.new()
 	chart.main = self
 	add_child(chart)
+	# side-view battle screen: closed until a ship is engaged
+	combat = CombatScreen.new()
+	combat.main = self
+	add_child(combat)
+	combat.close()
+	_pirates = PiratesMod.new(Game.seed_value)
+	_flag_rng = RandomNumberGenerator.new()
+	_flag_rng.seed = Game.seed_value + 7
+	_flag_mod = PirateFlag.new()
 	crew_mat = CrewFigure.figure_material()
 	_boot_player()
 	if world != null:
@@ -253,12 +282,19 @@ func _spawn_player_visual() -> void:
 	sails.mesh = built["sails"]
 	sails.material_override = ShipMesh.sail_material()
 	n.add_child(sails)
-	if built.has("flag") and built["flag"] != null:
-		var flag := MeshInstance3D.new()
-		flag.name = "Flag"
-		flag.mesh = built["flag"]
-		flag.material_override = ShipMesh.sail_material()
-		n.add_child(flag)
+	# A pirate ship always flies the black flag: small pennant at the stern, procedural mesh,
+	# vertex colours only. It is the player's mark at chart range.
+	if PirateFlag != null and built.has("length"):
+		var jack := MeshInstance3D.new()
+		jack.name = "PirateFlag"
+		jack.mesh = _flag_mod.flag_mesh(_flag_rng, 1.7, 1.05)
+		var jmat := StandardMaterial3D.new()
+		jmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		jmat.vertex_color_use_as_albedo = true
+		jmat.cull_mode = BaseMaterial3D.CULL_DISABLED
+		jack.material_override = jmat
+		jack.position = Vector3(0.0, 3.4, -float(built.get("length", 6.5)) * 0.42)
+		n.add_child(jack)
 	crew_root = Node3D.new()
 	crew_root.name = "Crew"
 	n.add_child(crew_root)
@@ -361,6 +397,11 @@ func _physics_process(delta: float) -> void:
 	if sim == null or sim.ship.is_empty():
 		return
 	world_time += delta
+	# A duel owns both ships while the side-view fight is up: the sea map freezes so the
+	# two clocks cannot fight over the same sims (duel.step() steps them itself).
+	if _combat_open(delta):
+		_tick_days(delta)
+		return
 	_drive_player(delta)
 	sim.step(delta)
 	_ai_step(delta)
@@ -507,11 +548,25 @@ func _drive_player(delta: float) -> void:
 	var frac: float = clampf(absf(float(sim.ship.speed)) / maxf(spd, 0.1), 0.0, 1.0)
 	if absf(float(sim.ship.speed)) > 0.05:
 		sim.ship.heading = float(sim.ship.heading) + turn_in * float(shipdef.get("turn", 1.2)) * float(Game.player.get("turn_mult", 1.0)) * dismast * delta * (0.25 + 0.75 * frac)
-	if bool(Game.player.get("course_on", false)):
-		var course: float = float(Game.player.get("course", sim.ship.heading))
-		course = wrapf(course + turn_in * 0.55 * delta, -PI, PI)
-		Game.player["course"] = course
-		var err: float = wrapf(course - float(sim.ship.heading), -PI, PI)
+	if bool(Game.player.get("course_on", false)) and course != null:
+		# The helm module owns the course: steering through it keeps the target alive and
+		# makes her beat upwind instead of shimmying on the meridian. The joystick nudges
+		# the course, it does not overwrite it.
+		if absf(turn_in) > 0.05:
+			course.nudge_course(turn_in * 26.0 * delta)
+		_course_step_cache = course.step(delta, sim.ship.pos, float(sim.ship.heading),
+			absf(float(sim.ship.speed)) * 1.9438)
+		Game.player["course"] = deg_to_rad(course.course_deg())
+		var steer: float = clampf(float(_course_step_cache.get("steer", 0.0)), -0.35, 0.35)
+		var err_a: float = wrapf(float(_course_step_cache.get("course", sim.ship.heading))
+			- float(sim.ship.heading), -PI, PI)
+		var gain: float = 1.0 if absf(err_a) < 0.15 else 0.7
+		sim.ship.heading = float(sim.ship.heading) + (steer * gain + err_a * 0.8) * delta
+	elif bool(Game.player.get("course_on", false)):
+		var crs: float = float(Game.player.get("course", sim.ship.heading))
+		crs = wrapf(crs + turn_in * 0.55 * delta, -PI, PI)
+		Game.player["course"] = crs
+		var err: float = wrapf(crs - float(sim.ship.heading), -PI, PI)
 		sim.ship.heading = float(sim.ship.heading) + clampf(err * 2.2, -1.0, 1.0) * float(shipdef.get("turn", 1.2)) * delta * (0.25 + 0.75 * frac)
 	var dir := Vector2(sin(float(sim.ship.heading)), -cos(float(sim.ship.heading)))
 	var next: Vector2 = sim.ship.pos + dir * float(sim.ship.speed) * delta
@@ -944,10 +999,76 @@ func _fx_step(delta: float) -> void:
 
 # ------------------------------------------------------------------ boarding / loot
 
+## Open the side-view duel against `e`. The screen owns the fight from here: the sea map
+## freezes (_physics_process returns early) and duel.step() drives both ship sims.
+func _open_duel(e) -> void:
+	if e == null or duel != null or combat == null:
+		return
+	var edef: Dictionary = DB.ship(String(e.get("def_id", "")))
+	if edef.is_empty():
+		_add_log("No fight with that hull", Color(0.7, 0.7, 0.6))
+		return
+	duel = Duel.new(Game.seed_value + int(absf(float(sim.ship.pos.x) + float(sim.ship.pos.y))))
+	duel.setup(shipdef, sim, edef, e.sim)
+	var d: float = sim.ship.pos.distance_to(e.sim.ship.pos)
+	duel.set_range_m(clampf(d, 60.0, 320.0))
+	_duel_target = e
+	var mine: float = float(sim.ship.hull)
+	var theirs: float = float(e.sim.ship.hull)
+	if theirs > mine * 1.5:
+		_add_log("He outguns you %d to %d — CEASE breaks it off" % [int(mine), int(theirs)],
+			Color(0.9, 0.5, 0.35))
+	else:
+		_add_log("Action stations — %s" % String(e.get("name", "sail")), Color(0.95, 0.7, 0.4))
+	combat.open(duel)
+
+
+## True while the battle screen is up. Closes itself when the duel resolves.
+func _combat_open(_delta: float) -> bool:
+	if combat == null or not combat.is_open():
+		return false
+	if duel == null:
+		combat.close()
+		return false
+	var ended: String = String(duel.state().get("ended", ""))
+	if ended != "":
+		_finish_duel(ended)
+	return true
+
+
+func _finish_duel(ended: String) -> void:
+	var e = _duel_target
+	match ended:
+		"win":
+			if e != null:
+				e["dead"] = true
+				if e.get("node", null) != null and is_instance_valid(e["node"]):
+					e["node"].visible = false
+				_add_log("%s strikes her colours" % String(e.get("name", "The enemy")),
+					Color(0.95, 0.82, 0.45))
+				Game.player["renown"] = int(Game.player.get("renown", 0)) + 12
+			_plunder(e) if e != null else null
+		"lose":
+			_add_log("She is finished — abandon ship", Color(0.9, 0.35, 0.3))
+			sim.ship.hull = 0.0
+			_duel_target = null
+		"fled":
+			_add_log("You break off the action", Color(0.8, 0.78, 0.6))
+	duel = null
+	_duel_target = null
+	if combat != null:
+		combat.close()
+
+
 func _try_board() -> void:
 	var e = _closest_enemy(70.0)
 	if e == null:
-		_add_log("No ship within grappling range", Color(0.7, 0.7, 0.6))
+		# nothing to grapple: a ship inside gun range is worth a fight instead
+		var far = _closest_enemy(400.0)
+		if far != null:
+			_open_duel(far)
+			return
+		_add_log("No ship in range", Color(0.7, 0.7, 0.6))
 		return
 	_boarding_target = e
 	_boarding = Boarding.new(sim.crew_alive(), e.sim.crew_alive(), 1.0 + 0.1 * float(Game.player.get("renown", 0)) / 250.0)
@@ -1633,6 +1754,16 @@ func _spawn_enemies(delta: float) -> void:
 			return
 	if alive >= 4:
 		return
+	# rival pirates hunt on their own account: not the navy, not a merchant. They only
+	# show up once the player is worth something to them.
+	if alive < 4 and _rng.randf() < 0.45:
+		var fleet_p: Array = _pirates.fleet_for(float(Game.player.get("renown", 0)), heat, {})
+		if not fleet_p.is_empty():
+			var pick: Dictionary = fleet_p[_rng.randi_range(0, fleet_p.size() - 1)]
+			var pid: String = String((pick as Dictionary).get("id", pick))
+			_spawn_ship("pirate", pid, _spawn_point_around(300.0, 420.0))
+			_add_log("A rival sail is closing — %s" % pid.replace("_", " "), Color(0.9, 0.55, 0.35))
+			return
 	var intents: Array = _director.ambient(_rng.randi(), _region(), wanted, heat, DB.section("navy_tiers"), {"day_frac": fmod(world_time * 60.0, 86400.0) / 86400.0})
 	if intents.is_empty():
 		return
@@ -1726,7 +1857,48 @@ func _spawn_ship(kind: String, def_id: String, pos: Vector2) -> void:
 func _make_ai(kind: String, def: Dictionary):
 	if kind == "naval":
 		return NavyAI.new(_rng.randi())
+	if kind == "pirate":
+		# rival captain: chases when he outguns you, sheers off when he does not
+		return PirateCaptain.new(_pirates, _pirate_captain(def))
 	return MerchantAI.new(def, _rng.randi())
+
+
+## A rival captain is a small adapter: it turns the pirate brain's order dict into the
+## throttle/turn/mode the ship loop already understands.
+class PirateCaptain:
+	var brain = null
+	var captain: Dictionary = {}
+	var mem: Dictionary = {}
+
+	func _init(b, cap) -> void:
+		brain = b
+		captain = cap if cap is Dictionary else {}
+
+	func think(dt: float, ctx: Dictionary) -> Dictionary:
+		var c2: Dictionary = ctx.duplicate()
+		c2["dt"] = dt
+		c2["captain"] = captain
+		c2["state"] = mem
+		var act: Dictionary = brain.think(c2) if brain != null else {}
+		mem = c2.get("state", {}) if c2.get("state", null) is Dictionary else {}
+		var move: String = String(act.get("move", "hold"))
+		var es: Dictionary = ctx.get("self", {})
+		var want: float = float(act.get("desired_heading", float(es.get("heading", 0.0))))
+		var turn: float = wrapf(want - float(es.get("heading", 0.0)), -PI, PI)
+		return {
+			"throttle": clampf(float(act.get("desired_speed", 0.6)), 0.0, 1.0),
+			"turn": clampf(turn, -1.0, 1.0),
+			"mode": move if move in ["flee", "board"] else "chase",
+			"fire": move == "close" or move == "board",
+		}
+
+
+func _pirate_captain(def: Dictionary) -> Dictionary:
+	var names := ["Red", "Black", "One-Eyed", "Iron", "Salt", "Candle", "Gallows", "Widow"]
+	var n: String = String(names[_rng.randi_range(0, names.size() - 1)])
+	var tier: int = int(def.get("tier", 1))
+	return {"name": "%s %s" % [n, ["Kane", "Voss", "Moray", "Brigg", "Salt", "Hook"][_rng.randi_range(0, 5)]],
+		"tier": clampi(tier, 0, 6), "greed": _rng.randf_range(0.8, 1.2)}
 
 func _enemy_crew(n: int) -> Array:
 	var out: Array = []
@@ -2881,6 +3053,83 @@ func _refit_guns(want: int) -> void:
 
 # ------------------------------------------------------------------ hud state
 
+## Route preview for the HUD: screen-space polyline for the sea view plus blip units
+## (metres / 700) for the minimap. Empty when there is no target, so the HUD draws nothing.
+func _route_state() -> Dictionary:
+	if course == null or sim == null or sim.ship.is_empty() or cam_rig == null:
+		return {}
+	if not course.has_target():
+		return {}
+	var pts: Array = course.route_points(sim.ship.pos, 24)
+	if pts.size() < 2:
+		return {}
+	var sp: Array = []
+	var rel: Array = []
+	for p in pts:
+		var w: Vector2 = p
+		sp.append(cam_rig.cam.unproject_position(Vector3(w.x, 0.0, w.y)))
+		rel.append((w - sim.ship.pos) / 700.0)
+	return {"points": sp, "rel": rel}
+
+
+func _course_target_dist() -> float:
+	if course == null or not course.has_target():
+		return -1.0
+	return sim.ship.pos.distance_to(course.target())
+
+
+func _course_nudge(delta_deg: float) -> void:
+	if course == null:
+		return
+	course.nudge_course(delta_deg)
+	course.clear_target()
+	Game.player["course"] = deg_to_rad(course.course_deg())
+	Game.player["course_on"] = true
+	course.set_autopilot(true)
+	_add_log("Course %s" % _course_name(float(Game.player["course"])), Color(0.8, 0.85, 0.7))
+
+
+func _course_autopilot(on: bool) -> void:
+	Game.player["course_on"] = on
+	if course != null:
+		course.set_autopilot(on)
+		if on:
+			course.set_course_deg(rad_to_deg(float(sim.ship.heading)))
+		Game.player["course"] = deg_to_rad(course.course_deg())
+	_add_log("Autopilot on — she holds %s" % _course_name(float(sim.ship.heading)) if on
+		else "Autopilot off — you steer", Color(0.8, 0.85, 0.7))
+
+
+## SET: plot a course to the active chart, else to the nearest port.
+func _course_set() -> void:
+	if course == null:
+		return
+	var tgt: Variant = Game.player.get("course_target", null)
+	if tgt is Vector2:
+		course.set_target(tgt)
+	else:
+		var am: Dictionary = Game.player.get("active_map", {})
+		if am is Dictionary and am.get("pos", null) is Vector2:
+			course.set_target(am["pos"])
+		else:
+			# no chart target: aim at the closest known port, that is what a sailor would do
+			var best_p: Dictionary = {}
+			var best_d: float = 1e9
+			for p in ports:
+				var d: float = sim.ship.pos.distance_to(p["pos"])
+				if d < best_d:
+					best_d = d
+					best_p = p
+			if not best_p.is_empty():
+				course.set_target(best_p["pos"])
+			else:
+				course.set_course_deg(rad_to_deg(float(sim.ship.heading)))
+	course.set_autopilot(true)
+	Game.player["course_on"] = true
+	Game.player["course"] = deg_to_rad(course.course_deg())
+	_add_log("Course set — %s" % _course_name(float(Game.player["course"])), Color(0.8, 0.85, 0.7))
+
+
 func hud_state() -> Dictionary:
 	if sim == null or sim.ship.is_empty():
 		return {}
@@ -2949,5 +3198,9 @@ func hud_state() -> Dictionary:
 		"title": String(RepMod.title_for(int(Game.player.get("renown", 0))).get("title", "Deckhand")),
 		"at_port": not _near_port.is_empty(),
 		"port_name": String(_near_port.get("name", "")),
+		"route": _route_state(),
+		"eta_s": float(_course_step_cache.get("eta_s", -1.0)),
+		"vmg": float(_course_step_cache.get("vmg", 0.0)),
+		"target_dist": _course_target_dist(),
 		"rep_here": RepMod.rep_of(Game.player, String(_near_port.get("id", "port"))) if not _near_port.is_empty() else -999.0,
 	}
