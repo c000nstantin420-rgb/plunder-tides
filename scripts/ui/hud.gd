@@ -376,7 +376,7 @@ func _draw_hud() -> void:
 		c.draw_arc(cpos, 11.0, 0.0, TAU, 20, Color(0.6, 0.75, 0.8, 0.5), 1.0)
 		c.draw_line(cpos - wdir2 * 8.0, cpos + wdir2 * 8.0, C_GOLD, 2.0)
 		c.draw_circle(cpos + wdir2 * 8.0, 2.6, C_GOLD, true)
-		c.draw_string(_font, Vector2(kx + 36, 26), "%d kn" % int(round(float(wdd.get("speed", 0.0)) * 1.9438)), HORIZONTAL_ALIGNMENT_LEFT, -1, 15, C_TEXT)
+		c.draw_string(_font, Vector2(kx + 36, 26), "WIND %d kn" % int(round(float(wdd.get("speed", 0.0)) * 1.9438)), HORIZONTAL_ALIGNMENT_LEFT, -1, 15, C_TEXT)
 		# point of sail on the left of the second line, helm status on the right:
 		# "BROAD REACH" at 10 px is ~66 px wide, so the helm column starts past it.
 		c.draw_string(_font, Vector2(kx + 36, 40), String(st.get("point", "running")).to_upper().replace("_", " "), HORIZONTAL_ALIGNMENT_LEFT, -1, 10, C_MUTED)
@@ -428,7 +428,9 @@ func _draw_hud() -> void:
 			c.draw_texture_rect(_bust_cache[sig], Rect2(px + 216, py + 2, 42, 42), false, Color(1, 1, 1, 0.95))
 	_bar(c, Rect2(px + 12, py + 50, 244, 18), float(st.get("hull", 0.0)) / maxf(1.0, float(st.get("hull_max", 1.0))), C_GREEN, "HULL", "%d" % int(st.get("hull", 0)))
 	_bar(c, Rect2(px + 12, py + 72, 244, 18), float(st.get("sail_hp", 1.0)), Color(0.82, 0.80, 0.72), "SAIL", "%d%%" % int(float(st.get("sail_hp", 1.0)) * 100.0))
-	_bar(c, Rect2(px + 12, py + 94, 244, 18), float(st.get("water", 0.0)), C_BLUE, "WATER", "%d%%" % int(float(st.get("water", 0.0)) * 100.0))
+	# "FLOOD" not "WATER": the provisions panel one line lower also says WATER and means
+	# drinking water, so two identical labels on one screen read as a contradiction.
+	_bar(c, Rect2(px + 12, py + 94, 244, 18), float(st.get("water", 0.0)), C_BLUE, "FLOOD", "%d%%" % int(float(st.get("water", 0.0)) * 100.0))
 	if float(st.get("water", 0.0)) > 0.02:
 		var n: int = int(st.get("leaks", 0))
 		c.draw_string(_font, Vector2(px + 12, py + 128), "%d LEAKS · %d CREW ON PUMP" % [n, int(st.get("pumpers", 0))], HORIZONTAL_ALIGNMENT_LEFT, -1, 11, C_DANGER)

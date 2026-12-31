@@ -49,6 +49,9 @@ var _open: bool = false
 var _clock: float = 0.0
 var _fx: Array = []
 var _pops: Array = []
+# muzzle smoke: one puff per ball, a bright flash only when a new salvo starts
+var _smoke: Array = []
+var _salvo_t: Dictionary = {"me": -9.0, "them": -9.0}
 var _recoil: Dictionary = {"me": 0.0, "them": 0.0}
 var _log_lines: Array = []
 var _result: String = ""
@@ -87,6 +90,8 @@ func open(p_duel) -> void:
 	_clock = 0.0
 	_fx.clear()
 	_pops.clear()
+	_smoke.clear()
+	_salvo_t = {"me": -9.0, "them": -9.0}
 	_recoil = {"me": 0.0, "them": 0.0}
 	_log_lines = []
 	_result = ""
@@ -298,6 +303,11 @@ func _spawn_fx(shot: Dictionary) -> void:
 	var side: String = String(shot.get("side", "me"))
 	var target: String = "them" if side == "me" else "me"
 	var from: Vector2 = _muzzle(side)
+	# each ball leaves its own gunport: spread along the port band (-0.34L..+0.38L)
+	var gg: Dictionary = _ship_geom(side)
+	var slot: float = float(_fx.size() % 8) / 7.0
+	var facing_px: float = 1.0 if side == "me" else -1.0
+	from += Vector2((slot * 0.72 - 0.34) * float(gg["L"]) * facing_px, 0.0)
 	var to: Vector2 = _impact_point(target, shot)
 	var dist: float = from.distance_to(to)
 	_fx.append({
@@ -314,6 +324,20 @@ func _spawn_fx(shot: Dictionary) -> void:
 		"fade": 0.0
 	})
 	_recoil[side] = 1.0
+	# Muzzle smoke: one puff per ball, so a broadside reads as a line of guns rather
+	# than one white blob; a bright flash only when this side starts a new salvo.
+	var flare: bool = _clock - float(_salvo_t.get(side, -9.0)) > 0.22
+	if flare:
+		_salvo_t[side] = _clock
+	var jitter: float = float(_fx.size() % 5) * 4.0 - 8.0
+	_smoke.append({
+		"pos": from + Vector2(jitter, 1.0),
+		"t": 0.0,
+		"life": 1.05 + 0.12 * float(_fx.size() % 4),
+		"r0": 3.0,
+		"r1": 19.0 + 4.0 * float(_fx.size() % 3),
+		"flash": flare
+	})
 
 
 func _step_fx(dt: float) -> void:
@@ -334,6 +358,11 @@ func _step_fx(dt: float) -> void:
 		p["t"] = float(p["t"]) + dt
 		if float(p["t"]) >= float(p["life"]):
 			_pops.remove_at(i)
+	for i in range(_smoke.size() - 1, -1, -1):
+		var sm: Dictionary = _smoke[i]
+		sm["t"] = float(sm["t"]) + dt
+		if float(sm["t"]) >= float(sm["life"]):
+			_smoke.remove_at(i)
 	_recoil["me"] = maxf(0.0, float(_recoil["me"]) - dt * 3.2)
 	_recoil["them"] = maxf(0.0, float(_recoil["them"]) - dt * 3.2)
 
@@ -373,11 +402,12 @@ func _land(f: Dictionary) -> void:
 		})
 
 
+## Gunport line, not the deck: smoke and balls must leave the hull where the
+## black squares are, or the puff reads as floating above the ship.
 func _muzzle(side: String) -> Vector2:
 	var g: Dictionary = _ship_geom(side)
 	var ctr: Vector2 = g["center"]
-	var facing: float = 1.0 if side == "me" else -1.0
-	return ctr + Vector2(g["L"] * 0.22 * facing, -g["B"] * 0.30)
+	return ctr + Vector2(0.0, -g["B"] * 0.04)
 
 
 func _impact_point(side: String, shot: Dictionary) -> Vector2:
@@ -489,6 +519,7 @@ func _draw_screen() -> void:
 	var st: Dictionary = duel.state()
 	_draw_ship(c, "them", st)
 	_draw_ship(c, "me", st)
+	_draw_smoke(c)
 	_draw_shots(c)
 	_draw_pops(c)
 	_draw_hud(c, sz, st)
@@ -598,6 +629,22 @@ func _draw_ship(c: Control, side: String, st: Dictionary) -> void:
 	var label: String = String((st[side] as Dictionary).get("name", side)).to_upper()
 	c.draw_string(_font, ctr + Vector2(-120.0, -b_px * 2.35), label, HORIZONTAL_ALIGNMENT_CENTER, 240, 12,
 		Color(0.92, 0.90, 0.82, 0.85))
+
+
+## Muzzle smoke: bright flash for the first 0.12 s of a puff, then an expanding
+## grey cloud that rises and thins. Drawn above the hulls, below the balls.
+func _draw_smoke(c: Control) -> void:
+	for sm in _smoke:
+		var t: float = clampf(float(sm["t"]) / maxf(float(sm["life"]), 0.001), 0.0, 1.0)
+		var a: float = (1.0 - t) * (1.0 - t)
+		var pos: Vector2 = sm["pos"] + Vector2(6.0 * t, -26.0 * t)
+		if bool(sm["flash"]) and t < 0.30:
+			var ft: float = 1.0 - t / 0.30
+			c.draw_circle(pos, 5.0 + 26.0 * (1.0 - ft), Color(1.0, 0.86, 0.52, 0.85 * ft))
+			c.draw_circle(pos, 3.0 + 12.0 * (1.0 - ft), Color(1.0, 0.97, 0.80, 0.9 * ft))
+		var r: float = lerpf(float(sm["r0"]), float(sm["r1"]), pow(t, 0.55))
+		c.draw_circle(pos, r, Color(0.88, 0.88, 0.84, 0.30 * a))
+		c.draw_circle(pos, r * 0.62, Color(0.94, 0.94, 0.92, 0.34 * a))
 
 
 func _draw_shots(c: Control) -> void:

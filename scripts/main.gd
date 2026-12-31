@@ -293,7 +293,11 @@ func _spawn_player_visual() -> void:
 		jmat.vertex_color_use_as_albedo = true
 		jmat.cull_mode = BaseMaterial3D.CULL_DISABLED
 		jack.material_override = jmat
-		jack.position = Vector3(0.0, 3.4, -float(built.get("length", 6.5)) * 0.42)
+		# Anchor to the hull's own bounds: a hand-picked y read as "floating behind the
+		# ship" because every hull class has a different deck height.
+		var hb: AABB = (built["hull"] as Mesh).get_aabb()
+		jack.position = Vector3(0.0, hb.position.y + hb.size.y * 0.74,
+			hb.position.z + hb.size.z * 0.10)
 		n.add_child(jack)
 	crew_root = Node3D.new()
 	crew_root.name = "Crew"

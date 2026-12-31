@@ -75,6 +75,17 @@ func _run() -> void:
 		await process_frame
 	await _shot("res://shots/w6_combat2.png")
 
+	# --- 3. close-up on the player ship: the black flag at the stern
+	if main.combat != null:
+		main.combat.close()
+	main.set_process(false)
+	main.set_physics_process(false)
+	main.cam_rig.dist = 26.0
+	for i in 25:
+		main.cam_rig.set_focus(Vector3(main.sim.ship.pos.x, 0.0, main.sim.ship.pos.y))
+		await process_frame
+	await _shot("res://shots/w6_flag.png")
+
 	if main.duel != null:
 		print("DUEL state=", main.duel.state())
 	print("DONE")
