@@ -1,5 +1,9 @@
 extends CanvasLayer
 
+## Emitted when the player dismisses a panel with the close button. main owns the actual
+## `hud.set_dialog({})`, so the HUD stays free of game state.
+signal dialog_closed
+
 const PortraitGen = preload("res://scripts/ui/portrait_gen.gd")
 ## HUD + touch controls. Reads the live game state from `main`, draws panels with canvas
 ## primitives (no textures, so it stays crisp at any tablet resolution).
@@ -27,6 +31,7 @@ var _font: Font
 var _font_bold: Font
 var dialog: Dictionary = {}
 var _dlg_btns: Array = []
+var _dlg_extra: Array = []
 var _dlg_rect: Rect2 = Rect2()
 
 func _ready() -> void:
@@ -131,6 +136,10 @@ func set_dialog(d: Dictionary) -> void:
 		if is_instance_valid(b):
 			b.queue_free()
 	_dlg_btns.clear()
+	for b in _dlg_extra:
+		if is_instance_valid(b):
+			b.queue_free()
+	_dlg_extra.clear()
 	if dialog.is_empty():
 		return
 	var sz: Vector2 = root_ctl.size
@@ -146,18 +155,41 @@ func set_dialog(d: Dictionary) -> void:
 	if longest > 22:
 		cols = 1
 	var rows: int = int(ceil(float(n) / float(cols)))
-	var hgt: float = 122.0 + float(rows) * 54.0 + 14.0
+	# 56 px tall options with 64 px rows: the old 46 px targets were below the 48 px that
+	# a fingertip hits reliably on an iPad.
+	var hgt: float = 122.0 + float(rows) * 64.0 + 14.0
 	_dlg_rect = Rect2(sz.x * 0.5 - w * 0.5, sz.y - hgt - 190.0, w, hgt)
 	var bw: float = (w - 48.0 - float(cols - 1) * 12.0) / float(cols)
-	var y0: float = _dlg_rect.position.y + hgt - 58.0 - float(rows - 1) * 54.0
+	var y0: float = _dlg_rect.position.y + hgt - 68.0 - float(rows - 1) * 64.0
+	# Touch-first: every panel carries a close button of its own. Options are optional (a
+	# plain info card has none) and ESC does not exist on the iPad, so a panel without
+	# options used to trap the player.
+	var close_btn := Button.new()
+	close_btn.text = "X"
+	close_btn.size = Vector2(48.0, 48.0)
+	close_btn.position = Vector2(_dlg_rect.position.x + w - 60.0, _dlg_rect.position.y + 8.0)
+	close_btn.focus_mode = Control.FOCUS_NONE
+	var csb := StyleBoxFlat.new()
+	csb.bg_color = Color(0.16, 0.13, 0.08, 0.95)
+	csb.border_color = C_GOLD
+	csb.set_border_width_all(1)
+	csb.set_corner_radius_all(8)
+	close_btn.add_theme_stylebox_override("normal", csb)
+	close_btn.add_theme_stylebox_override("hover", csb)
+	close_btn.add_theme_stylebox_override("pressed", csb)
+	close_btn.add_theme_color_override("font_color", C_TEXT)
+	close_btn.add_theme_font_size_override("font_size", 20)
+	close_btn.pressed.connect(func(): dialog_closed.emit())
+	add_child(close_btn)
+	_dlg_extra.append(close_btn)
 	for i in n:
 		var o: Dictionary = opts[i]
 		var btn := Button.new()
 		btn.text = String(o.get("label", "?"))
 		var col: int = i % cols
 		var row: int = i / cols
-		btn.position = Vector2(_dlg_rect.position.x + 24.0 + col * (bw + 12.0), y0 + row * 54.0)
-		btn.size = Vector2(bw, 46.0)
+		btn.position = Vector2(_dlg_rect.position.x + 24.0 + col * (bw + 12.0), y0 + row * 64.0)
+		btn.size = Vector2(bw, 56.0)
 		btn.clip_text = true
 		btn.focus_mode = Control.FOCUS_NONE
 		var sb := StyleBoxFlat.new()
@@ -202,9 +234,10 @@ func _make_buttons() -> void:
 	var b_board := _mk_btn("BOARD", -258, -256, -160, -158)
 	var b_pump := _mk_btn("PUMP", -146, -256, -48, -158)
 	var b_dock := _mk_btn("DOCK  [E]", -258, -366, -48, -306)
-	var b_crew := _mk_btn("CREW  [C]", -258, -476, -48, -426)
+	var b_crew := _mk_btn("CREW  [C]", -258, -476, -158, -426)
+	var b_chart := _mk_btn("CHART  [M]", -146, -476, -48, -426)
 	var b_dig := _mk_btn("DIG [F]", -152, -420, -48, -370)
-	var b_helm := _mk_btn("HELM [T]", -258, -420, -158, -370)
+	var b_helm := _mk_btn("AUTO-HELM", -258, -420, -158, -370)
 	b_dig.name = "DigBtn"
 	b_dig.visible = false
 	b_dig.pressed.connect(func():
@@ -213,13 +246,16 @@ func _make_buttons() -> void:
 	b_helm.pressed.connect(func():
 		if main != null:
 			main._toggle_helm())
+	b_chart.pressed.connect(func():
+		if main != null:
+			main._toggle_chart())
 	b_dock.name = "DockBtn"
 	b_dock.visible = false
 	b_dock.button_down.connect(func():
 		if main != null:
 			main.on_dock_pressed())
-	var b_zoom_in := _mk_btn("+", -58, -370, -22, -330)
-	var b_zoom_out := _mk_btn("-", -58, -322, -22, -282)
+	var b_zoom_in := _mk_btn("+", -70, -370, -22, -322)
+	var b_zoom_out := _mk_btn("-", -70, -322, -22, -274)
 	b_port.button_down.connect(func(): fire_flags["port"] = true)
 	b_port.button_up.connect(func(): fire_flags["port"] = false)
 	b_stbd.button_down.connect(func(): fire_flags["stbd"] = true)
@@ -238,7 +274,7 @@ func _make_buttons() -> void:
 		if main != null:
 			main._toggle_crew())
 	_touch_btns = {"port": b_port, "stbd": b_stbd, "board": b_board, "pump": b_pump,
-		"dock": b_dock, "crew": b_crew, "dig": b_dig, "helm": b_helm,
+		"dock": b_dock, "crew": b_crew, "chart": b_chart, "dig": b_dig, "helm": b_helm,
 		"zoom_in": b_zoom_in, "zoom_out": b_zoom_out}
 
 ## Touch rectangle of every live HUD control in viewport (canvas) coordinates, plus the
@@ -322,6 +358,13 @@ func _draw_hud() -> void:
 		c.draw_string(_font, Vector2(kx + 36, 40), String(st.get("point", "running")).to_upper().replace("_", " "), HORIZONTAL_ALIGNMENT_LEFT, -1, 10, C_MUTED)
 		var helm_txt: String = ("AUTO " if bool(st.get("course_on", false)) else "MAN  ") + String(st.get("course", ""))
 		c.draw_string(_font, Vector2(kx + 128, 40), helm_txt, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, C_MUTED)
+	# the helm button says what it does: MANUAL is the player steering, AUTO holds the
+	# current course. "HELM" alone read as a mystery button in playtesting.
+	var hb = _touch_btns.get("helm")
+	if hb != null and is_instance_valid(hb):
+		var on: bool = bool(st.get("course_on", false))
+		hb.text = ("AUTO %s" % String(st.get("course", ""))) if on else "AUTO-HELM"
+		hb.add_theme_color_override("font_color", C_GOLD if on else C_TEXT)
 	# wanted
 	var wx: float = sz.x - 330.0
 	c.draw_string(_font, Vector2(wx, 20), "WANTED", HORIZONTAL_ALIGNMENT_LEFT, -1, 11, C_MUTED)

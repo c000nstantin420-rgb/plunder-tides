@@ -78,10 +78,25 @@ Wave 4: .hermes/plans/plunder-tides-wave4-contract.md   Wave 5: .hermes/plans/pl
   that reads as a stray hairline at map zoom.
 
 ## Next actions (in order)
-1. Decide the 13° sun: measure the mast shadow at 20° elevation and pick one.
-2. Water: vertex phase wobble (+-8 m at a 250 m scale) to kill the remaining crest rhythm;
+1. WAVE 6 (in flight, three children, contract `.hermes/plans/plunder-tides-wave6-contract.md`):
+   side-view combat screen + duel rules, helm/course/route, rival pirates + Jolly Roger.
+   Parent wires `main.gd` when they land: ENGAGE button, course instance + `hud_state()["route"]`,
+   autopilot steering, pirate spawns, flag on the player ship.
+2. Touch-first leftovers after the wave: every panel needs a visible exit (done for dialogs,
+   chart, crew), and every tap target >= 56 px.
+3. Decide the 13° sun: measure the mast shadow at 20° elevation and pick one.
+4. Water: vertex phase wobble (+-8 m at a 250 m scale) to kill the remaining crest rhythm;
    keep ocean.gd and water.gdshader in parity (test_ocean mirrors every number).
-3. Kraken: keep a churn ring at the waterline while it circles (CombatFX.foam_ring exists).
-4. Perf on V3D in headed Chromium (the headless software boot reports fps 1 — expected, not
-   the target platform).
-5. Re-run `bash tests/run_all.sh` after each change and keep `ALL SUITES OK`.
+5. Kraken: keep a churn ring at the waterline while it circles (CombatFX.foam_ring exists).
+6. Re-run `bash tests/run_all.sh` after each change and keep `ALL SUITES OK`.
+
+## User asks waiting for wave 6 (verbatim intent)
+- Ship combat plays on a 2D side-view screen: both ships in profile, side by side, exchanging
+  fire; the fight happens there, not on the sea map.
+- Wind direction and steering must be readable at a glance, and a course must be settable so
+  the ship sails itself while the player adjusts the course.
+- The planned route must be shown on the sea view and on the minimap.
+- More menus, better menus, everything operable with touch on an iPad.
+- Our ship always flies a small pirate flag; other ships only run when we are close; there
+  are rival pirates the player can come into conflict with.
+- All mechanics tested and reworked.

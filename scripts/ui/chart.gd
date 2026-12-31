@@ -42,6 +42,28 @@ func _ready() -> void:
 	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	add_child(root)
 	root.draw.connect(_draw_chart)
+	# Touch-first: the chart used to close on ESC only, which does not exist on the iPad.
+	# 64 px target in the top-right corner, above everything the chart draws.
+	var close_btn := Button.new()
+	close_btn.text = "X"
+	close_btn.anchor_left = 1.0
+	close_btn.anchor_right = 1.0
+	close_btn.offset_left = -88.0
+	close_btn.offset_right = -24.0
+	close_btn.offset_top = 24.0
+	close_btn.offset_bottom = 88.0
+	close_btn.focus_mode = Control.FOCUS_NONE
+	var csb := StyleBoxFlat.new()
+	csb.bg_color = Color(0.16, 0.13, 0.08, 0.96)
+	csb.border_color = C_GOLD
+	csb.set_border_width_all(1)
+	csb.set_corner_radius_all(8)
+	for s in ["normal", "hover", "pressed"]:
+		close_btn.add_theme_stylebox_override(s, csb)
+	close_btn.add_theme_color_override("font_color", C_TEXT)
+	close_btn.add_theme_font_size_override("font_size", 22)
+	close_btn.pressed.connect(hide_chart)
+	add_child(close_btn)
 
 func _draw_hull(c: CanvasItem, p: Vector2, heading: float, def_id: String, col: Color, sc: float) -> void:
 	var def: Dictionary = DB.ship(def_id)

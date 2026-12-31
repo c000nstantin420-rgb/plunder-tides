@@ -255,10 +255,27 @@ static func plan(rng: RandomNumberGenerator, port: Dictionary, shore_dir: Vector
 	# --- roads: the spine first (it starts at the quay head), then the block streets,
 	# each cut where it would run through a walled compound
 	var roads: Array = []
-	for run in _split_at_walls(spine_pts, plots, local, frame_o, along, inland):
+	var spine_runs: Array = _split_at_walls(spine_pts, plots, local, frame_o, along, inland)
+	for run in spine_runs:
 		roads.append(run)
+	# The block rows run parallel to the quay. Without the two fixes below every one of
+	# them ends in open grass and none of them touches another: the screenshot read
+	# "every street ends abruptly in the middle of the terrain". So: trim each run back
+	# to the last house it passes, then stitch neighbouring rows with a cross street.
+	var row_runs: Array = []
 	for sr in street_roads:
-		roads.append(sr)
+		var t: Array = _trim_to_plots(sr, plots, 7.0)
+		if t.size() >= 2:
+			row_runs.append(t)
+			roads.append(t)
+	for i in range(0, row_runs.size() - 1):
+		var link: Array = _link_runs(row_runs[i], row_runs[i + 1], 26.0)
+		if link.size() >= 2:
+			roads.append(link)
+	if spine_runs.size() > 0 and row_runs.size() > 0:
+		var head: Array = _link_runs(spine_runs[0], row_runs[0], 34.0)
+		if head.size() >= 2:
+			roads.append(head)
 
 	var wh_count: int = 0
 	for p in plots:
@@ -733,6 +750,46 @@ static func _in_wall_zone(plots: Array, local: Array[Vector2], p: Vector2,
 		if absf(lp.x - local[i].x) < hs.x and absf(lp.y - local[i].y) < hs.y:
 			return true
 	return false
+
+
+## Cut the ends off a street run until it starts and ends within `margin` of a plot, so a
+## lane stops at a doorstep instead of in a field. `run` stays untouched.
+static func _trim_to_plots(run: Array, plots: Array, margin: float) -> Array:
+	if run.size() < 2 or plots.is_empty():
+		return run
+	var first: int = -1
+	var last: int = -1
+	for i in run.size():
+		var p: Vector2 = run[i]
+		var hit: bool = false
+		for pl in plots:
+			if p.distance_to(pl["pos"]) <= margin + float(pl["size"].x) * 0.5:
+				hit = true
+				break
+		if hit:
+			if first < 0:
+				first = i
+			last = i
+	if first < 0 or last - first < 1:
+		return run
+	return run.slice(first, last + 1)
+
+
+## Shortest run between two parallel street rows, or [] when they are too far apart for a
+## believable cross street. Ties break towards the quay end, so the connector sits at a
+## predictable place instead of jumping around with the seed.
+static func _link_runs(a: Array, b: Array, max_d: float) -> Array:
+	var best: Array = []
+	var best_d: float = max_d
+	for i in a.size():
+		var p: Vector2 = a[i]
+		for j in b.size():
+			var q: Vector2 = b[j]
+			var d: float = p.distance_to(q)
+			if d < best_d:
+				best_d = d
+				best = [p, q]
+	return best
 
 
 ## Split a polyline into runs that stay outside the walls; each run with 2+ points is a

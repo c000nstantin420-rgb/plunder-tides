@@ -299,6 +299,17 @@ static func _build(world, port: Dictionary) -> Dictionary:
 				hist["widths"].append(hw)
 				hist["depths"].append(hd)
 				house_i += 1
+		if kind == "house" or kind == "tavern" or kind == "warehouse":
+			# doorstep apron: a stone pad from the front wall out to the street, so the
+			# houses do not read as pasted onto the grass beside a road they never touch
+			var inland_dir: Vector2 = Vector2(plan.get("inland", Vector2(0.0, -1.0)))
+			if inland_dir.length() < 0.01:
+				inland_dir = Vector2(0.0, -1.0)
+			var front: Vector2 = p - inland_dir.normalized() * (size.y * 0.5 + 0.85)
+			var pad_xf := Transform3D(Basis(Vector3.UP, rot),
+				Vector3(front.x, gy + 0.02, front.y))
+			Buildings.box(st, pad_xf, Vector3.ZERO,
+				Vector3(minf(size.x * 0.45, 3.4), 0.16, 1.9), Buildings.C_STONE_DARK)
 		built += 1
 		if kind == "house" or kind == "tavern" or kind == "warehouse" or kind == "church":
 			if smoke_anchors.size() < SMOKE_MAX_PUFFS:

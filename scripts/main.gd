@@ -163,6 +163,8 @@ func _ready() -> void:
 	hud = HUD.new()
 	hud.main = self
 	add_child(hud)
+	# the close button on every panel routes back here, so the HUD never touches game state
+	hud.dialog_closed.connect(func(): hud.set_dialog({}))
 	crew_screen = load("res://scripts/ui/crew_screen.gd").new()
 	add_child(crew_screen)
 	crew_screen.close()
