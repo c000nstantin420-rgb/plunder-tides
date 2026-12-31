@@ -938,6 +938,10 @@ static func road_into(st: SurfaceTool, xf: Transform3D, rng: RandomNumberGenerat
 	var n: int = mini(left.size(), right.size())
 	if n < 2:
 		return
+	# A ribbon laid exactly at ground height is coplanar with the terrain and loses the
+	# depth test: measured in-engine, no street was visible at 240 m. Lifting it clears
+	# the surface without making it float.
+	const ROAD_LIFT := 0.02
 	# a fifth darker than the old terrain-level palette, so the ribbon separates from the
 	# ground it sits on instead of reading as part of it
 	var col_a: Color = ROAD_COL_A
@@ -950,12 +954,16 @@ static func road_into(st: SurfaceTool, xf: Transform3D, rng: RandomNumberGenerat
 		if Vector2(b.x - a.x, b.z - a.z).length() < 0.01:
 			continue
 		var col: Color = col_a if (i % 2 == 0) else col_b
-		_quad(st, xf * a, xf * b, xf * c, xf * d, col)
+		var al: Vector3 = Vector3(a.x, a.y + ROAD_LIFT, a.z)
+		var bl: Vector3 = Vector3(b.x, b.y + ROAD_LIFT, b.z)
+		var cl: Vector3 = Vector3(c.x, c.y + ROAD_LIFT, c.z)
+		var dl: Vector3 = Vector3(d.x, d.y + ROAD_LIFT, d.z)
+		_quad(st, xf * al, xf * bl, xf * cl, xf * dl, col)
 		# kerb edges, so the street reads as cut into the hill
-		_quad(st, xf * Vector3(a.x, a.y - 0.35, a.z), xf * Vector3(b.x, b.y - 0.35, b.z),
-			xf * b, xf * a, col.darkened(0.25))
-		_quad(st, xf * d, xf * c, xf * Vector3(c.x, c.y - 0.35, c.z),
-			xf * Vector3(d.x, d.y - 0.35, d.z), col.darkened(0.25))
+		_quad(st, xf * Vector3(al.x, al.y - 0.30, al.z), xf * Vector3(bl.x, bl.y - 0.30, bl.z),
+			xf * bl, xf * al, col.darkened(0.25))
+		_quad(st, xf * dl, xf * cl, xf * Vector3(cl.x, cl.y - 0.30, cl.z),
+			xf * Vector3(dl.x, dl.y - 0.30, dl.z), col.darkened(0.25))
 
 
 # --------------------------------------------------------------------- breakwater

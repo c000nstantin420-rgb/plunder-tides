@@ -41,7 +41,7 @@ uniform vec3 foam_color : source_color = vec3(0.780, 0.830, 0.820);
 // ----- wave / weather --------------------------------------------------------
 uniform float wave_amp = 1.0;       // multiplier on the ocean.gd amplitude sum
 uniform float wave_speed = 1.0;     // wave clock multiplier while `time` is 0
-uniform float foam_amount = 0.66;
+uniform float foam_amount = 0.70;
 // Direction *towards* the sun. Stylised for the top-down camera: 30 deg up and a
 // little west of north, so the specular band lands in the upper half of the frame
 // and the flat sea sits ~15 deg off the peak (a glitter path, not a white sheet).
@@ -265,14 +265,28 @@ void fragment() {
 	float sparkle = smoothstep(0.35, 0.85, streak_n);
 	float spec = pow(ndh, 96.0) * 0.32 + pow(ndh, 900.0) * 1.15;
 	spec *= 0.55 + 0.75 * sparkle;
+	// A smooth normal along a crest makes the highlight a continuous ribbon painted
+	// over the whole swell; the mid-scale glint gate breaks it into sun glitter.
+	float glint = vnoise(vec2(along * 0.075, across * 0.062) + vec2(-t * 0.42, t * 0.31));
+	spec *= 0.30 + 0.90 * smoothstep(0.22, 0.60, glint);
 	vec3 emis = sun_color * spec;
 
 	// --- foam -------------------------------------------------------------------
 	float cover = clamp((wind_speed - 1.0) / 16.0, 0.12, 1.0);
-	// crest foam: same relative height threshold as ocean.gd crest() (0.55 / 0.85)
-	float raw = clamp((v_rel - 0.55) / 0.30, 0.0, 1.0);
+	// crest foam: same relative height thresholds as ocean.gd crest() (0.48 / 0.76).
+	// At 0.55 / 0.85 the sea measured 0.6 % foam coverage at wind 10 -- no whitecap
+	// detail at all at chart distance, the water read as a flat sheet. At 0.42 the
+	// opposite happened: 11 % coverage of continuous ribbons. The threshold alone
+	// cannot fix it, because the break-up noise was 0.7 m -- sub-pixel at dist 120,
+	// so a whole 62 m crest foamed as one unbroken line. `dash` adds the missing
+	// mid-scale (12 m along the wind, 20 m across) so crests foam in dashes.
+	float raw = clamp((v_rel - 0.48) / 0.28, 0.0, 1.0);
 	float fn = vnoise(v_world * 1.45 + vec2(t * 0.55, -t * 0.40));
-	float crest = pow(raw, 0.55) * smoothstep(0.28, 0.75, fn * 0.68 + raw * 0.42) * cover;
+	float dash_n = vnoise(vec2(along * 0.16, across * 0.10) + vec2(t * 0.22, -t * 0.17));
+	// The gate is deliberately steep and dash-dominated: `fn` alone is 0.7 m (sub-pixel
+	// at chart distance) so a whole crest used to foam as one unbroken ribbon.
+	float crest = pow(raw, 0.55)
+			* smoothstep(0.46, 0.64, fn * 0.22 + dash_n * 0.58 + raw * 0.28) * cover;
 	// The 62 m swell puts a crest line every 62 m in a perfectly regular rhythm
 	// across the whole sheet, and from chart distance that reads as diagonal stripes
 	// painted on the sea. A ~280 m noise mask breaks the lines into drift patches.
@@ -285,12 +299,12 @@ void fragment() {
 	float lane_patch = vnoise(v_world * 0.011 + vec2(-t * 0.035, t * 0.028));
 	float patch = clamp(smoothstep(0.30, 0.66, swell_patch) * 0.55
 			+ smoothstep(0.25, 0.75, lane_patch) * 0.65, 0.0, 1.0);
-	crest *= mix(0.10, 1.0, patch);
+	crest *= mix(0.25, 1.0, patch);
 
 	// whitecaps: intermittent patches above 8 m/s, density grows with the wind
-	float wc_gate = smoothstep(8.0, 10.5, wind_speed) * clamp((wind_speed - 8.0) / 7.0, 0.0, 1.0);
+	float wc_gate = smoothstep(7.5, 10.0, wind_speed) * clamp((wind_speed - 7.5) / 7.0, 0.0, 1.0);
 	float wc_n = vnoise(vec2(across * 0.16, along * 0.055) + vec2(3.1, -t * 0.16));
-	float wc = wc_gate * smoothstep(0.52, 0.78, wc_n) * mix(0.30, 1.0, smoothstep(-0.05, 0.45, v_rel))
+	float wc = wc_gate * smoothstep(0.52, 0.78, wc_n) * mix(0.35, 1.0, smoothstep(-0.05, 0.45, v_rel))
 			* mix(0.22, 1.0, patch);
 
 	// shore band: G channel, wobbled so it never reads as an outline
@@ -307,11 +321,11 @@ void fragment() {
 	float streak_foam = smoothstep(0.66, 0.94, streak_n) * smoothstep(4.5, 13.0, wind_speed) * patch;
 
 	float foam = clamp(crest + wc + shore + streak_foam, 0.0, 1.0) * foam_amount;
-	col = mix(col, foam_color, clamp(foam, 0.0, 1.0) * 0.80);
+	col = mix(col, foam_color, clamp(foam, 0.0, 1.0) * 0.85);
 
 	// --- subsurface scatter: thin crests glow emerald when lit -------------------
 	float sss = smoothstep(0.10, 0.95, v_rel) * pow(ndl, 1.4) * (0.30 + 0.70 * (1.0 - ndv));
-	emis += vec3(0.08, 0.44, 0.33) * sss * 0.30;
+	emis += vec3(0.08, 0.44, 0.33) * sss * (0.10 + 0.18 * smoothstep(0.30, 0.66, dash_n));
 
 	ALBEDO = col;
 	EMISSION = emis;

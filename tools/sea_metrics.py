@@ -65,7 +65,8 @@ def metrics(arr):
     band = (wl_px >= 8) & (wl_px <= 240)
     if band.sum() < 8:
         return dict(luma_med=luma_med, luma_p90=luma_p90, sat=sat, detail=detail,
-                    foam_frac=foam_frac, banding=float("nan"), stripes_deg=float("nan"))
+                    foam_frac=foam_frac, banding=float("nan"), stripes_deg=float("nan"),
+                    aniso=float("nan"))
     pw = spec[band]
     med = float(np.median(pw))
     i = int(np.argmax(pw))
@@ -73,8 +74,15 @@ def metrics(arr):
     ys = yy[band][i]
     xs = xx[band][i]
     ang = float(np.degrees(np.arctan2(ys - h / 2, xs - w / 2)))
+
+    # anisotropy: the same band folded into 24 angular bins; a sea of stripes has
+    # one dominant direction, isotropic chop does not. Peak / median bin power.
+    ang_bins = np.mod(np.degrees(np.arctan2(yy[band] - h / 2, xx[band] - w / 2)) + 360.0, 360.0)
+    hist = np.zeros(24, dtype=np.float64)
+    np.add.at(hist, (ang_bins / 15.0).astype(int) % 24, pw)
+    aniso = float(hist.max() / max(np.median(hist), 1e-9))
     return dict(luma_med=luma_med, luma_p90=luma_p90, sat=sat, detail=detail,
-                foam_frac=foam_frac, banding=banding, stripes_deg=ang)
+                foam_frac=foam_frac, banding=banding, stripes_deg=ang, aniso=aniso)
 
 
 def main():
@@ -90,7 +98,7 @@ def main():
     print("sea_metrics %s crop=(%d,%d %dx%d)" % (a.path, a.x, a.y, arr.shape[1], arr.shape[0]))
     print("  luma_med=%.1f  luma_p90=%.1f  sat=%.3f" % (m["luma_med"], m["luma_p90"], m["sat"]))
     print("  detail=%.4f  foam_frac=%.2f%%" % (m["detail"], m["foam_frac"]))
-    print("  banding=%.2f  stripes_deg=%.1f" % (m["banding"], m["stripes_deg"]))
+    print("  banding=%.2f  stripes_deg=%.1f  aniso=%.2f" % (m["banding"], m["stripes_deg"], m["aniso"]))
 
 
 if __name__ == "__main__":

@@ -32,9 +32,9 @@ const SMOKE_LIFE := 7.5
 const SMOKE_RISE := 7.0          # metres over one lifetime: slower than the old 12 m/6 s
 const SMOKE_DRIFT := 2.8         # metres of downwind drift per lifetime
 const SMOKE_MIN_PUFFS := 8
-const SMOKE_MAX_PUFFS := 14
-const SMOKE_R_MIN := 0.9
-const SMOKE_R_MAX := 1.6
+const SMOKE_MAX_PUFFS := 22
+const SMOKE_R_MIN := 2.6
+const SMOKE_R_MAX := 4.2
 const QUAY_DECK_Y := 1.05
 const GROUND_SINK := 0.25
 
@@ -45,13 +45,13 @@ const SMOKE_WIND := Vector3(1.0, 0.0, 0.0)
 
 const SMOKE_SHADER := """
 shader_type spatial;
-render_mode unshaded, blend_add, depth_draw_never, shadows_disabled, cull_disabled;
+render_mode unshaded, blend_mix, depth_draw_never, shadows_disabled, cull_disabled;
 
-uniform float rise_amount = 7.0;
+uniform float rise_amount = 11.0;
 uniform float life_time = 7.5;
-uniform float drift = 2.8;
+uniform float drift = 3.6;
 uniform vec3 wind_dir = vec3(1.0, 0.0, 0.0);
-uniform vec3 smoke_tint : source_color = vec3(0.86, 0.84, 0.80);
+uniform vec3 smoke_tint : source_color = vec3(0.34, 0.32, 0.30);
 
 void vertex() {
 	// the phase and radius come baked in UV2, so every puff keeps its own rhythm
@@ -68,7 +68,7 @@ void vertex() {
 	xz += wind_dir.xz * (ph * drift);
 	VERTEX = vec3(xz.x, VERTEX.y + ph * rise_amount, xz.y);
 	float fade = (1.0 - ph) * smoothstep(0.0, 0.10, ph);
-	COLOR = vec4(smoke_tint, fade * 0.60);
+	COLOR = vec4(smoke_tint, fade * 0.85);
 }
 
 void fragment() {
@@ -277,11 +277,14 @@ static func _build(world, port: Dictionary) -> Dictionary:
 				var storeys: int = 1 if (house_i % 2 == 0) else 2
 				var pitch_i: int = posmod(house_i * 2 + salt_pitch, Buildings.PITCH_CLASSES.size())
 				var roof_i: int = posmod(house_i * 5 + salt_roof, Buildings.ROOF_COLS.size())
+				# gabled, hipped and gabled-X in rotation: one style alone made the
+				# streets read as identical boxes in the screenshot pass
+				var style_i: int = posmod(house_i * 3 + salt_pitch, 3)
 				var hw: float = size.x * rng.randf_range(0.94, 1.06)
 				var hd: float = size.y * rng.randf_range(0.94, 1.06)
 				top = rng.randf_range(7.4, 9.0) if storeys >= 2 else rng.randf_range(4.5, 6.0)
 				var roof_c: Color = Buildings.roof_colour_at(roof_i, rng)
-				Buildings.house_into(st, xf, rng, hw, hd, top, 0,
+				Buildings.house_into(st, xf, rng, hw, hd, top, style_i,
 					{"storeys": storeys, "pitch": pitch_i, "roof": roof_c})
 				hist["houses"] = int(hist["houses"]) + 1
 				var pk: String = str(pitch_i)

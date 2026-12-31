@@ -24,9 +24,11 @@ const WIND_MAX_SCALE: float = 1.6
 ## Sum of the wave amplitudes = the tallest possible crest in metres at wind 10.
 const AMP_SUM: float = 1.00
 ## Crest foam starts at this fraction of the local maximum height and is solid by
-## CREST_FULL. 0.55 / 0.85 of the summed amplitude.
-const CREST_THRESHOLD: float = 0.55
-const CREST_FULL: float = 0.85
+## CREST_FULL: 0.48 / 0.76 of the summed amplitude. At 0.55 / 0.85 a wind-10 sea
+## measured 0.6 % foam coverage (no whitecaps at chart distance at all); at
+## 0.42 / 0.68 it was 11 % and the crests read as continuous painted ribbons.
+const CREST_THRESHOLD: float = 0.48
+const CREST_FULL: float = 0.76
 ## Shore foam dies at this water depth (metres) and pulses with this period (seconds).
 const SHORE_FOAM_DEPTH: float = 6.0
 const SHORE_PULSE_PERIOD: float = 3.4
