@@ -316,7 +316,7 @@ func _run() -> void:
 	var gthem: Dictionary = s._ship_geom("them")
 	ok(float(gme["L"]) > 0.0 and float(gthem["L"]) > 0.0, "both ships get a pixel size")
 	ok(int(gthem["masts"]) == 3, "the enemy silhouette uses the def mast count", str(gthem["masts"]))
-	ok(float(gthem["L"]) > float(gme["L"]), "the bigger def draws bigger", "%.0f vs %.0f" % [float(gthem["L"]), float(gme["L"])])
+	ok(float(gthem["base_L"]) > float(gme["base_L"]), "the bigger def draws bigger", "%.0f vs %.0f" % [float(gthem["base_L"]), float(gme["base_L"])])
 	ok(absf(float(gme["center"].x) - float(gthem["center"].x)) > 100.0, "the ships face each other from both sides")
 	ok(float(gme["center"].x) < float(gthem["center"].x), "we are on the left, they are on the right")
 
@@ -546,6 +546,207 @@ func _run() -> void:
 	ok(true, "pressing GRAPPLE and TAKE with no enemy is safe")
 	s.tick(0.2)
 	ok(s.is_open(), "the null panel stays open")
+	s.close()
+
+	# ============ Q. the composition (wave 7b) ============
+	# Two waterlines, an offset diagonal, a hazed far ship and perspective
+	# water. Everything is published, so the frame is checkable without pixels.
+	var d6b: Dictionary = build_duel(31337)
+	var d6 = d6b["duel"]
+	s.open(d6)
+	await process_frame
+	# The game and the offline rig run at 1280x800; a headless viewport is
+	# square, so pin the canvas to the game's size before reading the numbers.
+	var old7: Vector2 = s.root.size
+	s.root.size = Vector2(1280.0, 800.0)
+	s._relayout()
+	var vw: float = s._view_size().x
+	var vh: float = s._view_size().y
+	var lay7: Dictionary = s.layout()
+	var me7: Dictionary = lay7["me"]
+	var th7: Dictionary = lay7["them"]
+	ok(absf(float(me7["x"]) - 0.26 * vw) <= 4.0, "we hold the 0.26 W anchor", "%.1f" % float(me7["x"]))
+	ok(absf(float(th7["x"]) - 0.77 * vw) <= 4.0, "she holds the 0.77 W anchor", "%.1f" % float(th7["x"]))
+	ok(absf(float(me7["y"]) - 0.79 * vh) <= 4.0, "our waterline is the low one at 0.79 H", "%.1f" % float(me7["y"]))
+	ok(absf(float(th7["y"]) - 0.58 * vh) <= 4.0, "her waterline is the high one at 0.58 H", "%.1f" % float(th7["y"]))
+	ok(float(me7["y"]) - float(th7["y"]) > 0.10 * vh, "two waterlines: ours is 0.21 H below hers",
+		"%.0f" % (float(me7["y"]) - float(th7["y"])))
+	ok(absf(float(me7["scale"]) - 1.20) < 0.001, "our depth scale is 1.20", "%.2f" % float(me7["scale"]))
+	ok(absf(float(th7["scale"]) - 0.86) < 0.001, "her depth scale is 0.86", "%.2f" % float(th7["scale"]))
+	ok(float(me7["scale"]) / float(th7["scale"]) >= 1.3, "we are at least 1.3x her scale",
+		"%.3f" % (float(me7["scale"]) / float(th7["scale"])))
+	ok(float(me7["hull_w"]) > float(th7["hull_w"]), "the near hull draws longer than the far one",
+		"%.0f vs %.0f" % [float(me7["hull_w"]), float(th7["hull_w"])])
+	var diag7: float = float(lay7["diag_deg"])
+	ok(diag7 >= 15.0 and diag7 <= 25.0, "the composition diagonal sits in 15..25 deg", "%.2f" % diag7)
+	ok(absf(float(lay7["horizon"]) - float(th7["y"])) <= 1.0, "the horizon sits on her waterline",
+		"%.1f" % float(lay7["horizon"]))
+	ok(float(lay7["haze_mix_them"]) >= 0.18 and float(lay7["haze_mix_them"]) <= 0.24,
+		"her haze mix is 18..24 %", "%.2f" % float(lay7["haze_mix_them"]))
+	ok(float(lay7["haze_mix_me"]) == 0.0, "our haze mix is 0 (full contrast)",
+		"%.2f" % float(lay7["haze_mix_me"]))
+	var st7: Dictionary = s.state()
+	ok(st7.has("layout") and (st7["layout"] is Dictionary), "state() publishes layout")
+	ok(st7.has("draw_order") and (st7["draw_order"] is Array), "state() publishes draw_order")
+	var gme7: Dictionary = s._ship_geom("me")
+	var gth7: Dictionary = s._ship_geom("them")
+	ok(absf(float(gme7["L"]) - float(me7["hull_w"])) < 0.01,
+		"the published hull_w is the drawn hull length", "%.1f" % float(gme7["L"]))
+	ok(absf(float(gme7["waterline"].x) - float(me7["x"])) < 0.01,
+		"the drawn waterline anchor is the published one", "%.1f" % float(gme7["waterline"].x))
+	var recomputed7: float = rad_to_deg(atan2(
+		(float(me7["y"]) + 0.56 * float(gme7["B"])) - (float(th7["y"]) - 0.32 * float(gth7["B"])),
+		float(th7["x"]) - float(me7["x"])))
+	ok(absf(recomputed7 - diag7) < 0.01, "diag_deg follows from the published layout", "%.2f" % recomputed7)
+	# painter's algorithm: the far ship is drawn first, we over her
+	var order7: Array = st7["draw_order"]
+	ok(order7.size() == 2 and String(order7[0]) == "them" and String(order7[1]) == "me",
+		"the enemy is drawn before us", str(order7))
+	var layers7: Array = st7["layers"]
+	ok(layers7.find("them") >= 0 and layers7.find("them") < layers7.find("me"),
+		"the painter stack runs far ship then near ship", str(layers7))
+	# the haze is really applied to her colours and not to ours
+	s._haze = 0.21
+	var hz_col: Color = s._col(Color(0.21, 0.12, 0.11), 1.0)
+	s._haze = 0.0
+	ok(hz_col.r > 0.21 and hz_col.r < 0.70, "her hull colour is mixed toward the haze", "%.3f" % hz_col.r)
+	ok(s._col(Color(0.26, 0.18, 0.11), 1.0).r < 0.27, "our hull colour is untouched",
+		"%.3f" % s._col(Color(0.26, 0.18, 0.11), 1.0).r)
+	# nothing leaves the frame, and her hull never crosses ours
+	var frames7: Array = [Vector2(1280.0, 800.0), Vector2(700.0, 500.0)]
+	for f7 in frames7:
+		var fsz: Vector2 = f7
+		var fme: Dictionary = s._geom_for(fsz, "me")
+		var fth: Dictionary = s._geom_for(fsz, "them")
+		var rme: Rect2 = s._ship_rect(fme)
+		var rth: Rect2 = s._ship_rect(fth)
+		var frame7 := Rect2(Vector2.ZERO, fsz)
+		var tag: String = "%dx%d" % [int(fsz.x), int(fsz.y)]
+		ok(frame7.encloses(rme), "our hull and rig stay inside the frame at " + tag,
+			"%.0f..%.0f x %.0f..%.0f" % [rme.position.x, rme.end.x, rme.position.y, rme.end.y])
+		ok(frame7.encloses(rth), "her hull and rig stay inside the frame at " + tag,
+			"%.0f..%.0f x %.0f..%.0f" % [rth.position.x, rth.end.x, rth.position.y, rth.end.y])
+		ok(not rme.intersects(rth), "her hull never crosses ours at " + tag)
+		ok(float(fme["waterline"].y) > float(fth["waterline"].y), "our waterline stays below hers at " + tag)
+	# perspective water: packed at the horizon, wide at the bottom edge
+	var rows7: Array = s._water_rows(Vector2(1280.0, 800.0))
+	var hy7: float = s._horizon(Vector2(1280.0, 800.0))
+	var band7: float = 800.0 - hy7
+	var bottom_n: int = 0
+	var horizon_n: int = 0
+	var in_band: bool = true
+	for r7 in rows7:
+		var ry: float = float(r7["y"])
+		if ry >= 800.0 - 0.20 * band7:
+			bottom_n += 1
+		if ry <= hy7 + 0.25 * band7:
+			horizon_n += 1
+		if ry < hy7 - 0.5 or ry > 800.5:
+			in_band = false
+	ok(rows7.size() >= 20, "the sea carries a full set of swell rows", str(rows7.size()))
+	ok(bottom_n >= 2, "at least two rows sit near the bottom edge", str(bottom_n))
+	ok(horizon_n >= 5, "at least five rows are packed at the horizon", str(horizon_n))
+	ok(in_band, "every row stays inside the sea band")
+	var gaps7: Array = []
+	for i7 in range(1, rows7.size()):
+		gaps7.append(float(rows7[i7]["y"]) - float(rows7[i7 - 1]["y"]))
+	var mono7: bool = true
+	for i8 in range(1, gaps7.size()):
+		if float(gaps7[i8]) < float(gaps7[i8 - 1]) - 0.001:
+			mono7 = false
+	ok(mono7, "row spacing widens toward the viewer (dense at the horizon)",
+		"%.1f..%.1f" % [float(gaps7[0]), float(gaps7[gaps7.size() - 1])])
+	ok(float(rows7[rows7.size() - 1]["h"]) > float(rows7[0]["h"]) * 2.0,
+		"near rows are thicker than horizon rows",
+		"%.1f vs %.1f" % [float(rows7[rows7.size() - 1]["h"]), float(rows7[0]["h"])])
+	ok(float(rows7[rows7.size() - 1]["dash"]) > float(rows7[0]["dash"]),
+		"near rows are longer than horizon rows")
+	var rows7b: Array = s._water_rows(Vector2(1280.0, 800.0))
+	ok(float(rows7b[7]["y"]) == float(rows7[7]["y"]), "the row curve is deterministic")
+	# sky: gradient, three cloud bands, a sun with a five-ring glow
+	var spec7: Dictionary = s._sky_spec(Vector2(1280.0, 800.0))
+	ok((spec7["clouds"] as Array).size() == 3, "three cloud bands", str((spec7["clouds"] as Array).size()))
+	ok((spec7["rings"] as Array).size() == 5, "the sun carries a five-ring glow",
+		str((spec7["rings"] as Array).size()))
+	ok(float(spec7["sun"].y) < s._horizon(Vector2(1280.0, 800.0)), "the sun sits above the horizon",
+		"%.0f" % float(spec7["sun"].y))
+	# depth dressing: shadow, reflection, foam, splash layers, smoke drift
+	ok(absf(s._shadow_len("me", gme7) - 1.15 * float(gme7["L"])) < 0.01,
+		"our shadow is 1.15 hull lengths long", "%.0f" % s._shadow_len("me", gme7))
+	ok(s._shadow_len("them", gth7) < float(gth7["L"]), "her shadow is shorter than her hull",
+		"%.0f vs %.0f" % [s._shadow_len("them", gth7), float(gth7["L"])])
+	ok(s._shadow_off("them", gth7) < s._shadow_off("me", gme7), "her shadow offset is the shorter one",
+		"%.1f vs %.1f" % [s._shadow_off("them", gth7), s._shadow_off("me", gme7)])
+	ok(absf(s._foam_scale("them") - 0.7) < 0.001, "her foam and wake are 0.7x", "%.2f" % s._foam_scale("them"))
+	ok(absf(s._foam_scale("me") - 1.0) < 0.001, "our foam collar is full size")
+	ok(absf(float(Screen.REFLECT_ALPHA) - 0.35) < 0.0001, "the reflection is 35 % alpha",
+		"%.2f" % float(Screen.REFLECT_ALPHA))
+	ok(int(Screen.REFLECT_COPIES) == 3, "the reflection is blurred by three copies", str(Screen.REFLECT_COPIES))
+	ok(int(Screen.SPLASH_LAYERS) == 3, "a splash is three layers: core, outer, foam ring",
+		str(Screen.SPLASH_LAYERS))
+	var drift7: Vector2 = s._smoke_drift()
+	ok(drift7.y < 0.0 and drift7.x != 0.0, "smoke drifts up and up-wind", str(drift7))
+	# the palette clamp: parse the draw code and check every colour literal
+	var src7: String = FileAccess.get_file_as_string("res://scripts/ui/combat_screen.gd")
+	ok(src7.length() > 20000, "the screen source is readable for the palette scan", str(src7.length()))
+	var re7 := RegEx.new()
+	re7.compile("Color\\(([^()]*)\\)")
+	var hits7: Array = re7.search_all(src7)
+	var chans7: int = 0
+	var bad7: String = ""
+	for m7 in hits7:
+		var parts7: PackedStringArray = String((m7 as RegExMatch).get_string(1)).split(",")
+		for ci in range(mini(3, parts7.size())):
+			var tok7: String = parts7[ci].strip_edges()
+			if not tok7.is_valid_float():
+				continue
+			chans7 += 1
+			var v7: float = tok7.to_float()
+			if v7 < 0.055 or v7 > 0.945:
+				bad7 = String((m7 as RegExMatch).get_string(0))
+	ok(chans7 >= 120, "the palette scan reads every colour channel", str(chans7))
+	ok(bad7 == "", "no colour literal is crushed to black or blown to white (6..94 %)", bad7)
+	ok(not src7.contains("Color(0, 0, 0)") and not src7.contains("Color(1, 1, 1)"),
+		"no literal pure black and no literal pure white")
+	ok(s._col(Color(0.0, 0.0, 0.0), 1.0).r >= 0.059, "a black fill is clamped at draw time",
+		"%.2f" % s._col(Color(0.0, 0.0, 0.0), 1.0).r)
+	ok(s._col(Color(1.0, 1.0, 1.0), 1.0).b <= 0.941, "a white fill is clamped at draw time",
+		"%.2f" % s._col(Color(1.0, 1.0, 1.0), 1.0).b)
+	# and the whole thing recomputes when the canvas changes
+	s.root.size = Vector2(700.0, 500.0)
+	s._relayout()
+	var lay700: Dictionary = s.layout()
+	ok(absf(float(lay700["me"]["x"]) - 0.26 * 700.0) <= 4.0, "the anchors follow a resize to 700x500",
+		"%.1f" % float(lay700["me"]["x"]))
+	ok(absf(float(lay700["them"]["y"]) - 0.58 * 500.0) <= 4.0, "the waterlines follow the resize",
+		"%.1f" % float(lay700["them"]["y"]))
+	ok(float(lay700["me"]["hull_w"]) < float(me7["hull_w"]), "the near hull shrinks with the canvas",
+		"%.0f" % float(lay700["me"]["hull_w"]))
+	# the diagonal holds its range across the sizes the game actually runs at
+	var diags: Array = []
+	for sz7 in [Vector2(1280.0, 800.0), Vector2(700.0, 500.0), Vector2(1920.0, 1080.0),
+			Vector2(1024.0, 768.0)]:
+		var lz: Dictionary = s.layout_at(sz7)
+		var dz: float = float(lz["diag_deg"])
+		diags.append("%.1f" % dz)
+		ok(dz >= 15.0 and dz <= 25.0, "diagonal stays 15..25 deg at %dx%d" % [int((sz7 as Vector2).x),
+			int((sz7 as Vector2).y)], "%.2f" % dz)
+	ok(diags.size() == 4, "the sweep covered four canvas sizes", str(diags))
+	s.root.size = old7
+	s._relayout()
+	var lay_back: Dictionary = s.layout()
+	ok(absf(float(lay_back["me"]["x"]) - 0.26 * 1280.0) <= 4.0, "and returns when the canvas grows back",
+		"%.1f" % float(lay_back["me"]["x"]))
+	# the fit guard: a big hull on a small canvas shrinks rather than running off
+	var stubF = StubDuel.new()
+	s.open(stubF)
+	await process_frame
+	var tiny7: Array = [Vector2(420.0, 300.0), Vector2(700.0, 500.0)]
+	for f9 in tiny7:
+		var fs9: Vector2 = f9
+		var r9: Rect2 = s._ship_rect(s._geom_for(fs9, "me"))
+		ok(Rect2(Vector2.ZERO, fs9).encloses(r9), "a 30 m hull stays inside a %dx%d canvas" % [int(fs9.x), int(fs9.y)],
+			"%.0f..%.0f x %.0f..%.0f" % [r9.position.x, r9.end.x, r9.position.y, r9.end.y])
 	s.close()
 
 	print("RESULT passes=%d fails=%d" % [passes, fails])

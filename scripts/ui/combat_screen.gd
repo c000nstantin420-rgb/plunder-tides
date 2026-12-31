@@ -1,19 +1,33 @@
 extends CanvasLayer
 ## Side-view battle screen for the wave-7 duel (scripts/combat/duel.gd).
 ##
+## COMPOSITION (wave 7b — "die sollen versetzt nebeneinander sein"): the two
+## ships are NOT a mirrored lineup on one horizon. We fight from the NEAR
+## waterline — low and left, 1.20x, full contrast, a foam collar and a shadow
+## 1.15 hull lengths long — while the enemy lies FURTHER UP the canvas on her
+## own waterline, 0.86x, drawn first and mixed 18-24 % toward the horizon
+## haze, with a shorter shadow and a 0.7x wake. Two different waterlines, so
+## the sea reads as a plane receding: the swell rows pack toward the horizon
+## and widen toward the bottom edge. Both hulls cast a flipped reflection
+## (35 % alpha over three offset copies) and a shadow on it.
+## state()["layout"] publishes the numbers, state()["draw_order"] names the
+## painter's order, so the composition can be checked without a renderer.
+##
 ## A broadside is a volley: every gun gets its own muzzle flash and a smoke
-## puff that drifts and thins, the balls leave on their own stagger (duel
-## shots may carry a "delay" of 0..0.42 s, otherwise the screen staggers them
-## itself), every miss raises a white water column that rises and falls, every
-## hit bursts splinters, and chain shot punches holes in the sails. Ships are
-## built from a hull with wales, a wale stripe, square gunports with lids, a
-## bowsprit with a jib, a stern castle on tier >= 4 hulls, masts with yards
-## and square sails (belly shading, reef bands), shrouds, stays, a pennant and
-## the enemy's colours. Damage reads: sail holes, deck fires that grow with
-## sim.ship.fire, a heel that grows as the hull fails, recoil roll toward the
-## firing side, a sinking animation at hull 0 and a struck flag with a white
-## pennant on surrender. Boarding draws three grapple lines, crew figures
-## crossing the gap and a clashing melee marker with a strength bar.
+## puff that drifts up-wind and expands, the balls leave on their own stagger
+## (duel shots may carry a "delay" of 0..0.42 s, otherwise the screen staggers
+## them itself), every miss raises a three-layer water column (white core,
+## grey outer, foam ring), every hit bursts splinters, and chain shot punches
+## holes in the sails. Ships are built from a hull with wales, a wale stripe,
+## square gunports with lids, a bowsprit with a jib, a stern castle on tier >= 4
+## hulls, masts with yards and square sails (belly shading, reef bands),
+## shrouds, stays, a pennant and the enemy's colours. A 2.5 px rim light runs
+## along the sunward gunwale and the underside below the waterline is darker.
+## Damage reads: sail holes, deck fires that grow with sim.ship.fire, a heel
+## that grows as the hull fails, recoil roll toward the firing side, a sinking
+## animation at hull 0 and a struck flag with a white pennant on surrender.
+## Boarding draws three grapple lines, crew figures crossing the gap and a
+## clashing melee marker with a strength bar.
 ##
 ## Public surface (frozen by the wave-7 contract, section A):
 ##   open(p_duel) / close() / is_open() / tick(dt) / state()
@@ -24,7 +38,7 @@ extends CanvasLayer
 ## has_method() and every new shot key on has(), so the screen still works
 ## with the wave-6 duel.
 
-const C_BG := Color(0.04, 0.08, 0.11, 0.92)
+const C_BG := Color(0.06, 0.09, 0.12, 0.92)
 const C_GOLD := Color(0.85, 0.69, 0.29)
 const C_TEXT := Color(0.91, 0.89, 0.82)
 const C_MUTED := Color(0.58, 0.62, 0.62)
@@ -33,9 +47,20 @@ const C_GREEN := Color(0.40, 0.72, 0.45)
 const C_BLUE := Color(0.27, 0.55, 0.72)
 
 const C_SKY_TOP := Color(0.10, 0.16, 0.25)
+const C_SKY_MID := Color(0.34, 0.32, 0.37)
 const C_SKY_LOW := Color(0.62, 0.47, 0.33)
-const C_SEA := Color(0.06, 0.19, 0.26)
-const C_SEA_LOW := Color(0.03, 0.10, 0.15)
+const C_HAZE := Color(0.70, 0.63, 0.54)
+const C_CLOUD := Color(0.46, 0.40, 0.42)
+const C_CLOUD_HI := Color(0.66, 0.55, 0.50)
+const C_SEA := Color(0.10, 0.22, 0.28)
+const C_SEA_FAR := Color(0.20, 0.30, 0.35)
+const C_SEA_LOW := Color(0.06, 0.13, 0.18)
+const C_FOAM := Color(0.86, 0.91, 0.92)
+const C_RIM := Color(0.93, 0.80, 0.55)
+const C_SHADOW := Color(0.07, 0.11, 0.14)
+const C_REFLECT := Color(0.16, 0.24, 0.28)
+const C_SPLASH_CORE := Color(0.92, 0.94, 0.94)
+const C_SPLASH_GREY := Color(0.60, 0.66, 0.68)
 const C_HULL_ME := Color(0.26, 0.18, 0.11)
 const C_HULL_THEM := Color(0.21, 0.12, 0.11)
 const C_DECK := Color(0.46, 0.35, 0.22)
@@ -44,6 +69,35 @@ const C_SAIL := Color(0.88, 0.85, 0.76)
 const C_SAIL_SHADE := Color(0.72, 0.69, 0.60)
 const C_BALL := Color(0.08, 0.08, 0.10)
 const C_RIG := Color(0.78, 0.75, 0.65, 0.34)
+
+# --- composition (contract §1): two waterlines, not one --------------------
+const ME_ANCHOR_X: float = 0.26
+const ME_ANCHOR_Y: float = 0.79
+const ME_SCALE: float = 1.20
+const THEM_ANCHOR_X: float = 0.77
+const THEM_ANCHOR_Y: float = 0.58
+const THEM_SCALE: float = 0.86
+## The horizon sits on the enemy waterline: above it is sky, below it is sea.
+const HORIZON_FRAC: float = 0.58
+## Haze mix of the far ship toward C_HAZE; the near ship is full contrast.
+const HAZE_MIX_THEM: float = 0.21
+const HAZE_MIX_ME: float = 0.0
+
+# --- depth dressing (contract §3) -----------------------------------------
+const FOAM_SCALE_THEM: float = 0.7      # enemy wake/foam is smaller
+const SHADOW_ME: float = 1.15           # shadow length = 1.15 hull lengths
+const SHADOW_THEM: float = 0.72
+const SHADOW_OFF_ME: float = 0.16
+const SHADOW_OFF_THEM: float = 0.10     # shorter shadow offset for the far ship
+const REFLECT_ALPHA: float = 0.35       # flipped hull reflection
+const REFLECT_COPIES: int = 3           # blurred by three offset copies
+const RIM_PX: float = 2.5               # sunward rim light
+const SPLASH_LAYERS: int = 3            # core, outer, foam ring
+const WIND_DRIFT := Vector2(-13.0, -34.0)   # smoke goes up and up-wind
+const WATER_ROWS: int = 26              # perspective swell rows
+const CLOUD_BANDS: int = 3
+const SUN_RINGS: int = 5
+const SUN_X_FRAC: float = 0.62           # the low sun, right of the near ship
 
 const BTN_H: float = 64.0
 const BTN_GAP: float = 10.0
@@ -83,6 +137,10 @@ var _result: String = ""
 var _view: Vector2 = Vector2(1280.0, 800.0)
 var _ocean_band = null
 var _ocean_ok: bool = false
+var _ocean_horizon: float = -1.0
+## > 0 while the enemy ship is being drawn: every colour went through _col()
+## is mixed this far toward C_HAZE, so she sits back in the weather.
+var _haze: float = 0.0
 
 
 func _ready() -> void:
@@ -123,6 +181,11 @@ func _load_ocean_band() -> void:
 		return
 	_ocean_band = script
 	_ocean_ok = true
+	# ocean_band carries its horizon as a constant; read it so _draw_backdrop
+	# can decide whether the helper's sea matches this composition.
+	var cm: Dictionary = (script as GDScript).get_script_constant_map()
+	if cm.has("HORIZON_AT"):
+		_ocean_horizon = float(cm["HORIZON_AT"])
 
 
 func _process(delta: float) -> void:
@@ -224,8 +287,32 @@ func state() -> Dictionary:
 		"sinking_me": _is_sinking("me", st),
 		"sinking_them": _is_sinking("them", st),
 		"take_ready": _can_take(),
-		"result": _result
+		"result": _result,
+		# The composition, in screen pixels at the current size (contract §4):
+		# both waterline anchors, their depth scales, the horizon, the angle of
+		# the composition diagonal and the haze mix of each side.
+		"layout": layout(),
+		# Painter's order of the two hulls: the far ship first, we over her.
+		"draw_order": _draw_order(),
+		"layers": _layers()
 	}
+
+
+## Painter's order for the two hulls. The enemy is BEHIND (drawn first), the
+## player is in front — so a shared pixel ends up as our hull, not hers.
+func _draw_order() -> Array:
+	if duel == null:
+		return ["me"]
+	return ["them", "me"]
+
+
+## The full painter's stack, background first — the same order _draw_screen
+## actually draws in.
+func _layers() -> Array:
+	var out: Array = ["sky", "sea"]
+	out.append_array(_draw_order())
+	out.append_array(["grapple", "smoke", "shots", "splashes", "splinters", "pops", "hud"])
+	return out
 
 
 ## Fire the same action a button would. Used by the tests and the web bridge.
@@ -254,7 +341,7 @@ func _mk_btn(text: String, accent: bool = false) -> Button:
 	btn.add_theme_stylebox_override("pressed", sbh)
 	btn.add_theme_stylebox_override("disabled", sb)
 	btn.add_theme_color_override("font_color", C_TEXT)
-	btn.add_theme_color_override("font_pressed_color", Color(1, 0.95, 0.8))
+	btn.add_theme_color_override("font_pressed_color", Color(0.94, 0.94, 0.8))
 	btn.add_theme_color_override("font_disabled_color", Color(0.55, 0.55, 0.52))
 	btn.add_theme_font_size_override("font_size", 19)
 	add_child(btn)
@@ -536,7 +623,7 @@ func _spawn_fx(shot: Dictionary) -> void:
 		"r1": 22.0 + 5.0 * float(posmod(gun, 3)),
 		"flash": true,
 		"lead": flare,
-		"drift": Vector2(facing_px * 14.0, -30.0)
+		"drift": _smoke_drift() + Vector2(facing_px * 6.0, 0.0)
 	})
 	# Chain shot that connects leaves a hole in the target's sails.
 	if kind == "chain" and int(shot.get("hits", 0)) > 0:
@@ -630,7 +717,7 @@ func _land(f: Dictionary) -> void:
 	if int(f["hits"]) > 0:
 		var col: Color = C_GOLD
 		if bool(f["crit"]):
-			col = Color(1.0, 0.72, 0.28)
+			col = Color(0.94, 0.72, 0.28)
 		_pops.append({
 			"pos": to + Vector2(0, -14),
 			"t": 0.0,
@@ -644,15 +731,17 @@ func _land(f: Dictionary) -> void:
 			"t": 0.0,
 			"life": 0.30,
 			"text": "",
-			"col": Color(1.0, 0.80, 0.45, 0.85),
+			"col": Color(0.94, 0.80, 0.45, 0.85),
 			"big": true,
 			"flash": true
 		})
 		_spawn_splinter(to, "them" if side == "me" else "me", gun)
 	else:
-		# A miss lands in the water beside the target, not on her hull.
+		# A miss lands in the water beside the target, on HER waterline: the
+		# enemy's splashes are 0.22 H above ours, and that is the point.
 		var away: float = 1.0 if side == "me" else -1.0
-		var sy: float = _water_y(_view_size()) + 6.0
+		var target: String = "them" if side == "me" else "me"
+		var sy: float = _waterline(target, _view_size()) + 6.0
 		var sx: float = to.x + away * (16.0 + 42.0 * absf(_jit(gun, 9)))
 		_spawn_splash(Vector2(sx, sy), 0.85 + 0.45 * absf(_jit(gun, 11)))
 		_pops.append({
@@ -660,7 +749,7 @@ func _land(f: Dictionary) -> void:
 			"t": 0.0,
 			"life": 0.45,
 			"text": "",
-			"col": Color(0.80, 0.90, 0.95, 0.7),
+			"col": Color(0.80, 0.90, 0.94, 0.7),
 			"big": false,
 			"splash": true
 		})
@@ -814,12 +903,77 @@ func _view_size() -> Vector2:
 	return Vector2(1280.0, 800.0)
 
 
+## Horizon = the enemy's waterline (contract §1): the sea starts there, the
+## haze band sits on it — not on our waterline.
 func _horizon(sz: Vector2) -> float:
-	return sz.y * 0.46
+	return sz.y * HORIZON_FRAC
 
 
+## The water a miss lands in. Both waterlines agree at the horizon, which is
+## what _land() uses; _waterline() gives the per-ship line.
 func _water_y(sz: Vector2) -> float:
-	return _horizon(sz) + sz.y * 0.075
+	return _horizon(sz)
+
+
+## Waterline of one side. Two different lines — that is the whole composition.
+func _waterline(side: String, sz: Vector2) -> float:
+	return sz.y * (ME_ANCHOR_Y if side == "me" else THEM_ANCHOR_Y)
+
+
+## Clamp a fill into 6 %..94 % lightness: no crushed blacks, no blown whites.
+func _lit(col: Color) -> Color:
+	return Color(clampf(col.r, 0.06, 0.94), clampf(col.g, 0.06, 0.94),
+		clampf(col.b, 0.06, 0.94), col.a)
+
+
+## Perspective swell rows for the sea band. Spacing is a 1/d-ish curve: rows
+## pile up on the horizon and open out toward the bottom edge, where they are
+## also thicker and longer. Deterministic for a given sz.
+func _water_rows(sz: Vector2) -> Array:
+	var hy: float = _horizon(sz)
+	var band: float = maxf(sz.y - hy, 1.0)
+	var rows: Array = []
+	for i in range(WATER_ROWS):
+		var u: float = float(i) / float(WATER_ROWS - 1)   # 0 = horizon, 1 = bottom
+		var d: float = pow(u, 2.1)                        # compressed with distance
+		rows.append({
+			"y": hy + band * d,
+			"u": u,
+			"depth": 1.0 - u,                              # 1 at the horizon
+			"h": band * (0.0025 + 0.0120 * pow(u, 1.6)),
+			"dash": sz.x * (0.030 + 0.075 * u),
+			"alpha": 0.14 + 0.30 * u
+		})
+	return rows
+
+
+## Bounding rect of a drawn ship (hull, bowsprit, rig and pennant), for the
+## keep-inside-the-frame checks. center.x is the hull centre.
+func _ship_rect(g: Dictionary) -> Rect2:
+	var c: Vector2 = g["center"]
+	var l: float = float(g["L"])
+	var b: float = float(g["B"])
+	var f: float = float(g["facing"])
+	var x0: float = c.x + minf(-0.44 * l * f, 0.63 * l * f)
+	var x1: float = c.x + maxf(-0.44 * l * f, 0.63 * l * f)
+	return Rect2(x0, c.y - 2.30 * b, x1 - x0, 2.30 * b + 0.60 * b)
+
+
+func _foam_scale(side: String) -> float:
+	return 1.0 if side == "me" else FOAM_SCALE_THEM
+
+
+func _shadow_len(side: String, g: Dictionary) -> float:
+	return float(g["L"]) * (SHADOW_ME if side == "me" else SHADOW_THEM)
+
+
+func _shadow_off(side: String, g: Dictionary) -> float:
+	return float(g["B"]) * (SHADOW_OFF_ME if side == "me" else SHADOW_OFF_THEM)
+
+
+## Smoke goes up and up-wind (the same vector for every puff: no per-frame RNG).
+func _smoke_drift() -> Vector2:
+	return WIND_DRIFT
 
 
 ## Deck sheer line in ship-local space: high stern, low waist, raised bow.
@@ -835,9 +989,17 @@ func _keel(t: float, beam_px: float) -> float:
 	return (0.10 + 0.46 * pow(sin(PI * t), 0.7)) * beam_px
 
 
-## Ship silhouette block for one side: pixel length, beam, mast count, centre.
+## Ship silhouette block for one side: waterline anchor, pixel length/beam
+## after the depth scale, mast count, haze mix, centre.
 func _ship_geom(side: String, st: Dictionary = {}) -> Dictionary:
-	var sz: Vector2 = _view_size()
+	return _geom_for(_view_size(), side, st)
+
+
+## Everything the composition needs for one ship at an arbitrary canvas size.
+## The published layout and the draw code both come from here, so the numbers
+## in state()["layout"] cannot drift from the frame.
+func _geom_for(sz: Vector2, side: String, st: Dictionary = {}) -> Dictionary:
+	var mine: bool = side == "me"
 	var def: Dictionary = {}
 	if duel != null and duel.has_method("def_for"):
 		var d = duel.def_for(side)
@@ -850,29 +1012,45 @@ func _ship_geom(side: String, st: Dictionary = {}) -> Dictionary:
 	var beam: float = clampf(float(sd.get("beam", 4.6)), 2.0, 14.0)
 	var masts: int = clampi(int(sd.get("masts", 2)), 1, 4)
 	var tier: int = clampi(int(def.get("tier", 1)), 0, 6)
+	# Depth scale: we are 1.20 of our class, the enemy 0.86 of hers. Both hug
+	# the same class fit, so base_L still orders the hulls by def size while
+	# the drawn L orders them by depth — the near sloop out-draws the far brig.
+	var scale: float = ME_SCALE if mine else THEM_SCALE
 	var px: float = clampf(minf(sz.x * 0.30, 430.0) / length, 5.0, 22.0)
-	var l_px: float = length * px
-	var b_px: float = clampf(beam * px * 0.55, 18.0, 74.0)
-	var phase: float = 0.0 if side == "me" else 1.9
-	var bob: float = sin(_clock * 1.15 + phase) * 2.4
+	var base_l: float = length * px
+	var l_px: float = base_l * scale
+	var b_px: float = clampf(beam * px * 0.55, 18.0, 74.0) * scale
+	var ax: float = sz.x * (ME_ANCHOR_X if mine else THEM_ANCHOR_X)
+	var ay: float = sz.y * (ME_ANCHOR_Y if mine else THEM_ANCHOR_Y)
+	# Fit guard: the silhouette runs 0.63 L forward of its centre, so a big hull
+	# on a narrow canvas would run off the edge. Shrink uniformly if it would.
+	var room: float = minf(ax, sz.x - ax) - sz.x * 0.02
+	var fit: float = clampf(room / (0.66 * maxf(l_px, 1.0)), 0.05, 1.0)
+	l_px *= fit
+	b_px *= fit
+	var phase: float = 0.0 if mine else 1.9
+	var bob: float = sin(_clock * 1.15 + phase) * 2.4 * scale
 	var s: Dictionary = _side(st, side) if not st.is_empty() else _side(_dst(), side)
 	var hull_f: float = 1.0
 	if not s.is_empty():
 		hull_f = clampf(float(s.get("hull", 0.0)) / maxf(float(s.get("hull_max", 1.0)), 0.001), 0.0, 1.0)
 	# heel grows as the hull fails; recoil rolls her toward the firing side
-	var heel: float = (1.0 - hull_f) * 0.14 * (1.0 if side == "me" else -1.0)
-	var roll: float = float(_recoil.get(side, 0.0)) * 0.030 * (1.0 if side == "me" else -1.0)
+	var heel: float = (1.0 - hull_f) * 0.14 * (1.0 if mine else -1.0)
+	var roll: float = float(_recoil.get(side, 0.0)) * 0.030 * (1.0 if mine else -1.0)
 	var tilt: float = sin(_clock * 0.9 + phase) * 0.010
-	var x: float = sz.x * (0.215 if side == "me" else 0.785)
-	var rec: float = float(_recoil[side]) * 6.0
-	var facing: float = 1.0 if side == "me" else -1.0
-	var center: Vector2 = Vector2(x - rec * facing, _water_y(sz) + bob)
+	var rec: float = float(_recoil[side]) * 6.0 * scale
+	var facing: float = 1.0 if mine else -1.0
+	var center: Vector2 = Vector2(ax - rec * facing, ay + bob)
 	return {
 		"center": center,
+		"waterline": Vector2(ax, ay),
 		"L": l_px,
+		"base_L": base_l,
 		"B": b_px,
 		"masts": masts,
 		"px": px,
+		"scale": scale,
+		"haze": HAZE_MIX_ME if mine else HAZE_MIX_THEM,
 		"tilt": tilt,
 		"ang": tilt + heel + roll,
 		"facing": facing,
@@ -881,6 +1059,47 @@ func _ship_geom(side: String, st: Dictionary = {}) -> Dictionary:
 		"length": length,
 		"beam": beam
 	}
+
+
+## The composition in screen pixels at an arbitrary size (contract §4).
+func layout_at(sz: Vector2) -> Dictionary:
+	var gm: Dictionary = _geom_for(sz, "me")
+	var gt: Dictionary = _geom_for(sz, "them")
+	return {
+		"me": {
+			"x": float(gm["waterline"].x),
+			"y": float(gm["waterline"].y),
+			"scale": float(gm["scale"]),
+			"hull_w": float(gm["L"])
+		},
+		"them": {
+			"x": float(gt["waterline"].x),
+			"y": float(gt["waterline"].y),
+			"scale": float(gt["scale"]),
+			"hull_w": float(gt["L"])
+		},
+		"horizon": _horizon(sz),
+		"diag_deg": _diag_deg(gm, gt),
+		"haze_mix_them": HAZE_MIX_THEM,
+		"haze_mix_me": HAZE_MIX_ME
+	}
+
+
+func layout() -> Dictionary:
+	return layout_at(_view_size())
+
+
+## Angle of the composition diagonal in screen degrees. The eye's diagonal
+## runs from the near hull's keel (the bottom of our silhouette) up to the far
+## hull's deck line (the top of her body); the bare waterline anchors are a
+## flatter 14.4 deg at 16:10, which is exactly the lineup that was rejected.
+func _diag_deg(gm: Dictionary, gt: Dictionary) -> float:
+	var near_pt := Vector2(float(gm["waterline"].x), float(gm["waterline"].y) + 0.56 * float(gm["B"]))
+	var far_pt := Vector2(float(gt["waterline"].x), float(gt["waterline"].y) - 0.32 * float(gt["B"]))
+	var dx: float = far_pt.x - near_pt.x
+	if absf(dx) < 0.001:
+		return 90.0
+	return rad_to_deg(atan2(near_pt.y - far_pt.y, dx))
 
 
 ## Closed hull outline, bow at +x before the facing flip. Sheer deck edge from
@@ -911,8 +1130,13 @@ func sail_points(top: Vector2, width: float, height: float, facing: int) -> Pack
 	return PackedVector2Array([tl, tr, br, mid, bl])
 
 
+## Every ship colour goes through here: clamped to the 6..94 % lightness band
+## and, while the enemy is being drawn, mixed toward the horizon haze.
 func _col(base: Color, a: float) -> Color:
-	return Color(base.r, base.g, base.b, base.a * clampf(a, 0.0, 1.0))
+	var c: Color = _lit(base)
+	if _haze > 0.0:
+		c = c.lerp(C_HAZE, clampf(_haze, 0.0, 1.0))
+	return Color(c.r, c.g, c.b, c.a * clampf(a, 0.0, 1.0))
 
 
 # ---------------------------------------------------------------- drawing ---
@@ -942,67 +1166,130 @@ func _draw_screen() -> void:
 
 
 func _draw_backdrop(c: Control, sz: Vector2) -> void:
-	if _ocean_ok and _ocean_band != null:
+	if _ocean_band_agrees():
 		_ocean_band.draw(c, sz, _clock)
 		return
 	_draw_sky(c, sz)
 	_draw_sea(c, sz)
 
 
-func _draw_sky(c: Control, sz: Vector2) -> void:
+## Child C's 2D sea is only usable when its horizon agrees with ours:
+## ocean_band hardcodes HORIZON_AT 0.60 while the enemy waterline — and so the
+## horizon — is at 0.58. Rather than float the far hull in the sky we draw the
+## sky and sea ourselves; the helper keeps its own suite.
+func _ocean_band_agrees() -> bool:
+	return _ocean_ok and _ocean_band != null and absf(_ocean_horizon - HORIZON_FRAC) <= 0.005
+
+
+## Sun column: one place for the x the sky, the glow and the sea path agree on.
+func _sun_x(sz: Vector2) -> float:
+	return sz.x * SUN_X_FRAC
+
+
+## Sky, sun and haze laid out once, so _draw_sky draws what the tests count.
+func _sky_spec(sz: Vector2) -> Dictionary:
 	var hy: float = _horizon(sz)
-	var bands: int = 26
+	var clouds: Array = []
+	for i in range(CLOUD_BANDS):
+		var t: float = float(i) / float(maxi(CLOUD_BANDS - 1, 1))
+		var w: float = sz.x * (0.30 + 0.15 * float(i))
+		var y: float = hy * (0.12 + 0.20 * t)
+		var drift: float = _clock * (4.0 + 2.0 * float(i))
+		var x: float = fmod(sz.x * 0.05 + float(i) * 317.0 + drift, sz.x + w * 2.0) - w
+		clouds.append({"rect": Rect2(x, y, w, 4.0 + 2.4 * float(i)), "t": t})
+	var sun := Vector2(_sun_x(sz), hy - sz.y * 0.10)
+	var rings: Array = []
+	for k in range(SUN_RINGS):
+		var f: float = float(k + 1) / float(SUN_RINGS)
+		rings.append({"pos": sun, "r": 15.0 + 34.0 * f, "a": 0.075 * (1.0 - 0.55 * f)})
+	return {"clouds": clouds, "rings": rings, "sun": sun, "horizon": hy}
+
+
+func _draw_sky(c: Control, sz: Vector2) -> void:
+	var spec: Dictionary = _sky_spec(sz)
+	var hy: float = float(spec["horizon"])
+	# vertical gradient, three stops, so the sky warms toward the water
+	var bands: int = 20
 	for i in range(bands):
 		var t: float = float(i) / float(bands - 1)
-		var col: Color = C_SKY_TOP.lerp(C_SKY_LOW, pow(t, 1.35))
-		c.draw_rect(Rect2(0.0, hy * float(i) / float(bands), sz.x, hy / float(bands) + 1.0), col)
-	# high cloud streaks: long soft bars, one per altitude band
-	for i in range(5):
-		var y: float = hy * (0.10 + 0.13 * float(i))
-		var w: float = sz.x * (0.35 + 0.11 * float(i))
-		var x: float = fmod(sz.x * 0.15 + float(i) * 271.0, sz.x) - w * 0.25
-		c.draw_rect(Rect2(x, y, w, 3.0 + float(i)), Color(0.95, 0.80, 0.62, 0.05))
-	# low sun
-	var sun := Vector2(sz.x * 0.62, hy - sz.y * 0.03)
-	for k in range(5, 0, -1):
-		c.draw_circle(sun, 16.0 + float(k) * 22.0, Color(0.95, 0.72, 0.38, 0.035))
-	c.draw_circle(sun, 15.0, Color(0.98, 0.86, 0.55, 0.85))
-	# horizon line and haze
-	c.draw_line(Vector2(0.0, hy), Vector2(sz.x, hy), Color(0.85, 0.69, 0.29, 0.30), 1.5)
-	c.draw_rect(Rect2(0.0, hy - 8.0, sz.x, 8.0), Color(0.72, 0.56, 0.40, 0.10))
+		var col: Color = C_SKY_TOP.lerp(C_SKY_MID, t / 0.55) if t < 0.55 \
+			else C_SKY_MID.lerp(C_SKY_LOW, (t - 0.55) / 0.45)
+		c.draw_rect(Rect2(0.0, hy * float(i) / float(bands), sz.x, hy / float(bands) + 1.0), _lit(col))
+	# three cloud bands: a soft bar with a lit top edge and rounded ends
+	for cl in (spec["clouds"] as Array):
+		var r: Rect2 = cl["rect"]
+		c.draw_rect(r, Color(C_CLOUD.r, C_CLOUD.g, C_CLOUD.b, 0.34))
+		c.draw_rect(Rect2(r.position + Vector2(r.size.x * 0.06, 0.0),
+			Vector2(r.size.x * 0.88, maxf(1.0, r.size.y * 0.34))),
+			Color(C_CLOUD_HI.r, C_CLOUD_HI.g, C_CLOUD_HI.b, 0.30))
+		c.draw_circle(r.position + Vector2(0.0, r.size.y * 0.5), r.size.y * 0.5,
+			Color(C_CLOUD.r, C_CLOUD.g, C_CLOUD.b, 0.28))
+		c.draw_circle(r.position + Vector2(r.size.x, r.size.y * 0.5), r.size.y * 0.5,
+			Color(C_CLOUD.r, C_CLOUD.g, C_CLOUD.b, 0.28))
+	# low sun: disc plus a five-ring glow
+	for ring in (spec["rings"] as Array):
+		c.draw_circle(ring["pos"], float(ring["r"]),
+			Color(C_RIM.r, C_RIM.g, C_RIM.b, float(ring["a"])))
+	c.draw_circle(spec["sun"], 13.0, Color(0.94, 0.82, 0.50, 0.86))
+	c.draw_circle(spec["sun"], 7.0, Color(0.94, 0.90, 0.66, 0.92))
+	# horizon haze band, on the enemy waterline: three strips, densest at the line
+	for k in range(3):
+		var hgt: float = 9.0 + 7.0 * float(k)
+		c.draw_rect(Rect2(0.0, hy - hgt, sz.x, hgt),
+			Color(C_HAZE.r, C_HAZE.g, C_HAZE.b, 0.09 + 0.055 * float(k)))
+	c.draw_line(Vector2(0.0, hy), Vector2(sz.x, hy), Color(C_HAZE.r, C_HAZE.g, C_HAZE.b, 0.42), 1.5)
 
 
 func _draw_sea(c: Control, sz: Vector2) -> void:
 	var hy: float = _horizon(sz)
-	c.draw_rect(Rect2(0.0, hy, sz.x, sz.y - hy), C_SEA)
-	var band_h: float = (sz.y - hy) / 12.0
-	for i in range(12):
-		var t: float = float(i) / 11.0
-		c.draw_rect(Rect2(0.0, hy + band_h * float(i), sz.x, band_h + 1.0), C_SEA.lerp(C_SEA_LOW, t))
-	# sun path on the water
-	for i in range(10):
-		var y: float = hy + 6.0 + float(i) * 9.0
-		var w: float = 60.0 + float(i) * 26.0
-		c.draw_line(Vector2(sz.x * 0.62 - w * 0.5, y), Vector2(sz.x * 0.62 + w * 0.5, y),
-			Color(0.95, 0.78, 0.45, 0.10 - float(i) * 0.008), 2.0)
-	# swell crests: long bars that scroll with the clock
-	var rows: int = 12
-	for row in range(rows):
-		var y2: float = hy + 10.0 + pow(float(row) / float(rows - 1), 1.4) * (sz.y - hy - 16.0)
-		var speed: float = 12.0 + float(row) * 2.5
-		var alpha: float = 0.028 + 0.007 * float(row)
-		var dash: float = 22.0 + float(row) * 5.0
-		var offset: float = fmod(_clock * speed + float(row) * 97.0, sz.x + 240.0) - 120.0
-		var k: float = 0.0
-		while k < 8.0:
-			var x0: float = offset + k * 158.0
-			if x0 > -90.0 and x0 < sz.x + 60.0:
-				c.draw_line(Vector2(x0, y2), Vector2(x0 + dash, y2), Color(0.85, 0.92, 0.95, alpha), 1.2)
-				c.draw_line(Vector2(x0 + dash * 0.4, y2 - 2.0), Vector2(x0 + dash * 0.9, y2 - 2.0),
-					Color(0.88, 0.94, 0.97, alpha * 0.7), 1.0)
-			k += 1.0
+	var sea_h: float = sz.y - hy
+	# base water, darker as it comes toward the viewer
+	c.draw_rect(Rect2(0.0, hy, sz.x, sea_h), _lit(C_SEA))
+	# the water right under the horizon is the palest it gets
+	c.draw_rect(Rect2(0.0, hy, sz.x, sea_h * 0.14), _lit(C_SEA_FAR))
+	for i in range(1, 8):
+		var u: float = float(i) / 7.0
+		c.draw_rect(Rect2(0.0, hy + sea_h * u, sz.x, sea_h * (1.0 - u) + 1.0),
+			_lit(C_SEA.lerp(C_SEA_LOW, 0.75 * u)))
+	# the far water is hazier than the near water
+	c.draw_rect(Rect2(0.0, hy, sz.x, sea_h * 0.12), Color(C_HAZE.r, C_HAZE.g, C_HAZE.b, 0.20))
+	# and the haze band straddles the line: a little of it spills onto the sea
+	c.draw_rect(Rect2(0.0, hy, sz.x, 7.0), Color(C_HAZE.r, C_HAZE.g, C_HAZE.b, 0.16))
+	# sun path: a widening column of broken light from the sun toward us
+	var sun_x: float = _sun_x(sz)
+	for i in range(14):
+		var u2: float = float(i) / 13.0
+		var y2: float = hy + sea_h * pow(u2, 1.7)
+		var w: float = sz.x * (0.015 + 0.095 * u2)
+		c.draw_line(Vector2(sun_x - w * 0.5, y2), Vector2(sun_x + w * 0.5, y2),
+			Color(C_RIM.r, C_RIM.g, C_RIM.b, 0.13 * (1.0 - 0.55 * u2)), 2.0)
+	# perspective swell rows: thin and packed at the horizon, thick and wide low
+	var rows: Array = _water_rows(sz)
+	for i2 in range(rows.size()):
+		var row: Dictionary = rows[i2]
+		var y3: float = float(row["y"])
+		var h3: float = float(row["h"])
+		var dash: float = float(row["dash"])
+		var a3: float = float(row["alpha"])
+		var u3: float = float(row["u"])
+		var speed: float = 7.0 + 26.0 * u3
+		var off: float = fmod(_clock * speed + float(i2) * 53.0, sz.x + dash * 2.0) - dash
+		var step: float = dash * 2.6
+		var k2: float = 0.0
+		while k2 < 7.0:
+			var x0: float = off + k2 * step
+			if x0 > -dash and x0 < sz.x + dash:
+				c.draw_line(Vector2(x0, y3), Vector2(x0 + dash, y3),
+					Color(C_FOAM.r, C_FOAM.g, C_FOAM.b, a3 * 0.55), maxf(1.0, h3 * 0.30))
+				c.draw_line(Vector2(x0 + dash * 0.30, y3 - h3 * 0.45),
+					Vector2(x0 + dash * 0.78, y3 - h3 * 0.45),
+					Color(C_FOAM.r, C_FOAM.g, C_FOAM.b, a3 * 0.32), maxf(1.0, h3 * 0.18))
+			k2 += 1.0
 
 
+## One hull, back to front: shadow on the water, reflection, the ship in its
+## own local space, then the foam collar and the name plaque. The enemy is
+## drawn with _haze set, so every colour she uses is mixed toward the horizon.
 func _draw_ship(c: Control, side: String, st: Dictionary) -> void:
 	var g: Dictionary = _ship_geom(side, st)
 	var ctr: Vector2 = g["center"]
@@ -1019,6 +1306,9 @@ func _draw_ship(c: Control, side: String, st: Dictionary) -> void:
 		off.x -= float(facing) * sink_f * l_px * 0.08
 		extra_ang = -float(facing) * sink_f * 0.20
 		alpha = clampf(1.0 - maxf(0.0, sink_f - 0.5) / 0.5, 0.0, 1.0)
+	_draw_shadow(c, side, g, alpha)
+	_draw_reflection(c, side, g, tint, alpha)
+	_haze = float(g["haze"])
 	c.draw_set_transform(ctr + off, float(g["ang"]) + extra_ang)
 	_draw_hull_local(c, g, facing, tint, alpha)
 	_draw_bowsprit_local(c, g, facing, alpha)
@@ -1027,14 +1317,90 @@ func _draw_ship(c: Control, side: String, st: Dictionary) -> void:
 	_draw_fire_local(c, g, facing, alpha, side)
 	_draw_holes_local(c, g, facing, alpha, side)
 	c.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
-	# foam at the waterline, and the name plaque above the rig
-	var foam_y: float = ctr.y + off.y + b_px * 0.16
-	c.draw_line(Vector2(ctr.x - l_px * 0.46, foam_y), Vector2(ctr.x + l_px * 0.48, foam_y),
-		Color(0.82, 0.90, 0.92, 0.28 * alpha), 2.0)
+	_haze = 0.0
+	# foam collar on our waterline; hers is 0.7x, the wake of a further ship
+	_draw_foam(c, side, g, alpha)
 	var label: String = String((_side(st, side)).get("name", side)).to_upper()
 	var label_y: float = ctr.y + off.y - b_px * 2.45
 	c.draw_string(_font, Vector2(ctr.x - 120.0, label_y), label, HORIZONTAL_ALIGNMENT_CENTER, 240, 12,
 		Color(0.92, 0.90, 0.82, 0.85 * alpha))
+
+
+## Flat shadow on the water under the hull: the depth cue is its length
+## (1.15 L for us, 0.72 L for her) and its offset (shorter for the far ship).
+func _draw_shadow(c: Control, side: String, g: Dictionary, a: float) -> void:
+	if a <= 0.01:
+		return
+	var wl: Vector2 = g["waterline"]
+	var l: float = _shadow_len(side, g)
+	var b: float = float(g["B"])
+	var cy: float = wl.y + b * 0.60 + _shadow_off(side, g)
+	var pts := PackedVector2Array()
+	var n: int = 16
+	for i in range(n):
+		var ang: float = TAU * float(i) / float(n)
+		pts.append(Vector2(wl.x + cos(ang) * l * 0.5, cy + sin(ang) * b * 0.20))
+	var strength: float = 0.30 if side == "me" else 0.20
+	c.draw_colored_polygon(pts, Color(C_SHADOW.r, C_SHADOW.g, C_SHADOW.b, strength * a))
+
+
+## Flipped hull under the waterline at 35 % alpha, blurred by three offset
+## copies. The mirror is done on the points (and the ring reversed) so the fill
+## keeps a valid winding; the flip is about the keel line, so it reads as a
+## smear on the sea rather than a double of the hull.
+func _draw_reflection(c: Control, side: String, g: Dictionary, tint: Color, a: float) -> void:
+	if a <= 0.01:
+		return
+	var wl: Vector2 = g["waterline"]
+	var l: float = float(g["L"])
+	var b: float = float(g["B"])
+	var facing: int = int(g["facing"])
+	var ang: float = float(g["ang"])
+	var water: Color = C_REFLECT.lerp(tint, 0.32).lerp(C_HAZE, float(g["haze"]))
+	var step_a: float = REFLECT_ALPHA / float(REFLECT_COPIES)
+	var hull: PackedVector2Array = hull_points(Vector2.ZERO, l, b, facing)
+	var origin := Vector2(wl.x, wl.y + b * 0.60)
+	for k in range(REFLECT_COPIES):
+		var dx: float = (float(k) - float(REFLECT_COPIES - 1) * 0.5) * b * 0.12
+		var pts := PackedVector2Array()
+		pts.resize(hull.size())
+		for i in range(hull.size()):
+			var lp: Vector2 = hull[hull.size() - 1 - i].rotated(ang)
+			pts[i] = origin + Vector2(lp.x + dx, -lp.y)
+		c.draw_colored_polygon(pts, Color(water.r, water.g, water.b, step_a * a))
+
+
+## Foam collar at the waterline: a solid line hugging the hull, a broken outer
+## line a little wider than her, and a hanging patch at the bow.
+func _draw_foam(c: Control, side: String, g: Dictionary, a: float) -> void:
+	if a <= 0.01:
+		return
+	var wl: Vector2 = g["waterline"]
+	var l: float = float(g["L"])
+	var b: float = float(g["B"])
+	var f: float = float(g["facing"])
+	var s: float = _foam_scale(side)
+	var y: float = wl.y + b * 0.16
+	var x0: float = wl.x - 0.46 * l
+	var x1: float = wl.x + 0.48 * l
+	c.draw_line(Vector2(x0, y), Vector2(x1, y),
+		Color(C_FOAM.r, C_FOAM.g, C_FOAM.b, 0.36 * a), maxf(1.5, 3.0 * s))
+	for k in range(5):
+		var t: float = (float(k) + 0.5) / 5.0
+		var cx: float = lerpf(x0 - l * 0.05 * s, x1 + l * 0.05 * s, t)
+		var w: float = l * 0.13 * s
+		c.draw_line(Vector2(cx - w * 0.5, y + 3.5 * s), Vector2(cx + w * 0.5, y + 3.5 * s),
+			Color(C_FOAM.r, C_FOAM.g, C_FOAM.b, 0.24 * a), maxf(1.0, 2.2 * s))
+	c.draw_circle(Vector2(wl.x + 0.43 * l * f, y + 2.0 * s), b * 0.11 * s,
+		Color(C_FOAM.r, C_FOAM.g, C_FOAM.b, 0.22 * a))
+	# wake: three strokes trailing from the stern, widening as they run out —
+	# the far ship's whole collar is 0.7x, so her wake is shorter too
+	var stern: float = wl.x - 0.46 * l * f
+	for k2 in range(3):
+		var yy: float = y + 2.0 + float(k2) * 3.2 * s
+		var w2: float = l * (0.09 + 0.07 * float(k2)) * s
+		c.draw_line(Vector2(stern - w2 * 0.15, yy), Vector2(stern - w2, yy + 1.6 * float(k2)),
+			Color(C_FOAM.r, C_FOAM.g, C_FOAM.b, 0.22 * a), maxf(1.0, 1.6 * s))
 
 
 ## Hull, deck, wales, wale stripe, gunports and stern castle, in ship-local
@@ -1048,6 +1414,21 @@ func _draw_hull_local(c: Control, g: Dictionary, facing: int, tint: Color, a: fl
 	var outline := hull.duplicate()
 	outline.append(hull[0])
 	c.draw_polyline(outline, _col(tint.lightened(0.50), a), 2.0)
+	# rim light on the sunward gunwale: a 2.5 px lighter edge along the sheer
+	var rim := PackedVector2Array()
+	for i in range(11):
+		rim.append(hull[i])
+	c.draw_polyline(rim, _col(C_RIM.lerp(tint, 0.18), a * 0.92), RIM_PX)
+	# the underside takes the light out of it: a darker wedge under the waterline
+	var under := PackedVector2Array()
+	for iu in range(7):
+		var tu: float = lerpf(0.10, 0.90, float(iu) / 6.0)
+		under.append(Vector2(lerpf(-0.44, 0.50, tu) * l_px * float(facing),
+			b_px * 0.14 + sin(PI * tu) * b_px * 0.02))
+	for ik in range(7):
+		var tk: float = lerpf(0.90, 0.10, float(ik) / 6.0)
+		under.append(Vector2(lerpf(-0.44, 0.50, tk) * l_px * float(facing), _keel(tk, b_px)))
+	c.draw_colored_polygon(under, _col(tint.darkened(0.45), a * 0.55))
 	# deck: a lighter strip under the sheer, with plank seams
 	var deck := PackedVector2Array()
 	var n: int = 8
@@ -1091,7 +1472,7 @@ func _draw_hull_local(c: Control, g: Dictionary, facing: int, tint: Color, a: fl
 			var t6: float = (float(i4) + 0.5) / float(ports)
 			var px2: float = lerpf(-0.36, 0.42, t6) * l_px * float(facing)
 			c.draw_rect(Rect2(px2 - port * 0.5, py2 - port * 0.5, port, port),
-				_col(Color(0.05, 0.05, 0.06, 0.96), a))
+				_col(Color(0.06, 0.06, 0.06, 0.96), a))
 			c.draw_line(Vector2(px2 - port * 0.5, py2 - port * 0.5),
 				Vector2(px2 + port * 0.5, py2 - port * 0.5), _col(C_GOLD.darkened(0.35), a * 0.8), 1.0)
 	# stern castle on tier >= 4: a raised quarterdeck block with lit windows
@@ -1111,7 +1492,7 @@ func _draw_hull_local(c: Control, g: Dictionary, facing: int, tint: Color, a: fl
 		c.draw_polyline(cl, _col(tint.lightened(0.45), a), 1.5)
 		for w in range(4):
 			var wx: float = lerpf(x0, x1, 0.18 + 0.21 * float(w))
-			c.draw_rect(Rect2(wx - 3.0, top + b_px * 0.10, 6.0, 5.0), _col(Color(0.95, 0.78, 0.42, 0.85), a))
+			c.draw_rect(Rect2(wx - 3.0, top + b_px * 0.10, 6.0, 5.0), _col(Color(0.94, 0.78, 0.42, 0.85), a))
 	# rudder head at the stern
 	c.draw_colored_polygon(PackedVector2Array([
 		Vector2(-0.44 * l_px * float(facing), b_px * 0.02),
@@ -1204,7 +1585,7 @@ func _draw_colours(c: Control, pos: Vector2, side: String, struck: bool, a: floa
 		c.draw_colored_polygon(PackedVector2Array([
 			pos, pos + Vector2(w * 0.9 * f, h * 0.18 + wave * 0.3),
 			pos + Vector2(w * 0.55 * f, h * 0.55 + wave * 0.3)
-		]), _col(Color(0.97, 0.97, 0.94), a))
+		]), _col(Color(0.94, 0.94, 0.94), a))
 		c.draw_colored_polygon(PackedVector2Array([
 			pos + Vector2(0, h * 1.3), pos + Vector2(w * 0.7 * f, h * 1.45 + wave * 0.4),
 			pos + Vector2(w * 0.4 * f, h * 1.75 + wave * 0.4)
@@ -1216,11 +1597,11 @@ func _draw_colours(c: Control, pos: Vector2, side: String, struck: bool, a: floa
 			pos + Vector2(w * 0.86 * f, h + wave), pos + Vector2(0, h)
 		]), _col(Color(0.07, 0.07, 0.08), a))
 		var sx: float = pos.x + w * 0.44 * f
-		c.draw_circle(Vector2(sx, pos.y + h * 0.45 + wave * 0.4), 2.2, _col(Color(0.95, 0.95, 0.90), a))
+		c.draw_circle(Vector2(sx, pos.y + h * 0.45 + wave * 0.4), 2.2, _col(Color(0.94, 0.94, 0.90), a))
 		c.draw_line(Vector2(sx - 4.5, pos.y + h * 0.78), Vector2(sx + 4.5, pos.y + h * 0.16),
-			_col(Color(0.95, 0.95, 0.90), a * 0.9), 1.2)
+			_col(Color(0.94, 0.94, 0.90), a * 0.9), 1.2)
 		c.draw_line(Vector2(sx - 4.5, pos.y + h * 0.16), Vector2(sx + 4.5, pos.y + h * 0.78),
-			_col(Color(0.95, 0.95, 0.90), a * 0.9), 1.2)
+			_col(Color(0.94, 0.94, 0.90), a * 0.9), 1.2)
 	else:
 		c.draw_colored_polygon(PackedVector2Array([
 			pos, pos + Vector2(w * f, h * 0.22 + wave), pos + Vector2(w * 0.55 * f, h * 0.62 + wave)
@@ -1269,9 +1650,9 @@ func _draw_fire_local(c: Control, g: Dictionary, facing: int, a: float, side: St
 		var tip := Vector2(bx + sin(ph * 0.7) * b_px * 0.05, base.y - hgt)
 		c.draw_colored_polygon(PackedVector2Array([
 			Vector2(bx - w, base.y), Vector2(bx + w, base.y), tip
-		]), _col(Color(1.0, 0.46 + 0.12 * lvl, 0.12, 0.72), a))
+		]), _col(Color(0.94, 0.46 + 0.12 * lvl, 0.12, 0.72), a))
 		c.draw_circle(Vector2(bx, base.y - hgt * 0.28), maxf(1.5, w * 0.55),
-			_col(Color(1.0, 0.84, 0.36, 0.85), a))
+			_col(Color(0.94, 0.84, 0.36, 0.85), a))
 
 
 func _draw_holes_local(c: Control, g: Dictionary, facing: int, a: float, side: String) -> void:
@@ -1286,7 +1667,7 @@ func _draw_holes_local(c: Control, g: Dictionary, facing: int, a: float, side: S
 			var ang: float = TAU * float(i) / 6.0 + float(h["t"]) * 0.1
 			var rr: float = r * (0.75 + 0.35 * sin(float(i) * 2.3 + float(h["t"])))
 			pts.append(p + Vector2(cos(ang) * rr, sin(ang) * rr * 0.8))
-		c.draw_colored_polygon(pts, _col(Color(0.06, 0.05, 0.05, 0.85), a))
+		c.draw_colored_polygon(pts, _col(Color(0.06, 0.06, 0.06, 0.85), a))
 		c.draw_polyline(pts, _col(Color(0.55, 0.52, 0.45, 0.6), a), 1.0)
 
 
@@ -1304,8 +1685,8 @@ func _draw_smoke(c: Control) -> void:
 		if bool(sm["flash"]) and t < 0.30:
 			var ft: float = 1.0 - t / 0.30
 			var lead: float = 1.25 if bool(sm.get("lead", false)) else 0.75
-			c.draw_circle(pos, (5.0 + 30.0 * (1.0 - ft)) * lead, Color(1.0, 0.86, 0.52, 0.85 * ft))
-			c.draw_circle(pos, (3.0 + 14.0 * (1.0 - ft)) * lead, Color(1.0, 0.97, 0.80, 0.9 * ft))
+			c.draw_circle(pos, (5.0 + 30.0 * (1.0 - ft)) * lead, Color(0.94, 0.86, 0.52, 0.85 * ft))
+			c.draw_circle(pos, (3.0 + 14.0 * (1.0 - ft)) * lead, Color(0.94, 0.94, 0.80, 0.9 * ft))
 		var r: float = lerpf(float(sm["r0"]), float(sm["r1"]), pow(t, 0.55))
 		c.draw_circle(pos, r, Color(0.88, 0.88, 0.84, 0.32 * a))
 		c.draw_circle(pos + Vector2(r * 0.35, -r * 0.20), r * 0.62, Color(0.94, 0.94, 0.92, 0.36 * a))
@@ -1324,7 +1705,7 @@ func _draw_shots(c: Control) -> void:
 		var prev_t: float = maxf(0.0, t - 0.12)
 		var prev: Vector2 = from.lerp(to, prev_t) + Vector2(0.0, -4.0 * arc * prev_t * (1.0 - prev_t))
 		var kind: String = String(f.get("kind", "round"))
-		c.draw_line(prev, pos, Color(0.95, 0.90, 0.75, 0.35), 1.6)
+		c.draw_line(prev, pos, Color(0.94, 0.90, 0.75, 0.35), 1.6)
 		if kind == "grape":
 			for i in range(5):
 				c.draw_circle(pos + Vector2(_jit(i, 21) * 5.0, _jit(i, 22) * 4.0), 1.8, C_BALL)
@@ -1340,13 +1721,13 @@ func _draw_shots(c: Control) -> void:
 			var a: float = clampf(float(f["fade"]) / 0.45, 0.0, 1.0)
 			var r: float = 4.0 + (1.0 - a) * 16.0
 			if int(f["hits"]) > 0:
-				c.draw_circle(to, r * 0.5, Color(1.0, 0.75, 0.35, 0.5 * a))
+				c.draw_circle(to, r * 0.5, Color(0.94, 0.75, 0.35, 0.5 * a))
 			else:
-				c.draw_arc(to, r, PI + 0.4, TAU - 0.4, 12, Color(0.85, 0.92, 0.95, 0.55 * a), 2.0)
+				c.draw_arc(to, r, PI + 0.4, TAU - 0.4, 12, Color(0.85, 0.92, 0.94, 0.55 * a), 2.0)
 
 
-## Splash columns: a white column that rises fast, hangs for a beat and falls
-## back, with a foam ring spreading at the base.
+## Three-layer water column (contract §3): grey outer sheet, white core, and a
+## foam ring spreading at the base. Rises fast, hangs, falls away.
 func _draw_splashes(c: Control) -> void:
 	for sp in _splash:
 		var t: float = clampf(float(sp["t"]) / maxf(float(sp["life"]), 0.001), 0.0, 1.0)
@@ -1354,19 +1735,38 @@ func _draw_splashes(c: Control) -> void:
 		var p: Vector2 = sp["pos"]
 		var h: float = 62.0 * sc * sin(PI * minf(t * 1.25, 1.0)) * (1.0 - t * 0.35)
 		var w: float = (5.0 + 7.0 * t) * sc
-		if h > 1.0:
-			c.draw_colored_polygon(PackedVector2Array([
-				p + Vector2(-w, 4.0), p + Vector2(w, 4.0),
-				p + Vector2(w * 0.35, -h), p + Vector2(-w * 0.25, -h * 0.92)
-			]), Color(0.92, 0.97, 0.99, 0.85 * (1.0 - t * t)))
-			for i in range(5):
-				var dx: float = _jit(i, 31) * w * 1.6
-				var dy: float = -h * (0.75 + 0.35 * absf(_jit(i, 32)))
-				c.draw_circle(p + Vector2(dx, dy + 4.0), 1.6 * sc, Color(0.95, 0.98, 1.0, 0.7 * (1.0 - t)))
+		var fade: float = 1.0 - t * t
 		var rr: float = (8.0 + 26.0 * t) * sc
-		c.draw_arc(p, rr, PI + 0.25, TAU - 0.25, 14, Color(0.90, 0.95, 0.97, 0.55 * (1.0 - t)), 2.0)
-		c.draw_line(p + Vector2(-rr * 0.7, 2.0), p + Vector2(rr * 0.7, 2.0),
-			Color(0.92, 0.96, 0.98, 0.45 * (1.0 - t)), 1.5)
+		for layer in range(SPLASH_LAYERS):
+			if layer == 0:
+				# grey outer sheet, wider and a little flatter than the core
+				var wo: float = w * 1.55
+				c.draw_colored_polygon(PackedVector2Array([
+					p + Vector2(-wo, 4.0), p + Vector2(wo, 4.0),
+					p + Vector2(wo * 0.30, -h * 0.94), p + Vector2(-wo * 0.30, -h * 0.86)
+				]), Color(C_SPLASH_GREY.r, C_SPLASH_GREY.g, C_SPLASH_GREY.b, 0.55 * fade))
+				for i in range(5):
+					var dx: float = _jit(i, 31) * wo * 1.4
+					var dy: float = -h * (0.70 + 0.32 * absf(_jit(i, 32)))
+					c.draw_circle(p + Vector2(dx, dy + 4.0), 1.8 * sc,
+						Color(C_SPLASH_GREY.r, C_SPLASH_GREY.g, C_SPLASH_GREY.b, 0.55 * (1.0 - t)))
+			elif layer == 1:
+				# white core
+				var wc: float = w * 0.78
+				c.draw_colored_polygon(PackedVector2Array([
+					p + Vector2(-wc, 4.0), p + Vector2(wc, 4.0),
+					p + Vector2(wc * 0.34, -h), p + Vector2(-wc * 0.26, -h * 0.92)
+				]), Color(C_SPLASH_CORE.r, C_SPLASH_CORE.g, C_SPLASH_CORE.b, 0.88 * fade))
+				c.draw_line(p + Vector2(0.0, 2.0), p + Vector2(0.0, -h * 0.86),
+					Color(C_SPLASH_CORE.r, C_SPLASH_CORE.g, C_SPLASH_CORE.b, 0.55 * fade), 1.6 * sc)
+			else:
+				# foam ring at the base, plus the ripple it leaves
+				c.draw_arc(p, rr, PI + 0.22, TAU - 0.22, 16,
+					Color(C_FOAM.r, C_FOAM.g, C_FOAM.b, 0.60 * (1.0 - t)), 2.2)
+				c.draw_arc(p, rr * 0.62, PI + 0.32, TAU - 0.32, 14,
+					Color(C_FOAM.r, C_FOAM.g, C_FOAM.b, 0.38 * (1.0 - t)), 1.4)
+				c.draw_line(p + Vector2(-rr * 0.72, 2.0), p + Vector2(rr * 0.72, 2.0),
+					Color(C_FOAM.r, C_FOAM.g, C_FOAM.b, 0.48 * (1.0 - t)), 1.5)
 
 
 ## Splinter burst: chips leaving the hull with gravity, plus a dust puff.
@@ -1447,13 +1847,13 @@ func _draw_grapple(c: Control, st: Dictionary) -> void:
 	for i3 in range(8):
 		var ang2: float = TAU * float(i3) / 8.0 + _clock * 3.0
 		var rr2: float = 8.0 + 7.0 * absf(sin(_clock * 9.0 + float(i3)))
-		c.draw_circle(mid + Vector2(cos(ang2), sin(ang2) * 0.6) * rr2, 2.4, Color(1.0, 0.85, 0.42, 0.9))
+		c.draw_circle(mid + Vector2(cos(ang2), sin(ang2) * 0.6) * rr2, 2.4, Color(0.94, 0.85, 0.42, 0.9))
 	# strength bar above the melee
 	var me_s: float = float((_board_res.get("me", {}) as Dictionary).get("strength", 1.0))
 	var them_s: float = float((_board_res.get("them", {}) as Dictionary).get("strength", 1.0))
 	var total: float = maxf(me_s + them_s, 0.001)
 	var bar := Rect2(mid.x - 90.0, mid.y - 40.0, 180.0, 10.0)
-	c.draw_rect(bar, Color(0.05, 0.07, 0.09, 0.85))
+	c.draw_rect(bar, Color(0.06, 0.07, 0.09, 0.85))
 	c.draw_rect(Rect2(bar.position, Vector2(bar.size.x * me_s / total, bar.size.y)), C_GOLD)
 	c.draw_rect(Rect2(bar.position + Vector2(bar.size.x * me_s / total, 0),
 		Vector2(bar.size.x * them_s / total, bar.size.y)), C_RED)
@@ -1483,7 +1883,7 @@ func _draw_hud(c: Control, sz: Vector2, st: Dictionary) -> void:
 		elif ended == "win":
 			txt = "ENEMY SUNK" if float(them.get("hull", 1.0)) <= 0.0 else "ENEMY STRIKES"
 		var bw: float = 380.0
-		c.draw_rect(Rect2(sz.x * 0.5 - bw * 0.5, 150.0, bw, 44.0), Color(0.04, 0.07, 0.10, 0.88))
+		c.draw_rect(Rect2(sz.x * 0.5 - bw * 0.5, 150.0, bw, 44.0), Color(0.06, 0.07, 0.10, 0.88))
 		c.draw_rect(Rect2(sz.x * 0.5 - bw * 0.5, 150.0, bw, 44.0), col, false, 2.0)
 		c.draw_string(_font_bold, Vector2(sz.x * 0.5 - bw * 0.5, 178.0), txt, HORIZONTAL_ALIGNMENT_CENTER, bw, 22, col)
 	# event log: three lines above the action band, left of the extra buttons
@@ -1495,7 +1895,7 @@ func _draw_hud(c: Control, sz: Vector2, st: Dictionary) -> void:
 			HORIZONTAL_ALIGNMENT_LEFT, lw, 13, Color(0.92, 0.90, 0.80, 0.88))
 	if _hint_t > 0.0 and _hint != "":
 		c.draw_string(_font_bold, Vector2(0.0, sz.y * 0.5 - 40.0), _hint,
-			HORIZONTAL_ALIGNMENT_CENTER, sz.x, 16, Color(1.0, 0.72, 0.35, minf(1.0, _hint_t)))
+			HORIZONTAL_ALIGNMENT_CENTER, sz.x, 16, Color(0.94, 0.72, 0.35, minf(1.0, _hint_t)))
 
 
 func _draw_side_panel(c: Control, r: Rect2, s: Dictionary, mine: bool) -> void:
@@ -1551,7 +1951,7 @@ func _bar(c: Control, rect: Rect2, frac: float, color: Color, label: String, val
 func _draw_range_ribbon(c: Control, sz: Vector2, range_m: float) -> void:
 	var w: float = 360.0
 	var r := Rect2(sz.x * 0.5 - w * 0.5, 106.0, w, 34.0)
-	c.draw_rect(r, Color(0.04, 0.08, 0.11, 0.80))
+	c.draw_rect(r, Color(0.06, 0.08, 0.11, 0.80))
 	c.draw_rect(r, Color(0.85, 0.69, 0.29, 0.35), false, 1.0)
 	var x0: float = r.position.x + 12.0
 	var x1: float = r.position.x + r.size.x - 12.0
@@ -1579,7 +1979,7 @@ func _range_x(v: float, x0: float, x1: float) -> float:
 
 
 func _draw_no_enemy(c: Control, sz: Vector2) -> void:
-	c.draw_rect(Rect2(0, 0, sz.x, sz.y), Color(0.02, 0.04, 0.06, 0.86))
+	c.draw_rect(Rect2(0, 0, sz.x, sz.y), Color(0.06, 0.06, 0.06, 0.86))
 	c.draw_string(_font_bold, Vector2(0, sz.y * 0.5 - 10.0), "NO ENEMY", HORIZONTAL_ALIGNMENT_CENTER, sz.x, 34, C_GOLD)
 	c.draw_string(_font, Vector2(0, sz.y * 0.5 + 26.0), "Close this panel and sail on.",
 		HORIZONTAL_ALIGNMENT_CENTER, sz.x, 16, C_MUTED)
