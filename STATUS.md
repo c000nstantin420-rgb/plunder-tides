@@ -38,6 +38,16 @@ Wave 4: .hermes/plans/plunder-tides-wave4-contract.md   Wave 5: .hermes/plans/pl
   crest foam patched so the 62 m swell no longer paints even stripes (foam coverage
   4.37 % → 3.39 % of the sea crop), turquoise shelf widened 5.4 m → 9.9 m so it no longer
   ends on the 3.3 m vertex grid.
+- Wave 6.7 (done, 12:00–15:20): side-view duel + helm/route + rival pirates + Jolly Roger
+  shipped and wired into main.gd; all 35 suites green; screenshot verdicts: route line reads
+  on sea view and minimap, flag sits on the hull (was floating), combat screen works but reads
+  as a sketch — user verdict "Seitenansicht noch echt kacke".
+- Wave 7 (IN FLIGHT, dispatched 14:25, contract `.hermes/plans/plunder-tides-wave7-contract.md`):
+  3 children — A combat_screen art pass (volleys, smoke, splashes, boarding, GRAPPLE/TAKE),
+  B duel.gd rules (staggered broadside, grapple lock, boarding rounds, strike, prize, scuttle),
+  C ocean rebuild (4-octave Gerstner, slope foam, Fresnel/glint, ocean_band.gd). The 30-min
+  "Nachtlauf" cron is PAUSED while the wave runs (it edits the same tree). main.gd side already
+  prepared: `_finish_duel` handles a "prize" ending via `duel.last_prize()` + `_apply_prize()`.
 
 ## Live scene facts
 - Camera pitch 56°, dist 120 (zoom 34–320), fov 38, north-up; water is a camera-following

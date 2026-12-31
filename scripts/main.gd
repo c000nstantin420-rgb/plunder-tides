@@ -1019,8 +1019,12 @@ func _open_duel(e) -> void:
 	_duel_target = e
 	var mine: float = float(sim.ship.hull)
 	var theirs: float = float(e.sim.ship.hull)
-	if theirs > mine * 1.5:
-		_add_log("He outguns you %d to %d — CEASE breaks it off" % [int(mine), int(theirs)],
+	var mg: Dictionary = duel.broadside("me")
+	var tg: Dictionary = duel.broadside("them")
+	# say the guns, not the hull: "outguns you 420 to 60" reads as a hull score and
+	# hides the actual problem (1 gun against 13).
+	if int(tg.get("guns", 0)) > maxi(1, int(mg.get("guns", 0))) * 2 or theirs > mine * 1.5:
+		_add_log("He outguns you %d guns to %d — CEASE breaks it off" % [int(tg.get("guns", 0)), int(mg.get("guns", 0))],
 			Color(0.9, 0.5, 0.35))
 	else:
 		_add_log("Action stations — %s" % String(e.get("name", "sail")), Color(0.95, 0.7, 0.4))
@@ -1052,6 +1056,15 @@ func _finish_duel(ended: String) -> void:
 					Color(0.95, 0.82, 0.45))
 				Game.player["renown"] = int(Game.player.get("renown", 0)) + 12
 			_plunder(e) if e != null else null
+		"prize":
+			if e != null:
+				e["captured"] = true
+				if e.get("node", null) != null and is_instance_valid(e["node"]):
+					e["node"].visible = false
+			var haul: Dictionary = {}
+			if duel != null and duel.has_method("last_prize"):
+				haul = duel.last_prize()
+			_apply_prize(haul)
 		"lose":
 			_add_log("She is finished — abandon ship", Color(0.9, 0.35, 0.3))
 			sim.ship.hull = 0.0
@@ -1062,6 +1075,33 @@ func _finish_duel(ended: String) -> void:
 	_duel_target = null
 	if combat != null:
 		combat.close()
+
+
+## Book a captured prize: purse, cargo into the hold (capacity rules apply), prisoners.
+func _apply_prize(haul: Dictionary) -> void:
+	if haul.is_empty():
+		return
+	var g: float = float(haul.get("gold", 0.0))
+	if g > 0.0:
+		Game.player["gold"] = float(Game.player.get("gold", 0)) + g
+		_add_log("Prize money %d g" % int(g), Color(0.95, 0.85, 0.4))
+	var taken: int = 0
+	for item in haul.get("goods", []):
+		if not (item is Dictionary):
+			continue
+		var gid: String = String(item.get("id", ""))
+		var qty: float = float(item.get("qty", 0.0))
+		if gid == "" or qty <= 0.0:
+			continue
+		taken += int(Cargo.add(sim.ship, float(shipdef.get("cargo", 6)), gid, qty))
+	if taken > 0:
+		_add_log("Cargo taken: %d units" % taken, Color(0.9, 0.82, 0.5))
+	var pris: Array = haul.get("crew_taken", [])
+	if pris.size() > 0:
+		Game.player["prisoners"] = int(Game.player.get("prisoners", 0)) + pris.size()
+		_add_log("%d prisoners — ransom in port" % pris.size(), Color(0.85, 0.8, 0.6))
+	if String(haul.get("text", "")) != "":
+		_add_log(String(haul["text"]), Color(0.95, 0.82, 0.45))
 
 
 func _try_board() -> void:

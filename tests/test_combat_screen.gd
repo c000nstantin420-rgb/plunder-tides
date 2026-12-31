@@ -281,5 +281,31 @@ func _run() -> void:
 		str((s.state()["buttons"] as Dictionary).keys()))
 	s.close()
 
+	# ============ K. muzzle smoke ============
+	# One puff per ball on the gunport line, with a flash on the first of a salvo.
+	var d4b: Dictionary = build_duel(4242)
+	var d4 = d4b["duel"]
+	s.open(d4)
+	await process_frame
+	var gm2: Dictionary = s._ship_geom("me")
+	var port_y: float = float(gm2["center"].y) - float(gm2["B"]) * 0.04
+	s._shoot("round")
+	ok(s._smoke.size() == s._fx.size(), "every ball gets a muzzle puff",
+		"%d puffs / %d balls" % [s._smoke.size(), s._fx.size()])
+	var on_ports: bool = true
+	for sm in s._smoke:
+		if absf(float(sm["pos"].y) - port_y) > 2.0:
+			on_ports = false
+	ok(on_ports, "the puffs sit on the gunport line, not above the deck")
+	var any_flash: bool = false
+	for sm2 in s._smoke:
+		if bool(sm2["flash"]):
+			any_flash = true
+	ok(any_flash, "the first puff of a salvo carries the muzzle flash")
+	for i in range(40):
+		s._step_fx(0.25)
+	ok(s._smoke.is_empty(), "smoke clears itself", str(s._smoke.size()))
+	s.close()
+
 	print("RESULT passes=%d fails=%d" % [passes, fails])
 	quit(0 if fails == 0 else 1)

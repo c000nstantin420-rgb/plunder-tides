@@ -331,3 +331,33 @@ Screenshots inspected (vision, defects named not scored):
   the software rasteriser, not the target platform. Note: the web boot starts on the
   "Fishing Skiff" (hold 0/8) while the desktop window had loaded a save with a "Coastal
   Skiff" (0/6) — save vs fresh boot, not a build difference.
+
+## 2026-12-31 12:00–15:30 — wave 6.7 shipped, wave 7 opened
+
+- Wave 6.7 wiring (parent, `main.gd`): `COURSE_PATH`/`var course`, helm methods
+  `_course_nudge/_course_autopilot/_course_set`, `_route_state()` + `_course_target_dist()`,
+  `_combat_open()` + `_open_duel()` + `_finish_duel()`, `PirateCaptain` adapter around
+  `ai/pirates.gd`, `_make_ai("pirate")`, Jolly Roger on the player hull.
+  - Bug found by measurement: `_drive_player` called `course.set_course_deg()` every frame,
+    which **clears the target** — `has_target()` false, `route_points()` 0, the route preview
+    never drew even though `target()` reported the right point. Fix: the joystick calls
+    `nudge_course()`, and `Game.player["course"]` is read *back* from `course_deg()`.
+    After the fix: `route=2` points, screen polyline `(637,396)→(214,-140)`, ETA 38 s @ 6,0 kn.
+  - Bug found by screenshot: Jolly Roger placed at a guessed `y 3.4, z -0.42·length` floated
+    off the stern. Fix: anchor to the hull AABB — `y = pos.y + size.y·0.74`,
+    `z = pos.z + size.z·0.10`. Verified in `shots/w6_flag.png`.
+  - Balance finding (do not soften): a 60-hull skiff vs a 150-hull sloop is dead in ~10 s
+    (`sloop hull 150`, 4×12-pdr, ~0.32 hit chance @184 m). `_open_duel` now warns
+    "He outguns you 60 to 150 — CEASE breaks it off". Shots against a 280-hull cutter ended
+    the run in under 15 frames, which is the same maths.
+  - `tests/run_all.sh` → 3× `ALL SUITES OK`, 35 suites, 0 fails.
+  - Commits: `9ef1ef6` (wave 6 feature bundle), `daccc61` (flag anchor), pushed to `origin/main`.
+- Wave 7 contract written (`.hermes/plans/plunder-tides-wave7-contract.md`) and dispatched
+  14:25 as `deleg_96ae01c8`: A `combat_screen.gd` visual rebuild (volley stagger 0.42 s,
+  muzzle smoke, splash columns, splinters, grapple lines, GRAPPLE/TAKE buttons),
+  B `duel.gd` rules (staggered shots, `can_grapple/grapple/grappled`, `boarding_round`,
+  `enemy_strikes`, `take_prize`, `scuttle`), C ocean rebuild (`ocean.gd` +
+  `water.gdshader` + new `ocean_band.gd`).
+- **`Plunder Tides Nachtlauf` cron (job `83219a8af67f`, every 30 min) PAUSED** — it edits
+  the same tree; a sibling run had already touched `scripts/main.gd` mid-wave. Resume it
+  once wave 7 is integrated.

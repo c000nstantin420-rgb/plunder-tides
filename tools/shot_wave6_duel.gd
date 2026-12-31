@@ -52,6 +52,16 @@ func _run() -> void:
 	# Fire a full broadside through the screen's own button path.
 	main.combat._shoot("round")
 	print("FX after me-fire ", main.combat._fx.size())
+	var gme: Dictionary = main.combat._ship_geom("me")
+	print("SHIP me center=", gme["center"], " L=", int(gme["L"]), " B=", int(gme["B"]),
+		" muzzle=", main.combat._muzzle("me"))
+	var xs: Array = []
+	for sm in main.combat._smoke:
+		xs.append(int(sm["pos"].x))
+	xs.sort()
+	print("SMOKE n=", xs.size(), " x=", xs)
+	var f0: Dictionary = main.combat._fx[0]
+	print("BALL0 from=", f0["from"], " to=", f0["to"], " dur=", f0["dur"], " arc=", f0["arc"])
 	for i in 12:
 		await process_frame
 		var fx: Array = main.combat._fx

@@ -310,12 +310,20 @@ func _spawn_fx(shot: Dictionary) -> void:
 	from += Vector2((slot * 0.72 - 0.34) * float(gg["L"]) * facing_px, 0.0)
 	var to: Vector2 = _impact_point(target, shot)
 	var dist: float = from.distance_to(to)
+	# the ball carries its own arc from duel._ball (9..40 px): the old
+	# dist*0.20 clamp peaked at 110 px, which lobbed rounds like mortars.
+	var ball_d: Dictionary = shot.get("ball", {})
+	var arc_v: float = clampf(float(ball_d.get("arc", 26.0)), 9.0, 44.0)
+	# A broadside does not leave all guns at once: staggering the balls along the
+	# hull turns the clump of 13 identical arcs into a rolling volley.
+	var delay_v: float = 0.055 * float(_fx.size() % 13)
 	_fx.append({
 		"from": from,
 		"to": to,
 		"t": 0.0,
 		"dur": clampf(dist / 700.0, 0.18, 0.9),
-		"arc": clampf(dist * 0.20, 22.0, 110.0),
+		"delay": delay_v,
+		"arc": arc_v,
 		"side": side,
 		"hits": int(shot.get("hits", 0)),
 		"damage": float(shot.get("damage", 0.0)),
@@ -345,7 +353,7 @@ func _step_fx(dt: float) -> void:
 		var f: Dictionary = _fx[i]
 		if not bool(f["done"]):
 			f["t"] = float(f["t"]) + dt
-			if float(f["t"]) >= float(f["dur"]):
+			if float(f["t"]) >= float(f["dur"]) + float(f.get("delay", 0.0)):
 				f["done"] = true
 				f["fade"] = 0.45
 				_land(f)
@@ -651,7 +659,10 @@ func _draw_shots(c: Control) -> void:
 	for f in _fx:
 		var from: Vector2 = f["from"]
 		var to: Vector2 = f["to"]
-		var t: float = clampf(float(f["t"]) / maxf(float(f["dur"]), 0.001), 0.0, 1.0)
+		var tt: float = float(f["t"]) - float(f.get("delay", 0.0))
+		if tt < 0.0:
+			continue
+		var t: float = clampf(tt / maxf(float(f["dur"]), 0.001), 0.0, 1.0)
 		var arc: float = float(f["arc"])
 		var pos: Vector2 = from.lerp(to, t) + Vector2(0.0, -4.0 * arc * t * (1.0 - t))
 		# trail
