@@ -1553,6 +1553,227 @@ func _run() -> void:
 	w7s2.close()
 	root.remove_child(w7s2)
 	w7s2.queue_free()
+
+	# ============ W. wave 10: contour and line craft ==========================
+	var w10sz := Vector2(1280.0, 800.0)
+	var w10gm: Dictionary = s._geom_for(w10sz, "me")
+	var w10gt: Dictionary = s._geom_for(w10sz, "them")
+	var w10st: Dictionary = s.state()
+	ok(w10st["strokes"] == {"hull": 2.5, "sail": 1.5, "mast": 1.0},
+		"T137 state().strokes is the frozen table", str(w10st["strokes"]))
+	ok(float(w10st["strokes"]["hull"]) == 2.5 and float(w10st["strokes"]["sail"]) == 1.5
+		and float(w10st["strokes"]["mast"]) == 1.0,
+		"T138 hull 2.5 px, sail 1.5 px, mast 1 px")
+	ok(s.stroke_spec() == w10st["strokes"] and is_equal_approx(s.stroke_width("hull"), 2.5),
+		"T139 stroke_spec() agrees with state() and with stroke_width()")
+	ok(s.stroke_width("sail") == 1.5 and s.stroke_width("mast") == 1.0
+		and s.stroke_width("nonsense") == 0.0, "T140 stroke_width() reads the table")
+	var w10lc: float = s.color_lightness(s.hull_stroke_color())
+	ok(w10lc >= 0.10 and w10lc <= 0.16, "T141 the hull stroke sits in lightness 0.10..0.16",
+		"%.3f" % w10lc)
+	var w10hcol: Color = s.hull_stroke_color()
+	ok(w10hcol.r > w10hcol.g and w10hcol.g > w10hcol.b,
+		"T142 the hull stroke is a warm brown (r > g > b)")
+	var w10ls: float = s.color_lightness(s.sail_stroke_color())
+	ok(w10ls > w10lc and w10ls < 0.5,
+		"T143 the sail stroke is a shadowed canvas, lighter than the hull", "%.3f" % w10ls)
+	ok(s.color_lightness(s.mast_stroke_color()) < 0.2,
+		"T144 the mast stroke is dark line work", "%.3f" % s.color_lightness(s.mast_stroke_color()))
+	# contours follow the polygon, not a box
+	var w10hp: PackedVector2Array = s.hull_points(Vector2.ZERO, float(w10gm["L"]),
+		float(w10gm["B"]), int(w10gm["facing"]))
+	var w10ho: PackedVector2Array = s.hull_outline(w10gm)
+	var w10hs: PackedVector2Array = s.hull_stroke_path(w10gm)
+	ok(w10ho.size() == w10hp.size() and w10ho == w10hp,
+		"T145 the hull contour path is the hull polygon, point for point", "%d" % w10ho.size())
+	ok(w10hs.size() == w10hp.size() + 1 and w10hs[0] == w10hs[w10hs.size() - 1],
+		"T146 the closed hull stroke path repeats its first point", "%d" % w10hs.size())
+	var w10ys: Dictionary = {}
+	for w10p in w10ho:
+		w10ys[int(round(w10p.y))] = true
+	ok(w10ys.size() >= 8, "T147 the contour walks the sheer and keel, not four box corners",
+		"%d y values" % w10ys.size())
+	# sail contour
+	var w10top := Vector2(120.0, 240.0)
+	var w10fill: PackedVector2Array = s.sail_fill_points(w10top, 80.0, 40.0, 1, 0.7, false)
+	var w10so: PackedVector2Array = s.sail_outline(w10top, 80.0, 40.0, 1, 0.7, false)
+	var w10ss: PackedVector2Array = s.sail_stroke_path(w10top, 80.0, 40.0, 1, 0.7, false)
+	ok(w10so.size() == w10fill.size() and w10so == w10fill,
+		"T148 the sail contour is the filled sail polygon", "%d" % w10so.size())
+	ok(w10ss.size() == w10fill.size() + 1 and w10ss[0] == w10ss[w10ss.size() - 1],
+		"T149 the closed sail stroke path repeats its first point")
+	var w10scallop: PackedVector2Array = s.sail_fill_points(w10top, 80.0, 40.0, 1, 0.2, true)
+	ok(s.sail_outline(w10top, 80.0, 40.0, 1, 0.2, true).size() == w10scallop.size(),
+		"T150 a scalloped sail carries the scalloped contour", "%d" % w10scallop.size())
+	ok(w10fill.size() >= 5 and w10so[3].y > w10so[2].y and w10so[3].y > w10so[4].y,
+		"T151 the sail contour dips at the belly instead of closing a box")
+	# sail seams
+	ok(s.sail_seam_count() >= 3 and s.sail_seam_count() <= 5 and s.sail_seam_count() == 4,
+		"T152 four seams per sail sit inside the stated 3..5", str(s.sail_seam_count()))
+	var w10seam: PackedVector2Array = s.sail_seam_points(w10top, 80.0, 40.0, 1, 0.9, false, 1)
+	ok(w10seam.size() == 9 and w10seam[0].y < w10seam[4].y and w10seam[4].y < w10seam[8].y,
+		"T153 every seam runs from the head to the foot of the cloth", "%d" % w10seam.size())
+	ok(absf(w10seam[4].x - (w10seam[0].x + w10seam[8].x) * 0.5) > 0.5,
+		"T154 the seam bows toward the belly instead of running straight",
+		"%.2f" % absf(w10seam[4].x - (w10seam[0].x + w10seam[8].x) * 0.5))
+	var w10mx: float = -1e9
+	for k10 in range(s.sail_seam_count()):
+		var w10sk: PackedVector2Array = s.sail_seam_points(w10top, 80.0, 40.0, -1, 0.9, false, k10)
+		w10mx = maxf(w10mx, w10sk[4].x - (w10sk[0].x + w10sk[8].x) * 0.5)
+	ok(w10mx < 0.0, "T155 mirrored seams bow the other way, still inside the cloth",
+		"%.2f" % w10mx)
+	ok(is_equal_approx(float(w10st["craft"]["sail_seam_alpha"]), 0.25),
+		"T156 the seams are drawn at alpha 0.25")
+	var w10rope: Dictionary = s.sail_bolt_rope(w10top, 80.0, 40.0, 1, 0.9, false)
+	ok((w10rope["foot"] as PackedVector2Array).size() == 3
+		and (w10rope["leech"] as PackedVector2Array).size() == 3,
+		"T157 the bolt-rope runs around the foot and the lee edge")
+	ok(is_equal_approx(float(w10st["craft"]["bolt_rope_px"]), 1.0)
+		and s.color_lightness(Screen.C_BOLT_ROPE) < s.color_lightness(Screen.C_SAIL),
+		"T158 the bolt-rope is 1 px and darker than the cloth")
+	# hull planking
+	var w10pl: Array = s.hull_plank_lines(float(w10gm["L"]), float(w10gm["B"]), int(w10gm["facing"]))
+	ok(w10pl.size() >= 4 and w10pl.size() <= 7 and w10pl.size() == 5,
+		"T159 five plank seams sit inside the stated 4..7", str(w10pl.size()))
+	ok(s.plank_count() == 5 and int(w10st["craft"]["plank_seams"]) == 5
+		and is_equal_approx(float(w10st["craft"]["plank_alpha"]), 0.18),
+		"T160 plank_count() and state() agree, alpha 0.18")
+	var w10fr: Array = s.plank_fractions(5)
+	var w10gaps: Array = []
+	for i10 in range(w10fr.size() - 1):
+		w10gaps.append(float(w10fr[i10 + 1]) - float(w10fr[i10]))
+	var w10shrinks: bool = true
+	for i11 in range(1, w10gaps.size()):
+		if float(w10gaps[i11]) >= float(w10gaps[i11 - 1]):
+			w10shrinks = false
+	ok(w10shrinks, "T161 the plank spacing shrinks toward the keel", str(w10gaps))
+	var w10p0: PackedVector2Array = w10pl[0]
+	var w10ends: float = (w10p0[0].y + w10p0[w10p0.size() - 1].y) * 0.5
+	ok(w10p0.size() == 7 and w10p0[3].y > w10ends,
+		"T162 each plank follows the sheer curve down to the keel", "%d" % w10p0.size())
+	# waterline
+	var w10wlm: Dictionary = s.waterline_spec("me", w10gm)
+	var w10wlt: Dictionary = s.waterline_spec("them", w10gt)
+	ok(is_equal_approx(float(w10wlm["px"]), 2.0) and is_equal_approx(float(w10wlt["px"]), 2.0),
+		"T163 the waterline is a crisp 2 px stroke at both hulls")
+	ok(is_equal_approx(float(w10st["craft"]["waterline_px"]), 2.0),
+		"T164 state() publishes the 2 px waterline")
+	ok((w10wlm["points"] as PackedVector2Array).size() == 7
+		and (w10wlt["points"] as PackedVector2Array).size() == 7,
+		"T165 both waterlines are drawn from their own hull's path")
+	ok(is_equal_approx(float((w10wlm["points"] as PackedVector2Array)[0].y), float(w10gm["B"]) * 0.14),
+		"T166 the waterline sits on the hull's waterline (0.14 B)",
+		"%.2f" % float((w10wlm["points"] as PackedVector2Array)[0].y))
+	ok(s.waterline_path(300.0, 60.0, 1) == s.waterline_path(300.0, 60.0, 1),
+		"T167 the waterline path is deterministic")
+	# foam collar
+	var w10fom: Array = s.foam_collar_segments("me", w10gm)
+	var w10fot: Array = s.foam_collar_segments("them", w10gt)
+	var w10thm: float = float((w10fom[0] as Dictionary)["thickness"])
+	var w10tht: float = float((w10fot[0] as Dictionary)["thickness"])
+	ok(w10thm >= 3.0 and w10thm <= 5.0 and w10tht >= 3.0 and w10tht <= 5.0,
+		"T168 the foam collar is 3..5 px thick on both hulls", "%.1f/%.1f" % [w10thm, w10tht])
+	ok(w10fom.size() >= 2 and w10fot.size() >= 2, "T169 the collar is broken, not one bar",
+		str(w10fom.size()))
+	var w10fp: PackedVector2Array = (w10fom[0] as Dictionary)["points"]
+	var w10fmean: float = 0.0
+	for w10q in w10fp:
+		w10fmean += w10q.y
+	w10fmean /= float(w10fp.size())
+	var w10fdev: float = 0.0
+	for w10q2 in w10fp:
+		w10fdev = maxf(w10fdev, absf(w10q2.y - w10fmean))
+	ok(w10fdev > 0.8, "T170 the collar's top edge is irregular, not a straight bar",
+		"%.2f" % w10fdev)
+	ok(float(((w10fom[0] as Dictionary)["points"] as PackedVector2Array)[8].x)
+		< float(((w10fom[1] as Dictionary)["points"] as PackedVector2Array)[0].x),
+		"T171 the collar runs are separated by real gaps")
+	ok(is_equal_approx(s.foam_collar_thickness("them"), 3.0),
+		"T172 the far ship's collar is still 3 px")
+	# gunports: a fresh screen on a stub duel, so the clock is ours
+	var w10stub = StubDuel.new()
+	var w10s = Screen.new()
+	root.add_child(w10s)
+	await process_frame
+	w10s.open(w10stub)
+	await process_frame
+	w10s._clock = 0.0
+	w10s._ports_t = {"me": -99.0, "them": -99.0}
+	ok(not w10s.port_window_open("me", 0.0), "T173 the ports are shut before anyone fires")
+	w10s.press("FIRE")
+	ok(w10s.port_window_open("me", 0.0), "T174 the firing side's ports open at the volley")
+	ok(not w10s.port_window_open("them", 0.0), "T175 the other side's ports stay shut")
+	ok(w10s.ports_open("me"), "T176 ports_open() reads the live clock")
+	ok(w10s.port_window_open("me", 0.39), "T177 the ports are still open at 0.39 s")
+	ok(not w10s.port_window_open("me", 0.40), "T178 the port closes at 0.40 s")
+	ok(not w10s.port_window_open("me", 0.41), "T179 the port is shut after the 0.4 s beat")
+	ok(is_equal_approx(float(w10s.state()["craft"]["port_open_s"]), 0.4),
+		"T180 state() publishes the 0.4 s port window")
+	var w10lid_c: Array = w10s.gunport_lid_segments(8.0, false)
+	var w10lid_o: Array = w10s.gunport_lid_segments(8.0, true)
+	ok(w10lid_c.size() == 1, "T181 a closed port has one unbroken lid line")
+	ok(w10lid_o.size() == 2, "T182 an open port has a broken lid line in two pieces")
+	var w10lgap: float = float((w10lid_o[1][0] as Vector2).x) - float((w10lid_o[0][1] as Vector2).x)
+	ok(w10lgap > 1.0, "T183 the broken lid leaves a real gap for the bore", "%.2f" % w10lgap)
+	ok(is_equal_approx(float(w10s.state()["craft"]["port_lid_px"]), 1.0)
+		and is_equal_approx(float(w10s.state()["craft"]["port_interior_px"]), 2.0),
+		"T184 the lid line is 1 px and the port interior 2 px")
+	w10s.tick(0.41)
+	ok(not w10s.ports_open("me"), "T185 the ports close after 0.4 s of screen clock")
+	# birds
+	var w10b0: Array = w10s.birds(w10sz, 0.0)
+	ok(w10b0.size() >= 2 and w10b0.size() <= 3 and w10b0.size() == 3,
+		"T186 three birds sit inside the stated 2..3", str(w10b0.size()))
+	var w10spd_ok: bool = true
+	for w10b in w10b0:
+		var w10s0: float = float((w10b as Dictionary)["speed"])
+		if w10s0 < 8.0 or w10s0 > 14.0:
+			w10spd_ok = false
+	ok(w10spd_ok, "T187 every bird flies at 8..14 px/s")
+	var w10b1: Array = w10s.birds(w10sz, 1.0)
+	var w10dx: float = float((w10b1[0] as Dictionary)["x"]) - float((w10b0[0] as Dictionary)["x"])
+	ok(absf(w10dx - float((w10b0[0] as Dictionary)["speed"])) < 0.001,
+		"T188 the birds move at their own speed, px per second", "%.2f" % w10dx)
+	var w10b2: Array = w10s.birds(w10sz, 5000.0)
+	var w10in: bool = true
+	for w10bb in w10b2:
+		var w10bx: float = float((w10bb as Dictionary)["x"])
+		if w10bx < -21.0 or w10bx > w10sz.x + 21.0:
+			w10in = false
+	ok(w10in, "T189 the birds wrap at the frame edges instead of leaving")
+	ok(w10s.birds(w10sz, 12.5) == w10s.birds(w10sz, 12.5),
+		"T190 the bird positions are deterministic for equal t")
+	ok(float((w10b0[0] as Dictionary)["y"]) < w10sz.y * 0.58,
+		"T191 the birds fly in the sky, above the horizon")
+	# pennant
+	ok(w10s.pennant_phases() == 3 and int(w10s.state()["craft"]["pennant_phases"]) == 3,
+		"T192 the pennant ripples in three phases")
+	var w10pp0: PackedVector2Array = w10s.pennant_points(Vector2(100.0, 200.0), "me", 1, 0.0)
+	var w10pp1: PackedVector2Array = w10s.pennant_points(Vector2(100.0, 200.0), "me", 1, 0.4)
+	var w10pp2: PackedVector2Array = w10s.pennant_points(Vector2(100.0, 200.0), "me", 1, 0.75)
+	ok(w10pp0 != w10pp1 and w10pp1 != w10pp2 and w10pp0 != w10pp2,
+		"T193 the three phases draw three different pennants")
+	ok(w10s.pennant_phase(0.0) == 0 and w10s.pennant_phase(0.4) == 1
+		and w10s.pennant_phase(0.75) == 2,
+		"T194 the phases run 0, 1, 2 over the clock")
+	ok(w10s.pennant_phase(1.0) == 0 and w10s.pennant_phase(0.75) == w10s.pennant_phase(0.9),
+		"T195 the ripple cycles back to the first phase")
+	ok(w10s.pennant_points(Vector2(10.0, 20.0), "them", -1, 1.5)
+		== w10s.pennant_points(Vector2(10.0, 20.0), "them", -1, 1.5),
+		"T196 the flag is deterministic for equal t")
+	ok(w10pp0.size() == 3 and w10pp2.size() == 3,
+		"T197 each phase is still a pennant, not a blob")
+	# state surface
+	ok(w10st.has("strokes") and w10st.has("craft"),
+		"T198 state() publishes the strokes table and the craft block")
+	var w10sa: Dictionary = w10s.state()
+	var w10sb: Dictionary = w10s.state()
+	ok(w10sa["strokes"] == w10sb["strokes"] and w10sa["craft"] == w10sb["craft"],
+		"T199 the strokes and craft blocks are deterministic")
+	w10s.close()
+	root.remove_child(w10s)
+	w10s.queue_free()
+
 	s.close()
 
 	print("RESULT passes=%d fails=%d" % [passes, fails])

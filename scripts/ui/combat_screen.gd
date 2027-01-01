@@ -354,6 +354,7 @@ func open(p_duel) -> void:
 	_last_hit_frac = {"me": -1.0, "them": -1.0}
 	_last_hull = {"me": -1.0, "them": -1.0}
 	_columns.clear()
+	_ports_t = {"me": -99.0, "them": -99.0}
 	_refresh_log()
 	_relayout()
 	set_process(true)
@@ -479,7 +480,12 @@ func state() -> Dictionary:
 		"column_life": COLUMN_LIFE_S,
 		# wave 9 §3 — the log plate's clearance report, so the measured hull
 		# overlap can be checked without a renderer.
-		"log_clear": log_clear_report()
+		"log_clear": log_clear_report(),
+		# wave 10 — the contour and line craft: the frozen stroke table and
+		# every line-craft number (seams, planks, waterline, foam, ports,
+		# birds, pennant).
+		"strokes": stroke_spec(),
+		"craft": craft_spec()
 	}
 
 
@@ -761,6 +767,9 @@ func _set_hint(text: String) -> void:
 
 func _spawn_fx(shot: Dictionary) -> void:
 	var side: String = String(shot.get("side", "me"))
+	# wave 10 §5: the ports of the firing side open for PORT_OPEN_S — a
+	# visible beat around the muzzle flash, the lid line breaks meanwhile.
+	_ports_t[side] = _clock
 	var target: String = "them" if side == "me" else "me"
 	var gg: Dictionary = _ship_geom(side)
 	var facing_px: float = 1.0 if side == "me" else -1.0
@@ -2217,9 +2226,12 @@ func _draw_screen() -> void:
 func _draw_backdrop(c: Control, sz: Vector2) -> void:
 	if _ocean_band_agrees():
 		_ocean_band.draw(c, sz, _clock)
-		return
-	_draw_sky(c, sz)
-	_draw_sea(c, sz)
+	else:
+		_draw_sky(c, sz)
+		_draw_sea(c, sz)
+	# wave 10 §6: the birds fly over whichever sky was drawn — the ocean band
+	# draws its own backdrop, so they cannot live inside _draw_sky alone.
+	_draw_birds(c, sz)
 
 
 ## Child C's 2D sea is only usable when its horizon agrees with ours:
@@ -2287,6 +2299,19 @@ func _draw_sky(c: Control, sz: Vector2) -> void:
 		c.draw_rect(Rect2(0.0, hy - hgt, sz.x, hgt),
 			Color(C_HAZE.r, C_HAZE.g, C_HAZE.b, 0.09 + 0.055 * float(k)))
 	c.draw_line(Vector2(0.0, hy), Vector2(sz.x, hy), Color(C_HAZE.r, C_HAZE.g, C_HAZE.b, 0.42), 1.5)
+
+
+## wave 10 §6: three birds drift across the sky at 8..14 px/s, a pure function
+## of the clock — they wrap at the edge and never share RNG.
+func _draw_birds(c: Control, sz: Vector2) -> void:
+	for bd in birds(sz):
+		var b: Dictionary = bd
+		var bp := Vector2(float(b["x"]), float(b["y"]))
+		var flap: float = float(b["flap"]) * 2.0
+		c.draw_line(bp + Vector2(-5.0, -1.0 + flap), bp + Vector2(0.0, 1.0),
+			Color(C_BIRD.r, C_BIRD.g, C_BIRD.b, 0.62), 1.2)
+		c.draw_line(bp + Vector2(5.0, -1.0 + flap), bp + Vector2(0.0, 1.0),
+			Color(C_BIRD.r, C_BIRD.g, C_BIRD.b, 0.62), 1.2)
 
 
 func _draw_sea(c: Control, sz: Vector2) -> void:
@@ -2362,6 +2387,14 @@ func _draw_ship(c: Control, side: String, st: Dictionary) -> void:
 	_haze = 0.0
 	# foam collar on our waterline; hers is 0.7x, the wake of a further ship
 	_draw_foam(c, side, g, alpha)
+	# wave 10 §4: the crisp 2 px dark waterline is stroked last, over the foam
+	# collar, so it stays a clean line at each hull's own waterline.
+	_haze = float(g["haze"])
+	c.draw_set_transform(ctr + _shake_off, float(xf["ang"]))
+	c.draw_polyline(waterline_path(float(g["L"]), float(g["B"]), facing),
+		_col(C_WATERLINE, alpha), WATERLINE_PX)
+	c.draw_set_transform(_shake_off, 0.0, Vector2.ONE)
+	_haze = 0.0
 	var label: String = String((_side(st, side)).get("name", side)).to_upper()
 	var label_y: float = ctr.y - b_px * 2.45
 	c.draw_string(_font, Vector2(ctr.x - 120.0, label_y), label, HORIZONTAL_ALIGNMENT_CENTER, 240, 12,
@@ -2425,8 +2458,12 @@ func _draw_foam(c: Control, side: String, g: Dictionary, a: float) -> void:
 	var y: float = wl.y + b * 0.16
 	var x0: float = wl.x - 0.46 * l
 	var x1: float = wl.x + 0.48 * l
-	c.draw_line(Vector2(x0, y), Vector2(x1, y),
-		Color(C_FOAM.r, C_FOAM.g, C_FOAM.b, 0.36 * a), maxf(1.5, 3.0 * s))
+	# wave 10 §4: the collar is a 3..5 px band of broken runs with an
+	# irregular top edge — never one straight bar.
+	for seg in foam_collar_segments(side, g):
+		var sd: Dictionary = seg
+		c.draw_polyline(sd["points"], Color(C_FOAM.r, C_FOAM.g, C_FOAM.b, 0.60 * a),
+			float(sd["thickness"]))
 	for k in range(5):
 		var t: float = (float(k) + 0.5) / 5.0
 		var cx: float = lerpf(x0 - l * 0.05 * s, x1 + l * 0.05 * s, t)
@@ -2464,9 +2501,10 @@ func _draw_hull_local(c: Control, g: Dictionary, facing: int, tint: Color, a: fl
 	for k in range(HULL_ZONES):
 		var fill: Color = fills[k]
 		c.draw_colored_polygon(zones[k], Color(fill.r, fill.g, fill.b, a))
-	var outline := hull.duplicate()
-	outline.append(hull[0])
-	c.draw_polyline(outline, _col(tint.lightened(0.50), a), 2.0)
+	# wave 10 §3: plank seams follow the sheer curve, 5 of them, alpha 0.18,
+	# spaced so the gaps shrink toward the keel.
+	for pline in hull_plank_lines(l_px, b_px, facing):
+		c.draw_polyline(pline, _col(C_PLANK_SEAM, a * PLANK_SEAM_ALPHA), 1.0)
 	# rim light on the sunward gunwale: a 2.5 px lighter edge along the sheer
 	var rim := PackedVector2Array()
 	for i in range(11):
@@ -2486,12 +2524,8 @@ func _draw_hull_local(c: Control, g: Dictionary, facing: int, tint: Color, a: fl
 		var py: float = b_px * (0.045 + 0.022 * float(k))
 		c.draw_line(Vector2(-0.38 * l_px * float(facing), py), Vector2(0.44 * l_px * float(facing), py),
 			_col(C_DECK.darkened(0.22), a * 0.55), 1.0)
-	# waterline where the hull meets the sea
-	var wl := PackedVector2Array()
-	for i in range(7):
-		var t3: float = float(i) / 6.0
-		wl.append(Vector2(lerpf(-0.42, 0.47, t3) * l_px * float(facing), b_px * 0.14 + sin(PI * t3) * b_px * 0.02))
-	c.draw_polyline(wl, _col(tint.darkened(0.45), a), maxf(2.0, b_px * 0.05))
+	# waterline where the hull meets the sea is stroked in _draw_ship, after the
+	# foam collar, so the 2 px dark line stays crisp on top of the foam.
 	# wales: two thick strakes following the sheer, plus the gold wale stripe
 	for k2 in range(2):
 		var wy: float = b_px * (-0.01 + 0.075 * float(k2))
@@ -2505,19 +2539,29 @@ func _draw_hull_local(c: Control, g: Dictionary, facing: int, tint: Color, a: fl
 		var t5: float = float(i3) / 6.0
 		stripe.append(Vector2(lerpf(-0.40, 0.45, t5) * l_px * float(facing), b_px * 0.055 + sin(PI * t5) * b_px * 0.02))
 	c.draw_polyline(stripe, _col(Color(0.58, 0.44, 0.18), a), maxf(2.0, b_px * 0.035))
-	# gunports: one row, two on tier >= 3 hulls, each with a lid
+	# gunports: one row, two on tier >= 3 hulls, each with a 1 px lid line and
+	# a 2 px dark interior. On the firing side the lid line breaks for
+	# PORT_OPEN_S (wave 10 §3/§5): the port visibly opens before the flash.
 	var rows: int = 2 if tier >= 3 else 1
 	var ports: int = clampi(int(round(l_px / 38.0)), 4, 11)
 	var port: float = clampf(b_px * 0.11, 6.0, 9.0)
+	var lid_open: bool = port_window_open(side)
+	var lid_segs: Array = gunport_lid_segments(port, lid_open)
 	for row in range(rows):
 		var py2: float = b_px * (-0.055 + 0.085 * float(row))
 		for i4 in range(ports):
 			var t6: float = (float(i4) + 0.5) / float(ports)
 			var px2: float = lerpf(-0.36, 0.42, t6) * l_px * float(facing)
-			c.draw_rect(Rect2(px2 - port * 0.5, py2 - port * 0.5, port, port),
-				_col(Color(0.06, 0.06, 0.06, 0.96), a))
-			c.draw_line(Vector2(px2 - port * 0.5, py2 - port * 0.5),
-				Vector2(px2 + port * 0.5, py2 - port * 0.5), _col(C_GOLD.darkened(0.35), a * 0.8), 1.0)
+			var prec := Rect2(px2 - port * 0.5, py2 - port * 0.5, port, port)
+			c.draw_rect(prec, _col(Color(0.06, 0.06, 0.06, 0.96), a))
+			# 2 px dark interior: an inner frame around the bore
+			c.draw_rect(prec.grow(-GUNPORT_INTERIOR_PX * 0.5), _col(C_STROKE_MAST, a), false, GUNPORT_INTERIOR_PX)
+			# 1 px gold lid line; broken in two pieces while the port is open
+			for seg in lid_segs:
+				var sd: Array = seg
+				c.draw_line(Vector2(px2 + (sd[0] as Vector2).x, py2 + (sd[0] as Vector2).y),
+					Vector2(px2 + (sd[1] as Vector2).x, py2 + (sd[1] as Vector2).y),
+					_col(C_GOLD.darkened(0.35), a * 0.8), GUNPORT_LID_PX)
 	# stern castle on tier >= 4: a raised quarterdeck block with lit windows
 	if tier >= 4:
 		var x0: float = -0.46 * l_px * float(facing)
@@ -2546,6 +2590,9 @@ func _draw_hull_local(c: Control, g: Dictionary, facing: int, tint: Color, a: fl
 	if bool(zs["bounce_on"]):
 		var bl: Color = zs["bounce"]
 		c.draw_colored_polygon(hull, Color(bl.r, bl.g, bl.b, float(zs["bounce_alpha"]) * a))
+	# wave 10 §1: the hull contour is drawn LAST, so it reads over the deck, the
+	# wales and the gunports — 2.5 px of dark warm brown along the hull polygon.
+	c.draw_polyline(hull_stroke_path(g), _col(C_STROKE_HULL, a), STROKE_HULL_PX)
 
 
 ## Bowsprit plus the jib that sets between it and the foremast.
@@ -2561,6 +2608,8 @@ func _draw_bowsprit_local(c: Control, g: Dictionary, facing: int, a: float) -> v
 	var fore_top := fore_base + Vector2(0, -b_px * 1.55)
 	var jib := PackedVector2Array([tip, fore_top, fore_base + Vector2(0.02 * l_px * float(facing), -b_px * 0.06)])
 	c.draw_colored_polygon(jib, _col(C_SAIL_SHADE, a * 0.9))
+	# wave 10 §1: the jib carries the same 1.5 px sail contour
+	c.draw_polyline(PackedVector2Array([tip, fore_top, fore_base, tip]), _col(C_STROKE_SAIL, a), STROKE_SAIL_PX)
 	c.draw_polyline(PackedVector2Array([tip, fore_top, fore_base]), _col(C_RIG, a), 1.0)
 
 
@@ -2583,6 +2632,10 @@ func _draw_masts_local(c: Control, g: Dictionary, facing: int, a: float, side: S
 		c.draw_line(Vector2(bx + float(facing) * float(ms["light_px"]), by + b_px * 0.06),
 			top + Vector2(float(facing) * float(ms["light_px"]), 0.0),
 			_col(C_MAST.lightened(0.28), a * 0.85), float(ms["light_px"]))
+		# wave 10 §1: a 1 px dark contour down the lee edge of the mast
+		c.draw_line(Vector2(bx - float(facing) * 1.5, by + b_px * 0.06),
+			top + Vector2(-float(facing) * 1.5, 0.0),
+			_col(C_STROKE_MAST, a), STROKE_MAST_PX)
 		c.draw_line(top + Vector2(0, mast_h * 0.06), top + Vector2(0, -mast_h * 0.20),
 			_col(C_MAST.darkened(0.25), a), 2.0)
 		# fighting top: a small ellipse, lit on its sunward rim
@@ -2617,6 +2670,11 @@ func _draw_masts_local(c: Control, g: Dictionary, facing: int, a: float, side: S
 			var sp: PackedVector2Array = sail_fill_points(Vector2(bx, sy + 1.5),
 				yard_w * 0.94, sh, facing, billow, low)
 			c.draw_colored_polygon(sp, _col(sail_col, a))
+			# wave 10 §2: four curved seams following the belly of the cloth at
+			# alpha 0.25 — the sail reads as woven cloth, not a filled shape.
+			for k in range(SAIL_SEAMS):
+				c.draw_polyline(sail_seam_points(Vector2(bx, sy + 1.5), yard_w * 0.94, sh,
+					facing, billow, low, k), _col(C_SAIL_SEAM, a * SAIL_SEAM_ALPHA), 1.0)
 			# the belly, 18 % lighter: an ellipse set toward the sunward side
 			var hc: Color = ss["highlight_color"]
 			if not low:
@@ -2641,9 +2699,15 @@ func _draw_masts_local(c: Control, g: Dictionary, facing: int, a: float, side: S
 				Vector2(bx + yard_w * 0.45, sy + sh * 0.94),
 				Vector2(bx - yard_w * 0.45, sy + sh * 0.94)
 			]), Color(rc.r, rc.g, rc.b, a * 0.82))
-			var loop := sp.duplicate()
-			loop.append(sp[0])
-			c.draw_polyline(loop, _col(Color(0.45, 0.43, 0.38, 0.70), a), 1.0)
+			# wave 10 §1: 1.5 px sail contour along the same polygon the cloth
+			# was filled with, and §2 the 1 px bolt-rope around foot and leech.
+			var spath: PackedVector2Array = sail_stroke_path(Vector2(bx, sy + 1.5),
+				yard_w * 0.94, sh, facing, billow, low)
+			c.draw_polyline(spath, _col(C_STROKE_SAIL, a), STROKE_SAIL_PX)
+			var rope: Dictionary = sail_bolt_rope(Vector2(bx, sy + 1.5), yard_w * 0.94, sh,
+				facing, billow, low)
+			c.draw_polyline(rope["foot"], _col(C_BOLT_ROPE, a), BOLT_ROPE_PX)
+			c.draw_polyline(rope["leech"], _col(C_BOLT_ROPE, a), BOLT_ROPE_PX)
 			# 1 px light edge down the sunward edge of the cloth
 			var ec: Color = ss["edge_color"]
 			c.draw_line(Vector2(bx + yard_w * 0.47, sy + 1.5),
@@ -2664,36 +2728,44 @@ func _draw_masts_local(c: Control, g: Dictionary, facing: int, a: float, side: S
 ## Pennant for us, the black flag for them; both come down and a white pennant
 ## goes up when the side has struck.
 func _draw_colours(c: Control, pos: Vector2, side: String, struck: bool, a: float, facing: int) -> void:
-	var wave: float = sin(_clock * 3.2) * 2.4
-	var w: float = 17.0
-	var h: float = 11.0
+	# wave 10 §6: the pennant is not a static triangle — it ripples through
+	# three phases (dip, hop, curl) driven by the screen clock. The struck
+	# colours keep their white pennant and the enemy keeps her black flag.
 	var f: float = float(facing)
 	if struck:
-		c.draw_line(pos, pos + Vector2(0, h * 1.4), _col(C_MAST, a), 1.5)
+		var phs: int = pennant_phase()
+		var dips: float = float(PENNANT_DIPS[phs])
+		c.draw_line(pos, pos + Vector2(0, 11.0 * 1.4), _col(C_MAST, a), 1.5)
 		c.draw_colored_polygon(PackedVector2Array([
-			pos, pos + Vector2(w * 0.9 * f, h * 0.18 + wave * 0.3),
-			pos + Vector2(w * 0.55 * f, h * 0.55 + wave * 0.3)
+			pos, pos + Vector2(15.3 * f, 2.0 + dips * 0.4),
+			pos + Vector2(9.35 * f, 6.05 + dips * 0.5)
 		]), _col(Color(0.94, 0.94, 0.94), a))
 		c.draw_colored_polygon(PackedVector2Array([
-			pos + Vector2(0, h * 1.3), pos + Vector2(w * 0.7 * f, h * 1.45 + wave * 0.4),
-			pos + Vector2(w * 0.4 * f, h * 1.75 + wave * 0.4)
+			pos + Vector2(0, 14.3), pos + Vector2(11.9 * f, 15.95 + dips * 0.5),
+			pos + Vector2(6.8 * f, 19.25 + dips * 0.5)
 		]), _col(Color(0.85, 0.85, 0.82, 0.9), a * 0.85))
 		return
+	var pts: PackedVector2Array = pennant_points(pos, side, facing)
 	if side == "them":
-		c.draw_colored_polygon(PackedVector2Array([
-			pos, pos + Vector2(w * f, 1.0 + wave),
-			pos + Vector2(w * 0.86 * f, h + wave), pos + Vector2(0, h)
-		]), _col(Color(0.07, 0.07, 0.08), a))
+		c.draw_colored_polygon(pts, _col(Color(0.07, 0.07, 0.08), a))
+		var loop: PackedVector2Array = pts.duplicate()
+		loop.append(pts[0])
+		c.draw_polyline(loop, _col(C_STROKE_MAST, a), STROKE_MAST_PX)
+		var ph2: int = pennant_phase()
+		var w: float = 17.0
+		var h: float = 11.0
 		var sx: float = pos.x + w * 0.44 * f
-		c.draw_circle(Vector2(sx, pos.y + h * 0.45 + wave * 0.4), 2.2, _col(Color(0.94, 0.94, 0.90), a))
-		c.draw_line(Vector2(sx - 4.5, pos.y + h * 0.78), Vector2(sx + 4.5, pos.y + h * 0.16),
+		var sy: float = pos.y + 1.0 + float(PENNANT_DIPS[ph2])
+		c.draw_circle(Vector2(sx, sy + h * 0.45), 2.2, _col(Color(0.94, 0.94, 0.90), a))
+		c.draw_line(Vector2(sx - 4.5, sy + h * 0.78), Vector2(sx + 4.5, sy + h * 0.16),
 			_col(Color(0.94, 0.94, 0.90), a * 0.9), 1.2)
-		c.draw_line(Vector2(sx - 4.5, pos.y + h * 0.16), Vector2(sx + 4.5, pos.y + h * 0.78),
+		c.draw_line(Vector2(sx - 4.5, sy + h * 0.16), Vector2(sx + 4.5, sy + h * 0.78),
 			_col(Color(0.94, 0.94, 0.90), a * 0.9), 1.2)
 	else:
-		c.draw_colored_polygon(PackedVector2Array([
-			pos, pos + Vector2(w * f, h * 0.22 + wave), pos + Vector2(w * 0.55 * f, h * 0.62 + wave)
-		]), _col(C_GOLD, a))
+		c.draw_colored_polygon(pts, _col(C_GOLD, a))
+		var loop2: PackedVector2Array = pts.duplicate()
+		loop2.append(pts[0])
+		c.draw_polyline(loop2, _col(Color(0.36, 0.27, 0.10), a), STROKE_MAST_PX)
 
 
 func _draw_deck_crew(c: Control, g: Dictionary, facing: int, side: String, a: float) -> void:
@@ -3220,3 +3292,341 @@ func _draw_no_enemy(c: Control, sz: Vector2) -> void:
 	c.draw_string(_font_bold, Vector2(0, sz.y * 0.5 - 10.0), "NO ENEMY", HORIZONTAL_ALIGNMENT_CENTER, sz.x, 34, C_GOLD)
 	c.draw_string(_font, Vector2(0, sz.y * 0.5 + 26.0), "Close this panel and sail on.",
 		HORIZONTAL_ALIGNMENT_CENTER, sz.x, 16, C_MUTED)
+
+
+# ============================================================ wave 10 craft ====
+# Contour and line craft: the wave-9 screen filled every shape but drew none.
+# Every hull, sail, mast and top now carries its own stroke, the sails carry
+# seams and bolt-ropes, the hulls carry planking, the waterline is a crisp 2 px
+# line under a broken foam collar, the firing side's gunports open before the
+# flash, birds cross the sky and the pennant ripples in three phases.
+# state() publishes "strokes" (the frozen table) and "craft" (every number
+# below), so none of it needs a renderer to be checked.
+
+const STROKE_HULL_PX: float = 2.5
+const STROKE_SAIL_PX: float = 1.5
+const STROKE_MAST_PX: float = 1.0
+## Dark warm brown contour: lightness (max + min) / 2 = 0.115, inside 0.10..0.16.
+const C_STROKE_HULL := Color(0.16, 0.11, 0.07)
+## Shadowed canvas for the sail outline: a little darker than the cloth.
+const C_STROKE_SAIL := Color(0.40, 0.37, 0.31)
+const C_STROKE_MAST := Color(0.14, 0.10, 0.07)
+const C_SAIL_SEAM := Color(0.52, 0.49, 0.42)
+const C_BOLT_ROPE := Color(0.36, 0.33, 0.27)
+const C_PLANK_SEAM := Color(0.16, 0.12, 0.09)
+const C_WATERLINE := Color(0.06, 0.09, 0.12)
+const C_BIRD := Color(0.09, 0.11, 0.14)
+
+const SAIL_SEAMS: int = 4
+const SAIL_SEAM_ALPHA: float = 0.25
+const BOLT_ROPE_PX: float = 1.0
+const PLANK_SEAMS: int = 5
+const PLANK_SEAM_ALPHA: float = 0.18
+const WATERLINE_PX: float = 2.0
+const FOAM_COLLAR_PX: float = 4.0
+const FOAM_COLLAR_MIN: float = 3.0
+const FOAM_COLLAR_MAX: float = 5.0
+const GUNPORT_LID_PX: float = 1.0
+const GUNPORT_INTERIOR_PX: float = 2.0
+const PORT_OPEN_S: float = 0.4
+const PORT_GAP_FRAC: float = 0.44
+const BIRDS: int = 3
+const BIRD_SPEED: Array = [9.0, 11.0, 13.0]
+const BIRD_SPEED_MIN: float = 8.0
+const BIRD_SPEED_MAX: float = 14.0
+const BIRD_Y_FRAC: Array = [0.14, 0.21, 0.09]
+const BIRD_FLAP_HZ: float = 3.5
+const PENNANT_PHASES: int = 3
+const PENNANT_HZ: float = 3.2
+const PENNANT_DIPS: Array = [-1.8, 0.4, 2.0]
+const PENNANT_LENS: Array = [1.0, 0.94, 0.88]
+
+## The port-open timestamps, per side, in screen clock seconds. A side that
+## fires opens its ports for PORT_OPEN_S; -99.0 means never fired.
+var _ports_t: Dictionary = {"me": -99.0, "them": -99.0}
+
+
+## §1 — the stroke table, frozen: hull 2.5 px, sail 1.5 px, mast 1 px.
+func stroke_spec() -> Dictionary:
+	return {"hull": STROKE_HULL_PX, "sail": STROKE_SAIL_PX, "mast": STROKE_MAST_PX}
+
+
+func stroke_width(kind: String) -> float:
+	return float(stroke_spec().get(kind, 0.0))
+
+
+func hull_stroke_color() -> Color:
+	return C_STROKE_HULL
+
+
+func sail_stroke_color() -> Color:
+	return C_STROKE_SAIL
+
+
+func mast_stroke_color() -> Color:
+	return C_STROKE_MAST
+
+
+func color_lightness(col: Color) -> float:
+	return (maxf(col.r, maxf(col.g, col.b)) + minf(col.r, minf(col.g, col.b))) * 0.5
+
+
+## §1 — the hull contour is the hull polygon itself, not a bounding box: the
+## closed path is those points plus the first one again.
+func hull_outline(g: Dictionary) -> PackedVector2Array:
+	return hull_points(Vector2.ZERO, float(g["L"]), float(g["B"]), int(g["facing"]))
+
+
+func hull_stroke_path(g: Dictionary) -> PackedVector2Array:
+	var p: PackedVector2Array = hull_outline(g)
+	var out: PackedVector2Array = p.duplicate()
+	out.append(p[0])
+	return out
+
+
+## The sail contour follows the same polygon the cloth is filled with — the
+## scalloped outline when the canvas is gone, the belly polygon otherwise.
+func sail_outline(top: Vector2, width: float, height: float, facing: int,
+		billow: float, scallop: bool) -> PackedVector2Array:
+	return sail_fill_points(top, width, height, facing, billow, scallop)
+
+
+func sail_stroke_path(top: Vector2, width: float, height: float, facing: int,
+		billow: float, scallop: bool) -> PackedVector2Array:
+	var p: PackedVector2Array = sail_outline(top, width, height, facing, billow, scallop)
+	var out: PackedVector2Array = p.duplicate()
+	out.append(p[0])
+	return out
+
+
+## §2 — one seam of the cloth: a curved line from head to foot that bows toward
+## the belly by the same amount the sail itself bows.
+func sail_seam_points(top: Vector2, width: float, height: float, facing: int,
+		billow: float, scallop: bool, k: int) -> PackedVector2Array:
+	var f: float = float(facing)
+	var u: float = (float(k) + 1.0) / float(SAIL_SEAMS + 1)
+	var steps: int = 8
+	var pts := PackedVector2Array()
+	for i in range(steps + 1):
+		var v: float = float(i) / float(steps)
+		var depth: float = height * (0.96 + 0.14 * clampf(billow, 0.0, 1.0) * sin(PI * u))
+		if scallop:
+			depth = height * (0.86 + 0.10 * absf(sin(PI * u)))
+		var x: float = (u - 0.5) * width * f * (1.0 - 0.08 * v)
+		var bulge: float = width * 0.06 * clampf(billow, 0.0, 1.0) * sin(PI * v)
+		pts.append(Vector2(top.x + x + f * bulge, top.y + depth * v))
+	return pts
+
+
+func sail_seam_count() -> int:
+	return SAIL_SEAMS
+
+
+## The bolt-rope around the foot and the lee edge, taken from the same polygon
+## so the rope always lies on the cloth's edge.
+func sail_bolt_rope(top: Vector2, width: float, height: float, facing: int,
+		billow: float, scallop: bool) -> Dictionary:
+	var poly: PackedVector2Array = sail_outline(top, width, height, facing, billow, scallop)
+	var foot := PackedVector2Array()
+	for i in range(2, poly.size()):
+		foot.append(poly[i])
+	var lee_mid := Vector2(
+		(poly[0].x + poly[poly.size() - 1].x) * 0.5
+			+ float(facing) * width * 0.05 * clampf(billow, 0.0, 1.0),
+		(poly[0].y + poly[poly.size() - 1].y) * 0.5)
+	var leech := PackedVector2Array([poly[0], lee_mid, poly[poly.size() - 1]])
+	return {"foot": foot, "leech": leech}
+
+
+## §3 — hull planking: five horizontal seams following the sheer curve, spaced
+## so the gaps shrink toward the keel (fractions of the local depth).
+func plank_fractions(n: int = PLANK_SEAMS) -> Array:
+	var out: Array = []
+	for i in range(n):
+		var u: float = float(i + 1) / float(n + 1)
+		out.append(pow(u, 0.7))
+	return out
+
+
+func plank_count() -> int:
+	return PLANK_SEAMS
+
+
+func hull_plank_lines(l_px: float, b_px: float, facing: int, n: int = PLANK_SEAMS) -> Array:
+	var fr: Array = plank_fractions(n)
+	var f: float = float(facing)
+	var out: Array = []
+	for fi in fr:
+		var frac: float = float(fi)
+		var pts := PackedVector2Array()
+		var steps: int = 6
+		for i in range(steps + 1):
+			var t: float = float(i) / float(steps)
+			var x: float = lerpf(-0.42, 0.46, t) * l_px * f
+			var sh: float = _sheer(t, b_px)
+			var kl: float = _keel(t, b_px)
+			pts.append(Vector2(x, sh + (kl - sh) * frac + sin(PI * t) * b_px * 0.015))
+		out.append(pts)
+	return out
+
+
+## §4 — the crisp waterline: seven points straddling the hull's own waterline.
+func waterline_path(l_px: float, b_px: float, facing: int) -> PackedVector2Array:
+	var f: float = float(facing)
+	var wl := PackedVector2Array()
+	for i in range(7):
+		var t: float = float(i) / 6.0
+		wl.append(Vector2(lerpf(-0.42, 0.47, t) * l_px * f, b_px * 0.14 + sin(PI * t) * b_px * 0.02))
+	return wl
+
+
+func waterline_spec(side: String, g: Dictionary) -> Dictionary:
+	return {
+		"side": side,
+		"px": WATERLINE_PX,
+		"color": C_WATERLINE,
+		"points": waterline_path(float(g["L"]), float(g["B"]), int(g["facing"]))
+	}
+
+
+## §4 — the foam collar: 3..5 px thick, three broken runs with a wobbly top
+## edge instead of one straight bar.
+func foam_collar_thickness(side: String) -> float:
+	return clampf(FOAM_COLLAR_PX * _foam_scale(side), FOAM_COLLAR_MIN, FOAM_COLLAR_MAX)
+
+
+func foam_collar_segments(side: String, g: Dictionary) -> Array:
+	var wl: Vector2 = g["waterline"]
+	var l: float = float(g["L"])
+	var b: float = float(g["B"])
+	var s: float = _foam_scale(side)
+	var thick: float = foam_collar_thickness(side)
+	var y0: float = wl.y + b * 0.21
+	var x0: float = wl.x - 0.46 * l
+	var x1: float = wl.x + 0.48 * l
+	var span: float = x1 - x0
+	var out: Array = []
+	for k in range(3):
+		var a: float = x0 + span * (float(k) * 0.34 + 0.02)
+		var bb: float = x0 + span * (float(k) * 0.34 + 0.30)
+		var pts := PackedVector2Array()
+		for i in range(9):
+			var u: float = float(i) / 8.0
+			var x: float = lerpf(a, bb, u)
+			var bump: float = _jit(k * 17 + i, 91) * 1.7 + sin(u * PI * 2.0 + float(k)) * 0.9 * s
+			pts.append(Vector2(x, y0 - 1.5 + bump))
+		out.append({"points": pts, "thickness": thick})
+	return out
+
+
+## §5 — the gunports of the firing side open for PORT_OPEN_S. The lid line is
+## drawn in two pieces with a gap while the port is open.
+func port_window_open(side: String, t: float = -1.0) -> bool:
+	var now: float = _clock if t < 0.0 else t
+	var since: float = now - float(_ports_t.get(side, -99.0))
+	return since >= 0.0 and since < PORT_OPEN_S
+
+
+func ports_open(side: String) -> bool:
+	return port_window_open(side)
+
+
+func gunport_lid_segments(port: float, open: bool) -> Array:
+	var half: float = port * 0.5
+	if not open:
+		return [[Vector2(-half, -half), Vector2(half, -half)]]
+	var gap: float = port * PORT_GAP_FRAC
+	var inner: float = half - gap * 0.5
+	return [
+		[Vector2(-half, -half), Vector2(-inner, -half)],
+		[Vector2(inner, -half), Vector2(half, -half)]
+	]
+
+
+func gunport_spec() -> Dictionary:
+	return {
+		"lid_px": GUNPORT_LID_PX,
+		"interior_px": GUNPORT_INTERIOR_PX,
+		"open_s": PORT_OPEN_S,
+		"gap_frac": PORT_GAP_FRAC
+	}
+
+
+## §6 — birds: BIRDS small silhouettes drifting across the sky at 8..14 px/s,
+## a pure function of the screen size and t (deterministic, wraps at the edge).
+func bird_state(i: int, sz: Vector2, t: float = -1.0) -> Dictionary:
+	var now: float = _clock if t < 0.0 else t
+	var idx: int = posmod(i, BIRDS)
+	var spd: float = float(BIRD_SPEED[idx])
+	var span: float = sz.x + 40.0
+	var x: float = fposmod(sz.x * (0.10 + 0.33 * float(idx)) + spd * now, span) - 20.0
+	var y: float = sz.y * float(BIRD_Y_FRAC[idx]) + sin(now * 0.9 + float(idx) * 1.7) * 4.0
+	return {
+		"index": idx, "x": x, "y": y, "speed": spd,
+		"flap": sin(now * BIRD_FLAP_HZ * TAU + float(idx))
+	}
+
+
+func birds(sz: Vector2, t: float = -1.0) -> Array:
+	var out: Array = []
+	for i in range(BIRDS):
+		out.append(bird_state(i, sz, t))
+	return out
+
+
+## §6 — the pennant ripples in three phases: the fly edge dips, hops and curls
+## as the clock runs, so it is never a static triangle.
+func pennant_phases() -> int:
+	return PENNANT_PHASES
+
+
+func pennant_phase(t: float = -1.0) -> int:
+	var now: float = _clock if t < 0.0 else t
+	return posmod(int(floor(now * PENNANT_HZ)), PENNANT_PHASES)
+
+
+func pennant_points(pos: Vector2, side: String, facing: int, t: float = -1.0) -> PackedVector2Array:
+	var ph: int = pennant_phase(t)
+	var f: float = float(facing)
+	var dip: float = float(PENNANT_DIPS[ph])
+	var next_dip: float = float(PENNANT_DIPS[(ph + 1) % PENNANT_PHASES])
+	if side == "them":
+		var w: float = 17.0
+		var h: float = 11.0
+		return PackedVector2Array([
+			pos,
+			pos + Vector2(w * f, 1.0 + dip),
+			pos + Vector2(w * 0.86 * f, h + dip * 1.4),
+			pos + Vector2(0.0, h)
+		])
+	var w2: float = 17.0
+	var h2: float = 11.0
+	return PackedVector2Array([
+		pos,
+		pos + Vector2(w2 * float(PENNANT_LENS[ph]) * f, h2 * 0.22 + dip),
+		pos + Vector2(w2 * 0.55 * f, h2 * 0.62 + next_dip)
+	])
+
+
+## Every wave-10 number in one block, published as state()["craft"].
+func craft_spec() -> Dictionary:
+	return {
+		"sail_seams": SAIL_SEAMS,
+		"sail_seam_alpha": SAIL_SEAM_ALPHA,
+		"bolt_rope_px": BOLT_ROPE_PX,
+		"plank_seams": PLANK_SEAMS,
+		"plank_alpha": PLANK_SEAM_ALPHA,
+		"waterline_px": WATERLINE_PX,
+		"foam_px": FOAM_COLLAR_PX,
+		"foam_min_px": FOAM_COLLAR_MIN,
+		"foam_max_px": FOAM_COLLAR_MAX,
+		"port_open_s": PORT_OPEN_S,
+		"port_lid_px": GUNPORT_LID_PX,
+		"port_interior_px": GUNPORT_INTERIOR_PX,
+		"birds": BIRDS,
+		"bird_speed_min": BIRD_SPEED_MIN,
+		"bird_speed_max": BIRD_SPEED_MAX,
+		"pennant_phases": PENNANT_PHASES,
+		"hull_stroke": C_STROKE_HULL,
+		"hull_stroke_lightness": color_lightness(C_STROKE_HULL)
+	}
