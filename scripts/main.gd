@@ -1907,6 +1907,11 @@ func _setup_whaling() -> void:
 	_whale_body_mat.vertex_color_use_as_albedo = true
 	_whale_body_mat.albedo_color = Color(0.42, 0.46, 0.52)  # blue-grey tint, kills the tan wash
 	_whale_body_mat.roughness = 0.88
+	# the scene sun is golden hour (1.0/0.74/0.46): on a dark cool albedo its warm light reads
+	# brown on the back. A small cool emission keeps the dorsal band blue at every angle.
+	_whale_body_mat.emission_enabled = true
+	_whale_body_mat.emission = Color(0.06, 0.09, 0.13)
+	_whale_body_mat.emission_energy_multiplier = 1.0
 	_whale_body_mat.metallic = 0.0
 	_iron_mat = StandardMaterial3D.new()
 	_iron_mat.vertex_color_use_as_albedo = true
