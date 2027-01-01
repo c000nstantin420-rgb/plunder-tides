@@ -64,15 +64,53 @@ const WHITECAP_SLOPE_RAMP: float = 0.11
 ## without moving the threshold: the constant still means "foam can start here".
 const WHITECAP_GATE_POWER: float = 2.5
 
-## Crest streaks (ocean.crest_streak, mirrored in water.gdshader). A crest line
-## only exists above this fraction of the tallest swell crest — the top 30 % of a
-## crest, so the line sits on the crest and never in the trough — and runs along
-## the dominant swell direction (WAVES[0].dir), crossed by a CREST_STREAK_PERIOD
-## metre ridge and broken up along its length so it never reads as ruled paper.
-const CREST_STREAK_REL: float = 0.70
-const CREST_STREAK_PERIOD: float = 5.2
-const CREST_STREAK_SHARP: float = 0.64
-const CREST_STREAK_SALT: float = 13.7
+## Crest foam (ocean.crest_foam, mirrored in water.gdshader). Wave 11 killed the
+## old crest *streak*: a ridge that ran the whole length of a crest along the
+## swell direction, drawn wherever the 62 m phase was above 0.70, independent of
+## the actual crest shape. On a 420 m sheet that read as long straight white
+## scratches across the sea ("diese langen weißen Linien … sind Scheiße").
+##
+## What replaces it is foam that only exists where the surface is steep enough to
+## break (the same WHITECAP_SLOPE gate the whitecaps use), inside the top 22 % of
+## the dominant crest, in a narrow ribbon along the crest apex, and broken along
+## the *local* crest tangent into 2..7 m segments with 1..3 m gaps. No segment can
+## be longer than CREST_FOAM_SEG_MAX (7 m), which is under the 9 m on-screen limit
+## at the 120 m gameplay camera, and the alpha stays in 0.20..0.45, so the crest
+## reads as broken white water on the crest instead of a ruled line.
+const CREST_FOAM_REL: float = 0.78        # top 22 % of the crest height range
+const CREST_FOAM_REL_SOFT: float = 0.05   # feather of the height gate
+## The ribbon sits on the crest apex: |cos(phase)| < CREST_FOAM_RIDGE (0.34 is
+## 6.9 m across the crest, sin >= 0.94, i.e. strictly inside the top 22 % band),
+## full strength inside CREST_FOAM_RIDGE_IN (5.2 m across).
+const CREST_FOAM_RIDGE: float = 0.34
+const CREST_FOAM_RIDGE_IN: float = 0.26
+## One layout cell along the crest tangent is 13 m: two segments of 2..7 m and
+## two gaps of 1..3 m (see crest_foam_layout), so every gap is 1..3 m and no
+## segment is longer than 7 m.
+const CREST_FOAM_CELL: float = 13.0
+const CREST_FOAM_SEG_MIN: float = 2.0
+const CREST_FOAM_SEG_MAX: float = 7.0
+const CREST_FOAM_GAP_MIN: float = 1.0
+const CREST_FOAM_GAP_MAX: float = 3.0
+## Soft ends: a segment feathers over this many metres at each tip.
+const CREST_FOAM_FEATHER: float = 0.45
+## Alpha of the foam segments (contract: 0.20..0.45), from mask 0 to mask 1.
+const CREST_FOAM_ALPHA_LO: float = 0.20
+const CREST_FOAM_ALPHA_HI: float = 0.45
+## Slow drift of the segment pattern along the tangent (metres per second).
+const CREST_FOAM_DRIFT: float = 0.35
+const CREST_FOAM_SALT: float = 27.3
+## Break-up of the crest sets: a ~22 m value-noise patch so whole crests carry
+## foam and their neighbours stay clean, instead of every crest carrying some.
+const CREST_FOAM_PATCH: float = 0.045
+## Noise window of the crest-set patch: 1 above PATCH_HI, 0 below PATCH_LO.
+const CREST_FOAM_PATCH_LO: float = 0.18
+const CREST_FOAM_PATCH_HI: float = 0.50
+## Slope gate ramp above WHITECAP_SLOPE: foam needs slope > WHITECAP_SLOPE.
+const CREST_FOAM_SLOPE_RAMP: float = 0.05
+## Longest a foam segment may ever appear on screen at the gameplay camera, in
+## metres (contract). CREST_FOAM_SEG_MAX is the hard bound.
+const CREST_FOAM_MAX_SCREEN: float = 9.0
 
 ## Large-scale phase warp. Four phase-locked Gerstner components put a crest line
 ## every 62 m in a perfectly regular rhythm across the whole sheet — from chart
@@ -579,12 +617,13 @@ static func crest(pos: Vector2, t: float, wind: float, dir: Vector2 = DEFAULT_DI
 
 ## Relative height of the dominant swell crest at a point: 1 on the crest of the
 ## 62 m component, 0 at sea level, -1 in its trough — the same warped phase the
-## surface itself uses, so a streak sits exactly on the visible crest. Normalising
-## by the summed surface instead (height / AMP_SUM) puts the "top 30 % of a crest"
+## surface itself uses, so crest foam sits exactly on the visible crest. Normalising
+## by the summed surface instead (height / AMP_SUM) puts a "top of a crest" gate
 ## above every crest the field actually makes: the four octaves with their swell
 ## groups almost never peak together, so the summed surface tops out near 0.8 of
-## AMP_SUM and a 0.70 gate on it would never open. sin(phase) > 0.70 is exactly
-## the top 30 % of the dominant crest's height range.
+## AMP_SUM and a 0.78 gate on it would never open. sin(phase) > 0.78 is exactly
+## the top 22 % of the dominant crest's height range (phase within 0.9 rad of the
+## apex, 13.4 m of the 62 m wavelength).
 static func crest_rel(pos: Vector2, t: float, wind: float, dir: Vector2 = DEFAULT_DIR) -> float:
 	var w: Dictionary = WAVES[0]
 	var p: Vector2 = _safe_pos(pos)
@@ -593,30 +632,118 @@ static func crest_rel(pos: Vector2, t: float, wind: float, dir: Vector2 = DEFAUL
 	return sin(k * (d.dot(p + warp(p))) - sqrt(GRAV * k) * _safe_time(t))
 
 
-## Crest streaks: a short white line along the dominant swell direction on the
-## top 30 % of a crest. It is what makes the swell read *between* whitecaps — the
-## slope gate only fires on the steepest faces, so without a crest line a
-## moderate sea is a flat sheet with occasional specks. Pure function of
-## (pos, t, wind): the same point at the same clock gives the same value, there is
-## no per-frame randomness and nothing is stored. Mirrored in water.gdshader.
-static func crest_streak(pos: Vector2, t: float, wind: float, dir: Vector2 = DEFAULT_DIR) -> float:
+## Local crest tangent: the direction a crest line runs at `pos`, i.e. the unit
+## vector perpendicular to the gradient of the dominant swell phase, with the
+## phase warp's Jacobian folded in (the same grad the analytic normal uses), so
+## the foam segments follow the wave's own tangent where the warp bends it instead
+## of a fixed ruler direction.
+static func crest_tangent(pos: Vector2) -> Vector2:
+	var d: Vector2 = WAVES[0]["dir"]
+	var p: Vector2 = _safe_pos(pos)
+	var jac: PackedVector2Array = warp_jacobian(p)
+	var g := Vector2(d.x + d.dot(jac[0]), d.y + d.dot(jac[1]))
+	if g.length_squared() < 1.0e-12:
+		return Vector2(-d.y, d.x)
+	var gn: Vector2 = g.normalized()
+	return Vector2(-gn.y, gn.x)
+
+
+## The 1D break-up of the crest foam along the crest tangent: `s` is metres along
+## the tangent, the result is 0..1 (0 in a gap, 1 in the middle of a segment).
+## One 13 m cell carries two segments and two gaps:
+##   [segment len1][gap g1][segment len2][gap g2] with len1 + len2 + g1 + g2 = 13
+## g1, g2 are hashed into 1..3 m, the two lengths are hashed inside 2..7 m and
+## sum to 13 - g1 - g2 (7..11 m). Because a cell starts with a segment and ends
+## with a gap, neighbouring cells never merge: every gap is 1..3 m, every segment
+## 2..7 m. Pure function of s, no state, mirrored in water.gdshader.
+static func crest_foam_layout(s: float) -> float:
+	if not is_finite(s):
+		return 0.0
+	var c: float = s / CREST_FOAM_CELL
+	var i: float = floor(c)
+	var x: float = (c - i) * CREST_FOAM_CELL
+	var h1: float = hash21(Vector2(i, CREST_FOAM_SALT))
+	var h2: float = hash21(Vector2(i + 0.37, CREST_FOAM_SALT + 1.7))
+	var h3: float = hash21(Vector2(i - 0.71, CREST_FOAM_SALT + 3.1))
+	var g1: float = CREST_FOAM_GAP_MIN + (CREST_FOAM_GAP_MAX - CREST_FOAM_GAP_MIN) * h1
+	var g2: float = CREST_FOAM_GAP_MIN + (CREST_FOAM_GAP_MAX - CREST_FOAM_GAP_MIN) * h2
+	var sumlen: float = CREST_FOAM_CELL - g1 - g2
+	var lo: float = maxf(CREST_FOAM_SEG_MIN, sumlen - CREST_FOAM_SEG_MAX)
+	var hi: float = minf(CREST_FOAM_SEG_MAX, sumlen - CREST_FOAM_SEG_MIN)
+	var len1: float = lo + (hi - lo) * h3
+	var len2: float = sumlen - len1
+	var d: float
+	if x <= len1:
+		d = minf(x, len1 - x)
+	elif x >= len1 + g1:
+		var end: float = len1 + g1 + len2
+		d = minf(x - (len1 + g1), end - x)
+	else:
+		return 0.0
+	if d <= 0.0:
+		return 0.0
+	return smoothstep(0.0, CREST_FOAM_FEATHER, d)
+
+
+## Crest foam: broken white water on the crest top, 0..1 mask. Four conditions
+## must hold together, so no foam can appear where the sea is flat or off a crest:
+##   1. the surface is steep enough to break: slope > WHITECAP_SLOPE (the same
+##      gate the whitecaps use, on the same per-pixel slope);
+##   2. the dominant swell is inside the top 22 % of its crest height range
+##      (crest_rel > CREST_FOAM_REL), and the ribbon hugs the apex
+##      (|cos(phase)| < CREST_FOAM_RIDGE, which is strictly inside that band);
+##   3. a segment of crest_foam_layout() covers this point along the local crest
+##      tangent;
+##   4. the crest-set patch noise is favourable, so whole crests carry foam and
+##      their neighbours stay clean.
+## Pure function of (pos, t, wind): deterministic, no per-frame randomness.
+## Mirrored in water.gdshader.
+static func crest_foam(pos: Vector2, t: float, wind: float, dir: Vector2 = DEFAULT_DIR) -> float:
 	var p: Vector2 = _safe_pos(pos)
 	var tt: float = _safe_time(t)
 	var rel: float = crest_rel(p, tt, wind, dir)
-	if rel < CREST_STREAK_REL:
+	if rel < CREST_FOAM_REL:
 		return 0.0
-	var d: Vector2 = WAVES[0]["dir"]
-	var n: Vector2 = Vector2(-d.y, d.x)
-	var across: float = p.dot(n)
-	var along: float = p.dot(d)
-	# the line itself: a cosine ridge across the crest, THIN enough to be a line
-	var ridge: float = 0.5 + 0.5 * cos(TAU_F * across / CREST_STREAK_PERIOD)
-	var core: float = smoothstep(1.0 - CREST_STREAK_SHARP, 1.0, ridge)
-	# fade in over the top 30 % of the crest, break along it so it is not a rule
-	var top: float = smoothstep(CREST_STREAK_REL, CREST_STREAK_REL + 0.18, rel)
-	var brk: float = noise2(Vector2(along * 0.09, across * 0.42) + Vector2(tt * 0.06, CREST_STREAK_SALT))
+	var sl: float = slope(p, tt, wind, dir)
+	if sl <= WHITECAP_SLOPE:
+		return 0.0
+	var sgate: float = smoothstep(WHITECAP_SLOPE, WHITECAP_SLOPE + CREST_FOAM_SLOPE_RAMP, sl)
+	# |cos(phase)| from sin(phase): the apex ribbon
+	var cs: float = sqrt(maxf(0.0, 1.0 - rel * rel))
+	var ridge: float = 1.0 - smoothstep(CREST_FOAM_RIDGE_IN, CREST_FOAM_RIDGE, cs)
+	if ridge <= 0.0:
+		return 0.0
+	var tang: Vector2 = crest_tangent(p)
+	var across_dir := Vector2(tang.y, -tang.x)
+	var s: float = p.dot(tang) + tt * CREST_FOAM_DRIFT
+	var seg: float = crest_foam_layout(s)
+	if seg <= 0.0:
+		return 0.0
+	var across: float = p.dot(across_dir)
+	var patch: float = smoothstep(CREST_FOAM_PATCH_LO, CREST_FOAM_PATCH_HI,
+			noise2(Vector2(s * CREST_FOAM_PATCH, across * CREST_FOAM_PATCH * 1.3)
+			+ Vector2(tt * 0.021, CREST_FOAM_SALT)))
+	if patch <= 0.0:
+		return 0.0
+	var top: float = smoothstep(CREST_FOAM_REL, CREST_FOAM_REL + CREST_FOAM_REL_SOFT, rel)
 	var wind_gain: float = 0.55 + 0.45 * smoothstep(2.0, 12.0, wind_value(wind))
-	return clampf(top * core * (0.35 + 0.65 * smoothstep(0.35, 0.72, brk)) * wind_gain, 0.0, 1.0)
+	return clampf(top * ridge * sgate * seg * patch * wind_gain, 0.0, 1.0)
+
+
+## Alpha of the crest foam segments for a mask in 0..1: exactly 0 where there is no
+## segment, otherwise CREST_FOAM_ALPHA_LO..CREST_FOAM_ALPHA_HI (0.20..0.45). The
+## shader uses the same pair as its `crest_foam_alpha`.
+static func crest_foam_alpha(mask: float) -> float:
+	if not is_finite(mask) or mask <= 0.0:
+		return 0.0
+	return CREST_FOAM_ALPHA_LO + (CREST_FOAM_ALPHA_HI - CREST_FOAM_ALPHA_LO) * clampf(mask, 0.0, 1.0)
+
+
+## On-screen length of the longest possible crest-foam segment in pixels at the
+## gameplay camera: CREST_FOAM_SEG_MAX metres at px_per_metre(). 7 m is 67.8 px at
+## 120 m / 38 deg / 800 px and stays under the 9 m (87 px) the contract allows.
+static func crest_foam_max_px(dist: float = GAMEPLAY_CAM_DIST) -> float:
+	return CREST_FOAM_SEG_MAX * px_per_metre(dist, GAMEPLAY_CAM_FOV, GAMEPLAY_CAM_HEIGHT)
 
 
 ## Foam alpha for a mask value: the remap that turns the soft mask into a patch
@@ -680,6 +807,46 @@ static func coverage(wind: float, t: float = COVERAGE_CLOCK) -> float:
 ## pins the bands to.
 static func coverage_mean(wind: float) -> float:
 	return 0.5 * (coverage(wind, COVERAGE_CLOCK) + coverage(wind, COVERAGE_CLOCK_B))
+
+
+## All the foam the frame draws at a point, as a mask: the whitecap mask or the
+## crest-foam mask, whichever is stronger. This is what the contract's 2..12 %
+## band at wind 13..16 is measured on — the whitecap term alone is asserted in
+## 2..6 / 6..12 (see coverage()), so the broken crest foam has to fit inside the
+## remaining headroom instead of pushing the sea over 12 %.
+static func foam_mask_at(pos: Vector2, t: float, wind: float, dir: Vector2 = DEFAULT_DIR) -> float:
+	return maxf(whitecap(pos, t, wind, dir), crest_foam(pos, t, wind, dir))
+
+
+## Sampled total foam coverage in per cent (whitecap OR crest foam above
+## COVERAGE_THRESHOLD), on the same low-discrepancy point set as coverage(), so it
+## cannot phase-lock to the swell lattice.
+static func coverage_total(wind: float, t: float = COVERAGE_CLOCK) -> float:
+	var n: int = COVERAGE_SAMPLES
+	var hits: int = 0
+	var tt: float = _safe_time(t)
+	for i in n:
+		var fx: float = fposmod(0.5 + float(i) * COVERAGE_ALPHA_X, 1.0)
+		var fz: float = fposmod(0.5 + float(i) * COVERAGE_ALPHA_Z, 1.0)
+		var p := Vector2((fx - 0.5) * COVERAGE_SPAN, (fz - 0.5) * COVERAGE_SPAN)
+		if foam_mask_at(p, tt, wind) > COVERAGE_THRESHOLD:
+			hits += 1
+	return 100.0 * float(hits) / float(n)
+
+
+## Crest-foam-only coverage in per cent (the share of the sea the broken segments
+## cover), same sampler.
+static func coverage_crest_foam(wind: float, t: float = COVERAGE_CLOCK) -> float:
+	var n: int = COVERAGE_SAMPLES
+	var hits: int = 0
+	var tt: float = _safe_time(t)
+	for i in n:
+		var fx: float = fposmod(0.5 + float(i) * COVERAGE_ALPHA_X, 1.0)
+		var fz: float = fposmod(0.5 + float(i) * COVERAGE_ALPHA_Z, 1.0)
+		var p := Vector2((fx - 0.5) * COVERAGE_SPAN, (fz - 0.5) * COVERAGE_SPAN)
+		if crest_foam(p, tt, wind) > COVERAGE_THRESHOLD:
+			hits += 1
+	return 100.0 * float(hits) / float(n)
 
 
 ## Pixels per metre at a camera: the vertical extent of the frame at `dist`

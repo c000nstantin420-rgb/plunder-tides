@@ -9,8 +9,12 @@ signal dialog_closed
 signal course_nudge(delta_deg)
 signal course_autopilot(on)
 signal course_set_course
+## Emitted when the help/pause control asks for the tutorial. The overlay itself is built
+## here, so the HUD opens it on its own too — the signal is for `main` to pause the sim.
+signal onboarding_requested
 
 const PortraitGen = preload("res://scripts/ui/portrait_gen.gd")
+const Onboarding = preload("res://scripts/ui/onboarding.gd")
 ## HUD + touch controls. Reads the live game state from `main`, draws panels with canvas
 ## primitives (no textures, so it stays crisp at any tablet resolution).
 
@@ -41,6 +45,7 @@ var _dlg_extra: Array = []
 var _dlg_rect: Rect2 = Rect2()
 var _course_on: bool = false          # last autopilot state seen, drives the AUTO label
 var _helm_panel: Rect2 = Rect2()      # where the wind + helm panel sits this frame
+var onboarding = null                 # the 6-step tutorial overlay (wave 11)
 
 func _ready() -> void:
 	layer = 10
@@ -58,6 +63,12 @@ func _ready() -> void:
 	root_ctl.resized.connect(func(): root_ctl.queue_redraw())
 	_make_joystick()
 	_make_buttons()
+	# Wave 11: the tutorial overlay lives under the HUD so the help control can always
+	# reach it and a new save is taught without anyone else having to remember the call.
+	onboarding = Onboarding.new()
+	onboarding.main = main
+	add_child(onboarding)
+	_auto_onboarding()
 
 func _process(_delta: float) -> void:
 	if root_ctl != null:
@@ -272,6 +283,35 @@ func _make_buttons() -> void:
 			main.on_dock_pressed())
 	var b_zoom_in := _mk_btn("+", -70, -370, -22, -322)
 	var b_zoom_out := _mk_btn("-", -70, -322, -22, -274)
+	# Wave 11: the pause/help control. There is no ESC on a tablet, so the tutorial has to
+	# be reachable with a finger — 56 px in the free corner under the top bar.
+	var b_help := Button.new()
+	b_help.text = "?"
+	b_help.name = "HelpBtn"
+	b_help.anchor_left = 0.0
+	b_help.anchor_top = 0.0
+	b_help.anchor_right = 0.0
+	b_help.anchor_bottom = 0.0
+	b_help.offset_left = 16.0
+	b_help.offset_top = 62.0
+	b_help.offset_right = 72.0
+	b_help.offset_bottom = 118.0
+	b_help.focus_mode = Control.FOCUS_NONE
+	var hsb := StyleBoxFlat.new()
+	hsb.bg_color = Color(0.06, 0.13, 0.17, 0.9)
+	hsb.border_color = C_GOLD
+	hsb.set_border_width_all(2)
+	hsb.set_corner_radius_all(28)
+	var hsbh := hsb.duplicate()
+	hsbh.bg_color = Color(0.30, 0.22, 0.08, 0.98)
+	b_help.add_theme_stylebox_override("normal", hsb)
+	b_help.add_theme_stylebox_override("hover", hsbh)
+	b_help.add_theme_stylebox_override("pressed", hsbh)
+	b_help.add_theme_color_override("font_color", C_GOLD)
+	b_help.add_theme_font_size_override("font_size", 26)
+	b_help.tooltip_text = "How to play"
+	b_help.pressed.connect(_on_help_pressed)
+	add_child(b_help)
 	b_port.button_down.connect(func(): fire_flags["port"] = true)
 	b_port.button_up.connect(func(): fire_flags["port"] = false)
 	b_stbd.button_down.connect(func(): fire_flags["stbd"] = true)
@@ -297,9 +337,42 @@ func _make_buttons() -> void:
 	b_set.pressed.connect(func(): _course_act("set"))
 	_touch_btns = {"port": b_port, "stbd": b_stbd, "board": b_board, "pump": b_pump,
 		"dock": b_dock, "crew": b_crew, "chart": b_chart, "dig": b_dig, "helm": b_helm,
-		"zoom_in": b_zoom_in, "zoom_out": b_zoom_out,
+		"zoom_in": b_zoom_in, "zoom_out": b_zoom_out, "help": b_help,
 		"course_left5": b_cl5, "course_left1": b_cl1, "course_right1": b_cr1,
 		"course_right5": b_cr5, "auto": b_auto, "set_course": b_set}
+
+# --------------------------------------------------------------- onboarding trigger
+
+## One shot, a beat after the scene settles: a brand-new save gets the six steps without
+## anyone else having to remember the call. A save that already carries `onboarded` is
+## left alone, and a dialog on screen (a first-launch card, say) wins. `main` can still
+## call show_onboarding_if_needed() explicitly after a load.
+func _auto_onboarding() -> void:
+	await get_tree().create_timer(0.75).timeout
+	if not is_inside_tree() or not dialog.is_empty():
+		return
+	show_onboarding_if_needed()
+
+## The pause/help control re-opens the tutorial from any point in a save.
+func _on_help_pressed() -> void:
+	onboarding_requested.emit()
+	if onboarding != null and is_instance_valid(onboarding):
+		onboarding.open()
+
+## Called by `main` once per session, after a new game or a load: opens the six steps for
+## a save that has never seen them. Returns true when the overlay opened.
+func show_onboarding_if_needed() -> bool:
+	if onboarding == null or not is_instance_valid(onboarding):
+		return false
+	return bool(onboarding.show_if_needed())
+
+func onboarding_open() -> bool:
+	return onboarding != null and is_instance_valid(onboarding) and bool(onboarding.is_open())
+
+func onboarding_state() -> Dictionary:
+	if onboarding == null or not is_instance_valid(onboarding):
+		return {}
+	return onboarding.state()
 
 ## Touch rectangle of every live HUD control in viewport (canvas) coordinates, plus the
 ## joystick and any dialog option buttons, for the web test bridge. Buttons that are

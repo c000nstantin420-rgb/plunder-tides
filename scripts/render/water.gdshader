@@ -68,10 +68,39 @@ const float FOAM_ALPHA_LO = 0.14;   // ocean.FOAM_ALPHA_LO
 const float FOAM_ALPHA_HI = 0.52;   // ocean.FOAM_ALPHA_HI
 const float FOAM_EMIT = 0.90;       // ocean.FOAM_EMIT — foam lights itself
 const float FOAM_SPEC_KILL = 0.85;  // ocean.FOAM_SPEC_KILL — foam is not a mirror
-const float CREST_STREAK_REL = 0.70;    // ocean.CREST_STREAK_REL (top 30 % of a crest)
-const float CREST_STREAK_PERIOD = 5.2;  // ocean.CREST_STREAK_PERIOD, metres across
-const float CREST_STREAK_SHARP = 0.64;  // ocean.CREST_STREAK_SHARP
-const float CREST_STREAK_SALT = 13.7;   // ocean.CREST_STREAK_SALT
+// ocean.gd: crest_foam() — broken white water on the crest top. Wave 11 replaced
+// the old long crest *streak* (a ridge drawn along the whole crest) with foam
+// that only exists where the surface breaks AND inside the top 22 % of a crest,
+// cut into 2..7 m segments with 1..3 m gaps along the local crest tangent:
+//
+//   CREST_FOAM_REL      0.78   crest_rel gate (top 22 % of the crest)
+//   CREST_FOAM_RIDGE    0.34   |cos(phase)| at the ribbon edge (6.9 m across)
+//   CREST_FOAM_RIDGE_IN 0.26   full strength inside (5.2 m across)
+//   CREST_FOAM_CELL     13.0   metres per layout cell (2 segments, 2 gaps)
+//   CREST_FOAM_SEG_MIN/MAX  2.0 / 7.0
+//   CREST_FOAM_GAP_MIN/MAX  1.0 / 3.0
+//   CREST_FOAM_FEATHER  0.45   soft tips, metres
+//   CREST_FOAM_ALPHA_LO/HI  0.20 / 0.45
+//   CREST_FOAM_MAX_SCREEN   9.0   metres (SEG_MAX is the hard bound)
+const float CREST_FOAM_REL = 0.78;       // ocean.CREST_FOAM_REL
+const float CREST_FOAM_REL_SOFT = 0.05;  // ocean.CREST_FOAM_REL_SOFT
+const float CREST_FOAM_RIDGE = 0.34;     // ocean.CREST_FOAM_RIDGE
+const float CREST_FOAM_RIDGE_IN = 0.26;  // ocean.CREST_FOAM_RIDGE_IN
+const float CREST_FOAM_CELL = 13.0;      // ocean.CREST_FOAM_CELL
+const float CREST_FOAM_SEG_MIN = 2.0;    // ocean.CREST_FOAM_SEG_MIN
+const float CREST_FOAM_SEG_MAX = 7.0;    // ocean.CREST_FOAM_SEG_MAX
+const float CREST_FOAM_GAP_MIN = 1.0;    // ocean.CREST_FOAM_GAP_MIN
+const float CREST_FOAM_GAP_MAX = 3.0;    // ocean.CREST_FOAM_GAP_MAX
+const float CREST_FOAM_FEATHER = 0.45;   // ocean.CREST_FOAM_FEATHER
+const float CREST_FOAM_ALPHA_LO = 0.20;  // ocean.CREST_FOAM_ALPHA_LO
+const float CREST_FOAM_ALPHA_HI = 0.45;  // ocean.CREST_FOAM_ALPHA_HI
+const float CREST_FOAM_DRIFT = 0.35;     // ocean.CREST_FOAM_DRIFT
+const float CREST_FOAM_SALT = 27.3;      // ocean.CREST_FOAM_SALT
+const float CREST_FOAM_PATCH = 0.045;    // ocean.CREST_FOAM_PATCH
+const float CREST_FOAM_PATCH_LO = 0.18;  // ocean.CREST_FOAM_PATCH_LO
+const float CREST_FOAM_PATCH_HI = 0.50;  // ocean.CREST_FOAM_PATCH_HI
+const float CREST_FOAM_SLOPE_RAMP = 0.05; // ocean.CREST_FOAM_SLOPE_RAMP
+const float CREST_FOAM_MAX_SCREEN = 9.0; // ocean.CREST_FOAM_MAX_SCREEN
 const float GLINT_BROAD_EXP = 42.0;     // ocean.GLINT_BROAD_EXP — 20.8 deg FWHM
 const float GLINT_CORE_EXP = 900.0;     // ocean.GLINT_CORE_EXP — glitter
 const float GLINT_BROAD_WEIGHT = 0.42;  // ocean.GLINT_BROAD_WEIGHT
@@ -92,7 +121,7 @@ varying float v_depth;    // vertex colour R
 varying float v_shore;    // vertex colour G
 varying float v_seed;     // vertex colour B
 varying vec2 v_world;
-varying float v_rel0;   // sin(phase) of the 62 m swell: the crest the streaks sit on
+varying float v_rel0;   // sin(phase) of the 62 m swell: the crest the foam sits on
 varying vec2 v_wp;      // warped sample position (smooth: 90 / 250 m cells)
 varying vec4 v_gain;    // the four swell-group gains (smooth: 312 m cells)
 varying vec2 v_jx;      // d(warp)/dx (the phase gradient the warp adds)
@@ -255,9 +284,9 @@ void vertex() {
 	float maxh = max(0.001, (AMP_SUM + CHOP_AMP_SUM * cs) * wave_amp * wind_scale());
 	v_rel = pos.y / maxh;
 	// The 62 m component's own phase (ocean.crest_rel): 1 on its crest, -1 in its
-	// trough. The crest streaks are gated on this rather than on v_rel, because
+	// trough. The crest foam is gated on this rather than on v_rel, because
 	// the summed surface tops out near 0.8 of the theoretical ceiling and a
-	// "top 30 % of a crest" gate on v_rel would never open.
+	// "top 22 % of a crest" gate on v_rel would never open.
 	v_rel0 = sin((TAU_F / 62.0) * dot(vec2(0.9397, 0.3420), wp)
 			- sqrt(GRAV * (TAU_F / 62.0)) * t);
 	v_depth = clamp(COLOR.r, 0.0, 1.0);
@@ -282,26 +311,85 @@ void vertex() {
 	VERTEX.z += pos.z - w.z;
 }
 
-// ocean.gd: crest_streak() — a line along the dominant swell direction on the
-// top 30 % of a crest, so the swell still reads between whitecaps. Same
-// constants as the GDScript; the break-up hash is this shader's own (see
-// warp_field), so the segments differ by a phase while the ridge period, the
-// crest gate and the direction are identical. `rel` is v_rel0 (the 62 m
-// component's own sin(phase)), passed in.
-float crest_streak_field(vec2 p, float t, float rel) {
-	if (rel < CREST_STREAK_REL) {
+// ocean.gd: crest_foam_layout() — the 1D break-up of the crest foam along the
+// crest tangent. `s` is metres along the tangent, the result 0..1 (0 in a gap, 1
+// in the middle of a segment). One 13 m cell carries two segments and two gaps:
+//   [seg len1][gap g1][seg len2][gap g2], len1 + len2 + g1 + g2 = 13
+// g1, g2 hashed into 1..3 m, the lengths hashed inside 2..7 m and summing to
+// 13 - g1 - g2 (7..11 m). A cell starts with a segment and ends with a gap, so
+// neighbouring cells never merge: every gap is 1..3 m, every segment 2..7 m. The
+// hash is this shader's own (sin-free) so the cells differ by a phase from the
+// GDScript, exactly like warp_field; the cell size, the length/gap bounds and the
+// feather are the same numbers.
+float crest_foam_layout(float s) {
+	float c = s / CREST_FOAM_CELL;
+	float i = floor(c);
+	float x = (c - i) * CREST_FOAM_CELL;
+	float h1 = hash21(vec2(i, CREST_FOAM_SALT));
+	float h2 = hash21(vec2(i + 0.37, CREST_FOAM_SALT + 1.7));
+	float h3 = hash21(vec2(i - 0.71, CREST_FOAM_SALT + 3.1));
+	float g1 = CREST_FOAM_GAP_MIN + (CREST_FOAM_GAP_MAX - CREST_FOAM_GAP_MIN) * h1;
+	float g2 = CREST_FOAM_GAP_MIN + (CREST_FOAM_GAP_MAX - CREST_FOAM_GAP_MIN) * h2;
+	float sumlen = CREST_FOAM_CELL - g1 - g2;
+	float lo = max(CREST_FOAM_SEG_MIN, sumlen - CREST_FOAM_SEG_MAX);
+	float hi = min(CREST_FOAM_SEG_MAX, sumlen - CREST_FOAM_SEG_MIN);
+	float len1 = lo + (hi - lo) * h3;
+	float len2 = sumlen - len1;
+	float d;
+	if (x <= len1) {
+		d = min(x, len1 - x);
+	} else if (x >= len1 + g1) {
+		float e = len1 + g1 + len2;
+		d = min(x - (len1 + g1), e - x);
+	} else {
 		return 0.0;
 	}
-	vec2 d = vec2(0.9397, 0.3420);          // ocean.WAVES[0].dir
-	vec2 n = vec2(-d.y, d.x);
-	float across = dot(p, n);
-	float along = dot(p, d);
-	float ridge = 0.5 + 0.5 * cos(TAU_F * across / CREST_STREAK_PERIOD);
-	float core = smoothstep(1.0 - CREST_STREAK_SHARP, 1.0, ridge);
-	float top = smoothstep(CREST_STREAK_REL, CREST_STREAK_REL + 0.18, rel);
-	float brk = vnoise(vec2(along * 0.09, across * 0.42) + vec2(t * 0.06, CREST_STREAK_SALT));
+	if (d <= 0.0) {
+		return 0.0;
+	}
+	return smoothstep(0.0, CREST_FOAM_FEATHER, d);
+}
+
+// ocean.gd: crest_foam() — broken white water on the crest top. `rel` is v_rel0
+// (the 62 m component's own sin(phase)), `slope` is the per-pixel surface slope
+// the whitecap gate already computed, jx/jz are the varyings of warp_field's
+// Jacobian (so the tangent follows the bent crest). Four conditions must hold:
+// slope > WHITECAP_SLOPE, rel > CREST_FOAM_REL (top 22 % of the crest) with the
+// ribbon hugging the apex (|cos| = sqrt(1 - rel^2) < CREST_FOAM_RIDGE), a layout
+// segment under the point along the local crest tangent, and a favourable
+// crest-set patch. Alpha is CREST_FOAM_ALPHA_LO..HI, never the whitecap alpha.
+float crest_foam_field(vec2 p, float t, float rel, vec2 jx, vec2 jz, float slope) {
+	if (rel < CREST_FOAM_REL || slope <= WHITECAP_SLOPE) {
+		return 0.0;
+	}
+	float sgate = smoothstep(WHITECAP_SLOPE, WHITECAP_SLOPE + CREST_FOAM_SLOPE_RAMP, slope);
+	float cs = sqrt(max(0.0, 1.0 - rel * rel));         // |cos(phase)| at the crest
+	float ridge = 1.0 - smoothstep(CREST_FOAM_RIDGE_IN, CREST_FOAM_RIDGE, cs);
+	if (ridge <= 0.0) {
+		return 0.0;
+	}
+	// local crest tangent: perpendicular to the gradient of the dominant swell
+	// phase with the warp Jacobian folded in (ocean.crest_tangent)
+	vec2 d0 = vec2(0.9397, 0.3420);
+	vec2 g = vec2(d0.x + dot(d0, jx), d0.y + dot(d0, jz));
+	float gl = length(g);
+	g = gl > 1.0e-5 ? g / gl : d0;
+	vec2 tang = vec2(-g.y, g.x);
+	float s = dot(p, tang) + t * CREST_FOAM_DRIFT;
+	float seg = crest_foam_layout(s);
+	if (seg <= 0.0) {
+		return 0.0;
+	}
+	float across = dot(p, g);
+	float patch = smoothstep(CREST_FOAM_PATCH_LO, CREST_FOAM_PATCH_HI,
+			vnoise(vec2(s * CREST_FOAM_PATCH, across * CREST_FOAM_PATCH * 1.3)
+			+ vec2(t * 0.021, CREST_FOAM_SALT)));
+	if (patch <= 0.0) {
+		return 0.0;
+	}
+	float top = smoothstep(CREST_FOAM_REL, CREST_FOAM_REL + CREST_FOAM_REL_SOFT, rel);
 	float wind_gain = 0.55 + 0.45 * smoothstep(2.0, 12.0, wind_speed);
-	return clamp(top * core * (0.35 + 0.65 * smoothstep(0.35, 0.72, brk)) * wind_gain, 0.0, 1.0);
+	return clamp(top * ridge * sgate * seg * patch * wind_gain, 0.0, 1.0);
 }
 
 // ocean.gd: slope() evaluated per pixel. The interpolated vertex normal is fatal
@@ -487,11 +575,13 @@ void fragment() {
 	float patch = clamp(smoothstep(0.30, 0.66, swell_patch) * 0.55
 			+ smoothstep(0.25, 0.75, lane_patch) * 0.65, 0.0, 1.0);
 	crest *= mix(0.78, 1.0, patch);
-	// crest streaks (ocean.crest_streak): the swell reads between the whitecaps.
-	// Kept out of the whitecap mask on purpose — a crest line is a thin pale
-	// streak, not a breaking cap, and folding it into the mask inflated the
-	// covered area by half again.
-	float streak_a = crest_streak_field(v_world, t, v_rel0);
+	// crest foam (ocean.crest_foam): broken white water on the crest top — only
+	// where the slope gate is open, inside the top 22 % of a crest, in 2..7 m
+	// segments along the local crest tangent. Kept out of the whitecap mask on
+	// purpose: it is a softer, feathered alpha (0.20..0.45), not a breaking cap.
+	float crest_foam = crest_foam_field(v_world, t, v_rel0, v_jx, v_jz, slope);
+	float crest_foam_a = crest_foam > 0.0
+			? mix(CREST_FOAM_ALPHA_LO, CREST_FOAM_ALPHA_HI, crest_foam) : 0.0;
 
 	// shore band: G channel (ocean.shore_band), wobbled so it never reads as an
 	// outline. 6 m of water fades to nothing, the visible band is 3-6 m wide.
@@ -512,7 +602,7 @@ void fragment() {
 
 	// one alpha for every foam source; the remap gives the caps an opaque core
 	float foam_mask = clamp(crest + shore * 0.60 + streak_foam, 0.0, 1.0);
-	float foam_a = max(smoothstep(FOAM_ALPHA_LO, FOAM_ALPHA_HI, foam_mask), streak_a * 0.50);
+	float foam_a = max(smoothstep(FOAM_ALPHA_LO, FOAM_ALPHA_HI, foam_mask), crest_foam_a);
 	col = mix(col, foam_color, foam_a);
 	emis *= 1.0 - FOAM_SPEC_KILL * foam_a;
 	emis += foam_color * foam_a * FOAM_EMIT;

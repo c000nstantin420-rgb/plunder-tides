@@ -69,6 +69,15 @@ func approx(a: float, b: float, eps: float = 0.0001) -> bool:
 	return absf(a - b) <= eps
 
 
+func _mean(a: Array) -> float:
+	if a.is_empty():
+		return 0.0
+	var s: float = 0.0
+	for v in a:
+		s += float(v)
+	return s / float(a.size())
+
+
 func _rand_pos(rng: RandomNumberGenerator, span: float = 400.0) -> Vector2:
 	return Vector2(rng.randf_range(-span, span), rng.randf_range(-span, span))
 
@@ -102,7 +111,7 @@ func _run() -> void:
 	_test_foam_colour()
 	_test_foam_scale()
 	_test_foam_coverage_bands()
-	_test_crest_streak()
+	_test_crest_foam()
 	_test_glint()
 	await _test_ocean_band()
 	await _test_ocean_band_horizon()
@@ -1292,110 +1301,250 @@ func _cov_points(pts: Array, wind: float) -> float:
 	return 100.0 * float(hits) / float(pts.size())
 
 
-# --------------------------------------------------------------- crest streak
+# ------------------------------------------------------------------ crest foam
 
-## A crest line along the wave direction on the top 30 % of a crest, so the swell
-## reads between whitecaps. Pure function of (pos, t, wind), no per-frame noise.
-func _test_crest_streak() -> void:
+## Wave 11. The old crest *streak* was a ridge drawn along the whole length of a
+## crest: on screen it read as long straight white lines across the sea. What is
+## asserted here is the replacement — broken crest-bound foam segments:
+##   * segments 2..7 m long with 1..3 m gaps along the local crest tangent;
+##   * nothing outside the top 22 % of a crest, nothing where slope <= WHITECAP_SLOPE;
+##   * no segment longer than 9 m (the on-screen bound at the 120 m camera);
+##   * total foam coverage stays 2..12 % of the sea at wind 13..16;
+##   * alpha 0.20..0.45, deterministic, and the shader carries the same numbers.
+func _test_crest_foam() -> void:
+	# --- 1D layout along the tangent: segment lengths and gaps --------------
+	var segs: Array = []
+	var gaps: Array = []
+	var step: float = 0.02
+	var run: float = 0.0
+	var gap: float = 0.0
+	var on: bool = false
+	var started: bool = false
+	for k in 10000:
+		var s: float = float(k) * step
+		var v: float = Ocean.crest_foam_layout(s)
+		if v > 0.0:
+			if not on:
+				if started:
+					gaps.append(gap)
+				started = true
+				on = true
+				run = 0.0
+				gap = 0.0
+			run += step
+		else:
+			if on:
+				segs.append(run)
+				on = false
+				gap = 0.0
+			gap += step
+	segs.sort()
+	gaps.sort()
+	print("--- ocean: crest foam layout: %d segments %.2f..%.2f m (mean %.2f), %d gaps %.2f..%.2f m (mean %.2f)" % [
+		segs.size(), float(segs[0]), float(segs[segs.size() - 1]), _mean(segs),
+		gaps.size(), float(gaps[0]), float(gaps[gaps.size() - 1]), _mean(gaps)])
+	ok(segs.size() >= 25, "the layout breaks 200 m into segments", "%d segments" % segs.size())
+	ok(float(segs[0]) >= Ocean.CREST_FOAM_SEG_MIN - 0.05, "no segment is shorter than the 2 m minimum",
+			"min %.2f m" % float(segs[0]))
+	ok(float(segs[segs.size() - 1]) <= Ocean.CREST_FOAM_SEG_MAX + 0.05, "no segment is longer than the 7 m maximum",
+			"max %.2f m" % float(segs[segs.size() - 1]))
+	ok(float(segs[segs.size() - 1]) <= Ocean.CREST_FOAM_MAX_SCREEN,
+			"no segment is longer than 9 m on screen at dist 120",
+			"max %.2f m <= %.1f m" % [float(segs[segs.size() - 1]), Ocean.CREST_FOAM_MAX_SCREEN])
+	ok(gaps.size() >= 25, "the crest line is broken into segments (gaps exist)", "%d gaps" % gaps.size())
+	ok(float(gaps[0]) >= Ocean.CREST_FOAM_GAP_MIN - 0.05, "no gap is shorter than the 1 m minimum",
+			"min %.2f m" % float(gaps[0]))
+	ok(float(gaps[gaps.size() - 1]) <= Ocean.CREST_FOAM_GAP_MAX + 0.05, "no gap is longer than the 3 m maximum",
+			"max %.2f m" % float(gaps[gaps.size() - 1]))
+	ok(approx(Ocean.CREST_FOAM_SEG_MIN, 2.0, 1.0e-9) and approx(Ocean.CREST_FOAM_SEG_MAX, 7.0, 1.0e-9)
+			and approx(Ocean.CREST_FOAM_GAP_MIN, 1.0, 1.0e-9) and approx(Ocean.CREST_FOAM_GAP_MAX, 3.0, 1.0e-9),
+			"the published bounds are 2..7 m segments and 1..3 m gaps")
+	ok(Ocean.crest_foam_max_px() <= Ocean.CREST_FOAM_MAX_SCREEN
+			* Ocean.px_per_metre(Ocean.GAMEPLAY_CAM_DIST, Ocean.GAMEPLAY_CAM_FOV, Ocean.GAMEPLAY_CAM_HEIGHT),
+			"the longest segment stays under 9 m at the 120 m gameplay camera",
+			"%.1f px = %.2f m" % [Ocean.crest_foam_max_px(), Ocean.CREST_FOAM_SEG_MAX])
+	ok(Ocean.crest_foam_layout(12.34) == Ocean.crest_foam_layout(12.34)
+			and is_finite(Ocean.crest_foam_layout(NAN)) and Ocean.crest_foam_layout(NAN) == 0.0,
+			"the layout is pure and finite")
+
+	# --- the field: only inside a crest top and only where the slope breaks --
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 24680
 	var inside: bool = true
-	var top_seen: int = 0
-	var top_val: float = 0.0
-	var top_sum: float = 0.0
+	var slope_viol: int = 0
 	var trough_max: float = 0.0
 	var trough_n: int = 0
-	var calm_sum: float = 0.0
-	var gale_sum: float = 0.0
-	var top_pts: Array = []
+	var top_n: int = 0
+	var top_val: float = 0.0
+	var calm_max: float = 0.0
+	var foam_pts: Array = []
 	for i in 900:
 		var p: Vector2 = _rand_pos(rng, 400.0)
 		var t: float = rng.randf_range(0.0, 20.0)
-		var s: float = Ocean.crest_streak(p, t, 16.0)
-		if not is_finite(s) or s < 0.0 or s > 1.0:
+		var f: float = Ocean.crest_foam(p, t, 16.0)
+		if not is_finite(f) or f < 0.0 or f > 1.0:
 			inside = false
 		var rel: float = Ocean.crest_rel(p, t, 16.0)
-		if rel < Ocean.CREST_STREAK_REL:
+		if rel < Ocean.CREST_FOAM_REL:
 			trough_n += 1
-			trough_max = maxf(trough_max, s)
-		elif rel > Ocean.CREST_STREAK_REL + 0.18:
-			top_seen += 1
-			top_sum += s
-			top_val = maxf(top_val, s)
-			if s > 0.10 and top_pts.size() < 60:
-				top_pts.append([p, t])
-		calm_sum += Ocean.crest_streak(p, t, 3.0)
-		gale_sum += s
-	ok(inside, "the crest streak stays inside 0..1 at wind 16")
-	ok(trough_n > 300, "most samples sit under the crest line gate", "%d/900" % trough_n)
-	ok(trough_max == 0.0, "no streak below the top 30 % of a crest (the trough is dry)",
+			trough_max = maxf(trough_max, f)
+		else:
+			top_n += 1
+			top_val = maxf(top_val, f)
+			if f > 0.0:
+				if Ocean.slope(p, t, 16.0) <= Ocean.WHITECAP_SLOPE:
+					slope_viol += 1
+				if foam_pts.size() < 40:
+					foam_pts.append([p, t])
+		calm_max = maxf(calm_max, Ocean.crest_foam(p, t, 3.0))
+	ok(inside, "crest foam stays inside 0..1 at wind 16")
+	ok(trough_n > 500, "most samples sit outside the crest top", "%d/900" % trough_n)
+	ok(trough_max == 0.0, "no foam outside the top 22 % of a crest",
 			"max %.4f over %d samples" % [trough_max, trough_n])
-	ok(top_seen > 30, "enough samples reach the top 30 % of a crest", "%d/900" % top_seen)
-	ok(top_val > 0.10, "a crest top really carries a streak", "max %.3f" % top_val)
-	ok(top_sum / float(maxi(top_seen, 1)) > 0.02, "streaks are present on the crest tops",
-			"mean %.3f" % (top_sum / float(maxi(top_seen, 1))))
-	ok(gale_sum > calm_sum * 1.15, "streaks are stronger in a gale than in a calm",
-			"%.1f vs %.1f" % [gale_sum, calm_sum])
-	ok(approx(Ocean.CREST_STREAK_REL, 0.70, 1.0e-9), "the streak gate is the top 30 % of a crest",
-			"%.2f" % Ocean.CREST_STREAK_REL)
+	ok(top_n > 50 and top_val > 0.10, "a crest top really carries foam",
+			"%d samples, max %.3f" % [top_n, top_val])
+	ok(approx(Ocean.CREST_FOAM_REL, 0.78, 1.0e-9), "the crest gate is the top 22 % of a crest",
+			"%.2f" % Ocean.CREST_FOAM_REL)
+	ok(slope_viol == 0, "no foam appears where slope <= WHITECAP_SLOPE",
+			"%d violations over %d foam points" % [slope_viol, foam_pts.size()])
+	ok(foam_pts.size() >= 3, "foam points were sampled for the run measurements", "%d" % foam_pts.size())
+	ok(calm_max <= 0.05, "a calm sea carries no crest foam", "max %.4f at wind 3" % calm_max)
 
 	# deterministic and pure: same inputs, same value, no state
 	var same: bool = true
 	var animates: bool = false
-	for it in top_pts:
-		if Ocean.crest_streak(it[0], it[1], 16.0) != Ocean.crest_streak(it[0], it[1], 16.0):
+	for it in foam_pts:
+		if Ocean.crest_foam(it[0], it[1], 16.0) != Ocean.crest_foam(it[0], it[1], 16.0):
 			same = false
-		if absf(Ocean.crest_streak(it[0], it[1], 16.0) - Ocean.crest_streak(it[0], it[1] + 0.5, 16.0)) > 1.0e-4:
+		if absf(Ocean.crest_foam(it[0], it[1], 16.0) - Ocean.crest_foam(it[0], it[1] + 0.5, 16.0)) > 1.0e-4:
 			animates = true
-	ok(same, "the streak is bit-reproducible for equal (pos, t, wind)")
-	ok(animates, "the streak moves with the wave clock")
-	var p0 := Vector2(41.0, -17.0)
-	ok(Ocean.crest_streak(p0, 4.0, 16.0) == Ocean.crest_streak(p0, 4.0, 16.0), "calling it twice changes nothing")
-	ok(is_finite(Ocean.crest_streak(Vector2(NAN, 1.0), NAN, INF)) and Ocean.crest_streak(Vector2(NAN, 1.0), NAN, INF) >= 0.0,
+	ok(same, "crest foam is bit-reproducible for equal (pos, t, wind)")
+	ok(animates, "crest foam moves with the wave clock")
+	ok(is_finite(Ocean.crest_foam(Vector2(NAN, 1.0), NAN, INF))
+			and Ocean.crest_foam(Vector2(NAN, 1.0), NAN, INF) >= 0.0,
 			"absurd positions, times and winds stay finite")
 
-	# the ridge runs ALONG the wave direction: variance across the crest must beat
-	# variance along it, on the same set of crest-top points
+	# --- the tangent follows the local crest, not a fixed ruler direction ----
 	var d: Vector2 = Ocean.WAVES[0]["dir"]
-	var n: Vector2 = Vector2(-d.y, d.x)
-	var var_across: float = 0.0
-	var var_along: float = 0.0
-	var probe: int = 0
-	for it in top_pts:
-		var vals_a: Array = []
-		var vals_b: Array = []
-		for k in 24:
-			vals_a.append(Ocean.crest_streak((it[0] as Vector2) + n * (float(k) * 0.16), it[1], 16.0))
-			vals_b.append(Ocean.crest_streak((it[0] as Vector2) + d * (float(k) * 0.16), it[1], 16.0))
-		var ma: float = 0.0
-		var mb: float = 0.0
-		for v in vals_a:
-			ma += float(v)
-		for v in vals_b:
-			mb += float(v)
-		ma /= 24.0
-		mb /= 24.0
-		for k in 24:
-			var da: float = float(vals_a[k]) - ma
-			var db: float = float(vals_b[k]) - mb
-			var_across += da * da
-			var_along += db * db
-		probe += 1
-	ok(probe > 0 and var_across > 2.0 * var_along, "the streak runs along the wave direction, not across it",
-			"var across %.3f vs along %.3f" % [var_across, var_along])
-	ok(Ocean.crest_streak(p0 + n * (Ocean.CREST_STREAK_PERIOD * 0.5), 4.0, 16.0)
-			== Ocean.crest_streak(p0 + n * (Ocean.CREST_STREAK_PERIOD * 0.5), 4.0, 16.0),
-			"half a period across the crest repeats exactly")
+	var fixed_tang: Vector2 = Vector2(-d.y, d.x)
+	var k0: float = Ocean.TAU_F / 62.0
+	var max_dev: float = 0.0
+	var unit_ok: bool = true
+	var perp_mis: float = 0.0
+	var rng_t := RandomNumberGenerator.new()
+	rng_t.seed = 777
+	for i in 60:
+		var p: Vector2 = _rand_pos(rng_t, 400.0)
+		var tan: Vector2 = Ocean.crest_tangent(p)
+		if absf(tan.length() - 1.0) > 1.0e-4:
+			unit_ok = false
+		max_dev = maxf(max_dev, rad_to_deg(acos(clampf(tan.dot(fixed_tang), -1.0, 1.0))))
+		var e: float = 0.4
+		var gx: float = (k0 * d.dot(p + Vector2(e, 0.0) + Ocean.warp(p + Vector2(e, 0.0)))
+				- k0 * d.dot(p - Vector2(e, 0.0) + Ocean.warp(p - Vector2(e, 0.0)))) / (2.0 * e)
+		var gz: float = (k0 * d.dot(p + Vector2(0.0, e) + Ocean.warp(p + Vector2(0.0, e)))
+				- k0 * d.dot(p - Vector2(0.0, e) + Ocean.warp(p - Vector2(0.0, e)))) / (2.0 * e)
+		var g := Vector2(gx, gz)
+		if g.length() > 1.0e-6:
+			var ang: float = rad_to_deg(acos(clampf(absf(tan.dot(g.normalized())), 0.0, 1.0)))
+			perp_mis = maxf(perp_mis, absf(90.0 - ang))
+	ok(unit_ok, "the crest tangent is a unit vector")
+	ok(max_dev > 2.0 and max_dev < 25.0,
+			"the tangent follows the warp instead of a fixed ruler direction",
+			"max %.1f deg off the unwarped crest direction" % max_dev)
+	ok(perp_mis < 5.0, "the tangent is perpendicular to the local phase gradient",
+			"max %.2f deg error" % perp_mis)
 
+	# --- measured along the tangent in the field: no run longer than 9 m -----
+	var longest: float = 0.0
+	var runs: int = 0
+	for it in foam_pts:
+		var p0: Vector2 = it[0]
+		var tt: float = it[1]
+		var tan0: Vector2 = Ocean.crest_tangent(p0)
+		var step2: float = 0.15
+		var back: float = 0.0
+		var k: int = 1
+		while k < 80 and Ocean.crest_foam(p0 - tan0 * (float(k) * step2), tt, 16.0) > 0.0:
+			back += step2
+			k += 1
+		var fwd: float = 0.0
+		k = 1
+		while k < 80 and Ocean.crest_foam(p0 + tan0 * (float(k) * step2), tt, 16.0) > 0.0:
+			fwd += step2
+			k += 1
+		longest = maxf(longest, back + fwd)
+		runs += 1
+	print("--- ocean: crest foam longest run along the tangent %.2f m over %d foam points" % [longest, runs])
+	ok(runs >= 3, "runs were measured from foam points", "%d points" % runs)
+	ok(longest <= Ocean.CREST_FOAM_MAX_SCREEN, "no crest foam run is longer than 9 m on screen",
+			"longest %.2f m" % longest)
+
+	# --- coverage: the broken crest foam fits inside the 2..12 % band --------
+	var t13: float = Ocean.coverage_total(13.0, Ocean.COVERAGE_CLOCK)
+	var t16: float = Ocean.coverage_total(16.0, Ocean.COVERAGE_CLOCK)
+	var t13b: float = Ocean.coverage_total(13.0, Ocean.COVERAGE_CLOCK_B)
+	var t16b: float = Ocean.coverage_total(16.0, Ocean.COVERAGE_CLOCK_B)
+	var c13: float = Ocean.coverage_crest_foam(13.0, Ocean.COVERAGE_CLOCK)
+	var c16: float = Ocean.coverage_crest_foam(16.0, Ocean.COVERAGE_CLOCK)
+	print("--- ocean: total foam coverage wind 13 %.2f %% / %.2f %%  wind 16 %.2f %% / %.2f %%  (crest foam alone 13 %.2f %% / 16 %.2f %%)" % [
+		t13, t13b, t16, t16b, c13, c16])
+	ok(t13 >= 2.0 and t13 <= 12.0, "total foam coverage at wind 13 is inside 2..12 %", "%.2f %%" % t13)
+	ok(t16 >= 2.0 and t16 <= 12.0, "total foam coverage at wind 16 is inside 2..12 %", "%.2f %%" % t16)
+	ok(t13b >= 2.0 and t13b <= 12.0, "total coverage at wind 13 holds for the second wave clock", "%.2f %%" % t13b)
+	ok(t16b >= 2.0 and t16b <= 12.0, "total coverage at wind 16 holds for the second wave clock", "%.2f %%" % t16b)
+	ok(c16 >= 0.2 and c16 <= 4.0, "crest foam covers a real but small share of the sea at wind 16",
+			"%.2f %%" % c16)
+	ok(c16 > c13, "a gale carries more crest foam than a fresh breeze", "%.2f vs %.2f %%" % [c16, c13])
+	ok(t16 >= Ocean.coverage(16.0, Ocean.COVERAGE_CLOCK) - 1.0e-9 and t13 >= Ocean.coverage(13.0, Ocean.COVERAGE_CLOCK) - 1.0e-9,
+			"the total never hides the whitecap term")
+	# the whole 13..16 band the contract pins, not only its ends
+	var band_ok: bool = true
+	var band_detail: String = ""
+	for wq in [13.0, 14.0, 15.0, 16.0]:
+		var cq: float = Ocean.coverage_total(wq, Ocean.COVERAGE_CLOCK)
+		band_detail += "%.0f:%.2f%% " % [wq, cq]
+		if cq < 2.0 or cq > 12.0:
+			band_ok = false
+	ok(band_ok, "total foam coverage stays inside 2..12 % across wind 13..16", band_detail)
+
+	# --- alpha 0.20..0.45 ----------------------------------------------------
+	ok(Ocean.crest_foam_alpha(0.0) == 0.0, "no segment, no alpha")
+	ok(approx(Ocean.CREST_FOAM_ALPHA_LO, 0.20, 1.0e-9) and approx(Ocean.CREST_FOAM_ALPHA_HI, 0.45, 1.0e-9),
+			"the published crest-foam alpha is 0.20..0.45",
+			"%.2f..%.2f" % [Ocean.CREST_FOAM_ALPHA_LO, Ocean.CREST_FOAM_ALPHA_HI])
+	var alpha_ok: bool = true
+	for i in range(1, 21):
+		var a: float = Ocean.crest_foam_alpha(float(i) / 20.0)
+		if a < Ocean.CREST_FOAM_ALPHA_LO - 1.0e-6 or a > Ocean.CREST_FOAM_ALPHA_HI + 1.0e-6:
+			alpha_ok = false
+	ok(alpha_ok, "every crest-foam alpha sits inside 0.20..0.45")
+	ok(Ocean.crest_foam_alpha(1.0) > Ocean.crest_foam_alpha(0.2),
+			"a stronger mask gives a stronger alpha",
+			"%.2f vs %.2f" % [Ocean.crest_foam_alpha(1.0), Ocean.crest_foam_alpha(0.2)])
+	ok(Ocean.crest_foam_alpha(NAN) == 0.0 and Ocean.crest_foam_alpha(9.0) <= Ocean.CREST_FOAM_ALPHA_HI,
+			"absurd masks clamp instead of saturating white")
+
+	# --- the shader carries the same model -----------------------------------
 	var sh: String = _read(SHADER_PATH)
-	ok(sh.find("float crest_streak_field(") >= 0, "the shader carries crest_streak_field()")
-	ok(sh.find("const float CREST_STREAK_REL = 0.70;") >= 0, "the shader carries the 0.70 crest gate")
-	ok(sh.find("const float CREST_STREAK_PERIOD = 5.2;") >= 0, "the shader carries the 5.2 m streak period")
-	ok(sh.find("float streak_a = crest_streak_field(v_world, t, v_rel0);") >= 0
+	ok(sh.find("float crest_foam_layout(") >= 0, "the shader carries crest_foam_layout()")
+	ok(sh.find("float crest_foam_field(vec2 p, float t, float rel, vec2 jx, vec2 jz, float slope)") >= 0,
+			"the shader gates the crest foam on the same per-pixel slope as the whitecaps")
+	ok(sh.find("const float CREST_FOAM_REL = 0.78;") >= 0, "the shader carries the 0.78 crest gate (top 22 %)")
+	ok(sh.find("const float CREST_FOAM_CELL = 13.0;") >= 0, "the shader carries the 13 m layout cell")
+	ok(sh.find("const float CREST_FOAM_SEG_MAX = 7.0;") >= 0 and sh.find("const float CREST_FOAM_GAP_MIN = 1.0;") >= 0,
+			"the shader carries the 2..7 m segment and 1..3 m gap bounds")
+	ok(sh.find("const float CREST_FOAM_ALPHA_LO = 0.20;") >= 0 and sh.find("const float CREST_FOAM_ALPHA_HI = 0.45;") >= 0,
+			"the shader carries the 0.20..0.45 crest-foam alpha")
+	ok(sh.find("float crest_foam = crest_foam_field(v_world, t, v_rel0, v_jx, v_jz, slope);") >= 0
 			and sh.find("varying float v_rel0;") >= 0,
-			"the fragment computes the crest streak from its own phase")
-	ok(sh.find("max(smoothstep(FOAM_ALPHA_LO, FOAM_ALPHA_HI, foam_mask), streak_a * 0.50)") >= 0,
-			"the crest streak drives its own (weaker) alpha, outside the whitecap mask")
+			"the fragment computes the crest foam from its own phase and the pixel slope")
+	ok(sh.find("max(smoothstep(FOAM_ALPHA_LO, FOAM_ALPHA_HI, foam_mask), crest_foam_a)") >= 0,
+			"the crest foam drives its own 0.20..0.45 alpha, outside the whitecap mask")
+	ok(sh.find("crest_streak") < 0, "the old long crest streak is gone from the shader")
+	ok(_read("res://scripts/render/ocean.gd").find("func crest_streak(") < 0
+			and _read("res://scripts/render/ocean.gd").find("CREST_STREAK") < 0,
+			"the old long crest streak is gone from ocean.gd")
 
 
 # ---------------------------------------------------------------------- glint
@@ -1622,7 +1771,7 @@ func _test_asset_sync() -> void:
 				Ocean.WHITECAP_SLOPE, Ocean.WHITECAP_SLOPE_FULL],
 			"%.3f / %.3f" % [Ocean.WHITECAP_SLOPE, Ocean.WHITECAP_SLOPE_FULL])
 	ok(Ocean.WHITECAP_SLOPE > 0.18, "the gate is harder than the wave-7 0.18", "%.3f" % Ocean.WHITECAP_SLOPE)
-	ok(sh.find("const float CREST_STREAK_SALT = 13.7;") >= 0
+	ok(sh.find("const float CREST_FOAM_SALT = 27.3;") >= 0
 			and sh.find("const float GLINT_FLOOR = 0.55;") >= 0
 			and sh.find("const float GLINT_CORE_EXP = 900.0;") >= 0,
 			"the shader carries the wave-8 streak and glint constants")
