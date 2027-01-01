@@ -95,7 +95,7 @@ const GOOD_BALEEN := "baleen"
 const GOOD_BONE := "whale_bone"
 const GOOD_MEAT := "whale_meat"
 
-const TRYWORKS_L1: Array = ["tryworks", "try_pot", "tryworks_basic"]
+const TRYWORKS_L1: Array = ["tryworks", "try_pot", "tryworks_basic", "tryworks_1"]
 const TRYWORKS_L2: Array = ["tryworks_2", "tryworks_advanced", "double_tryworks"]
 
 var _rng := RandomNumberGenerator.new()

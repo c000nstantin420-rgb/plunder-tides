@@ -88,5 +88,15 @@ func get_defs() -> Dictionary:
 			"id": "ship_galley", "name": "Ship's Galley", "cost": 200,
 			"applies": "crew", "effect": {"morale": 0.08}, "tier_max": 6,
 			"desc": "A brick stove and a cook who can make salt pork taste like dinner."
+		},
+		"tryworks_1": {
+			"id": "tryworks_1", "name": "Tryworks", "cost": 420,
+			"applies": "ship", "effect": {"cargo": 2}, "tier_max": 6,
+			"desc": "A brick furnace and two try-pots aft: blubber renders at sea instead of rotting in the hold."
+		},
+		"tryworks_2": {
+			"id": "tryworks_2", "name": "Double Tryworks", "cost": 980,
+			"applies": "ship", "effect": {"cargo": 4}, "tier_max": 6,
+			"desc": "Two tryworks and a cooper's bench; the casks come aboard full and the voyage pays."
 		}
 	}

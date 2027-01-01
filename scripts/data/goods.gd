@@ -116,5 +116,29 @@ func get_defs() -> Dictionary:
 			"id": "pearls", "name": "Pearls", "base_price": 120.0, "category": "luxury",
 			"value": 0.1,
 			"desc": "A pouch of diver's luck; the single most valuable thing a small ship can carry."
+		},
+		"keel_oil": {
+			"id": "keel_oil", "name": "Keel Oil", "base_price": 24.0, "category": "stock",
+			"value": 1.4, "unit_weight": 0.85, "unit_volume": 1.4,
+			"tags": ["cargo", "whale"],
+			"desc": "Barrels of right-whale oil from the tryworks; burns clean in a lamp and smells for a mile."
+		},
+		"baleen": {
+			"id": "baleen", "name": "Baleen", "base_price": 68.0, "category": "property",
+			"value": 0.5, "unit_weight": 0.2, "unit_volume": 0.5,
+			"tags": ["cargo", "whale"],
+			"desc": "Springy plates out of the whale's jaw; stays, corsets and carriages pay for a voyage."
+		},
+		"whale_bone": {
+			"id": "whale_bone", "name": "Whale Bone", "base_price": 15.0, "category": "stock",
+			"value": 1.8, "unit_weight": 1.6, "unit_volume": 1.8,
+			"tags": ["cargo", "whale"],
+			"desc": "A rib, a jaw and a scapula lashed to the deck; heavy, ugly and good money at a workshop."
+		},
+		"whale_meat": {
+			"id": "whale_meat", "name": "Whale Meat", "base_price": 9.0, "category": "food",
+			"value": 1.2, "unit_weight": 1.1, "unit_volume": 1.2,
+			"tags": ["cargo", "whale", "perishable"],
+			"desc": "Salted flitches of tail and flank; coarse fare that keeps a boat's crew from starving."
 		}
 	}
