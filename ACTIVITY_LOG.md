@@ -361,3 +361,26 @@ Screenshots inspected (vision, defects named not scored):
 - **`Plunder Tides Nachtlauf` cron (job `83219a8af67f`, every 30 min) PAUSED** — it edits
   the same tree; a sibling run had already touched `scripts/main.gd` mid-wave. Resume it
   once wave 7 is integrated.
+
+## 2026-12-31 16:40–17:40 — wave 7b: depth composition, wave 8 opened
+
+- User rejected the battle screen twice: "Nein der kampfbildschirm ist kacke. Die sollen
+  versetzt nebeneinander sein und besser aussehen." Diagnosis: both ships shared ONE horizon
+  line, mirrored, same size — a flat lineup.
+- Wave 7b (child `deleg_ab7384c4`, 26 min): diagonal depth composition, contract
+  `.hermes/plans/plunder-tides-wave7b-contract.md`. Measured `state()["layout"]` at
+  1280x800: me `(332.8, 632.0)` scale 1.20 hull 198 px; them `(985.6, 464.0)` scale 0.86
+  hull 170 px; waterlines 168 px apart; `diag_deg 16.96`; `haze_mix_them 0.21`,
+  `haze_mix_me 0.0`; `draw_order [them, me]`. Sea: 26 perspective swell rows on
+  `pow(u,2.1)`, dense at the horizon, wide at the bottom edge. Rim light 2.5 px, hull
+  reflection 35 % alpha in 3 copies, 3-layer splashes, smoke drift (-13,-34), colours
+  clamped to 6..94 %. `test_combat_screen` 182 assertions (was 115); tree ALL SUITES OK.
+  Commit `fb4a0ba`.
+- **Board gate (parent, `main.gd`)**: `_try_board` refuses when our crew is under 75 % of
+  theirs and logs "Not enough hands: 3 against 4 — hull her first". Reason: measured
+  boarding 3 vs 4 ends with winner "them" and our crew at 0 — throwing a crew away was the
+  only option the game offered.
+- Wave 8 dispatched 17:35 (`deleg_a28cd5a0`, contract `.hermes/plans/plunder-tides-wave8-
+  contract.md`): A = parabola trajectories + log plate (`combat_screen.gd`), B = foam that
+  reads (`ocean.gd`/`water.gdshader`/`ocean_band.gd`). Both defects come from frames I
+  looked at, not from the children's self-report.

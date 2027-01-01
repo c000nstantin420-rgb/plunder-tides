@@ -1120,9 +1120,18 @@ func _try_board() -> void:
 			return
 		_add_log("No ship in range", Color(0.7, 0.7, 0.6))
 		return
+	# A boarding party is a numbers game: three hands against a four-man deck loses every
+	# time (measured: 3 vs 4 -> repulsed, winner "them"). Refuse the losing board and say
+	# why, instead of letting the player throw a crew away.
+	var mine_n: int = sim.crew_alive().size()
+	var theirs_n: int = e.sim.crew_alive().size()
+	if theirs_n > 0 and float(mine_n) < float(theirs_n) * 0.75:
+		_add_log("Not enough hands: %d against %d — hull her first" % [mine_n, theirs_n],
+			Color(0.9, 0.5, 0.35))
+		return
 	_boarding_target = e
 	_boarding = Boarding.new(sim.crew_alive(), e.sim.crew_alive(), 1.0 + 0.1 * float(Game.player.get("renown", 0)) / 250.0)
-	_add_log("Boarding %s!" % String(e.name), Color(0.95, 0.7, 0.4))
+	_add_log("Boarding %s! %d against %d" % [String(e.name), mine_n, theirs_n], Color(0.95, 0.7, 0.4))
 	in_combat = true
 
 func _boarding_step(delta: float) -> void:
