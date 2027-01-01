@@ -25,6 +25,7 @@ const HUMP_BAND := Vector2i(2, 3)
 const VERT_MIN := 5000
 const VERT_MAX := 7800
 const NORM_TOL := 0.002
+const COOL_TOL := 0.004        # vertex colours are 8-bit: a gap can shrink 1/255
 
 ## the gameplay camera, exactly as scripts/render/camera_rig.gd sets it up
 const CAM_PITCH := 56.0
@@ -36,8 +37,8 @@ const VIEW_H := 800.0
 ## shading contract
 const LUM_CAP := 0.85          # no vertex may be brighter than this
 const LUM_STEP := 0.08         # no hard colour step between adjacent sides
-const BACK_BAND := Vector2(0.15, 0.25)
-const BELLY_BAND := Vector2(0.75, 0.85)
+const BACK_BAND := Vector2(0.10, 0.16)
+const BELLY_BAND := Vector2(0.62, 0.72)
 const BACK_MIN_SPLIT := 0.45
 
 var passes: int = 0
@@ -594,15 +595,88 @@ func _run() -> void:
 	mean_top = top_l / maxf(float(top_n), 1.0)
 	mean_bot = bot_l / maxf(float(bot_n), 1.0)
 	ok(mean_top < 0.30, "back reads dark", "%.3f" % mean_top)
-	ok(mean_bot > 0.60, "belly reads pale", "%.3f" % mean_bot)
+	ok(mean_bot > 0.62, "belly reads pale", "%.3f" % mean_bot)
 	ok(mean_bot > mean_top + 0.35, "clear countershading split",
 		"%.2f vs %.2f" % [mean_top, mean_bot])
 	ok(float(dark_top) / float(maxi(top_n, 1)) > 0.9, "top vertices are dark",
 		"%d/%d" % [dark_top, top_n])
 	ok(float(pale_bot) / float(maxi(bot_n, 1)) > 0.9, "bottom vertices are pale",
 		"%d/%d" % [pale_bot, bot_n])
-	ok(lum(wc["colors"]["back"]) < 0.20, "published back colour is dark")
-	ok(lum(wc["colors"]["belly"]) > 0.75, "published belly colour is pale")
+	ok(lum(wc["colors"]["back"]) >= BACK_BAND.x and lum(wc["colors"]["back"]) <= BACK_BAND.y,
+		"published back colour is dark", "%.3f" % lum(wc["colors"]["back"]))
+	ok(lum(wc["colors"]["belly"]) >= BELLY_BAND.x and lum(wc["colors"]["belly"]) <= BELLY_BAND.y,
+		"published belly colour is pale", "%.3f" % lum(wc["colors"]["belly"]))
+
+	# ------------------------------------------- v3: the palette is COOL, not skin
+	# v2's back was blue enough, but its belly (0.796/0.788/0.741) and throat
+	# (0.847/0.835/0.796) carried red above blue, and a warm mid-tone under a
+	# golden-hour sun is what the frame showed as TAN/FLESH. Now no committed
+	# colour may come within 0.02 of warm, and both ends sit in the measured bands.
+	var back_l: float = lum(wc["colors"]["back"])
+	var belly_l: float = lum(wc["colors"]["belly"])
+	ok(back_l >= 0.10 and back_l <= 0.16, "back albedo luminance in 0.10..0.16",
+		"%.3f" % back_l)
+	ok(belly_l >= 0.62 and belly_l <= 0.72, "belly albedo luminance in 0.62..0.72",
+		"%.3f" % belly_l)
+	var cool_bad: int = 0
+	var warm_bad: int = 0
+	var cool_worst: float = 1.0
+	for c in cs:
+		var gap: float = c.b - c.r
+		cool_worst = minf(cool_worst, gap)
+		if gap < 0.0:
+			warm_bad += 1
+		if gap < Whale.COOL_GAP - COOL_TOL:
+			cool_bad += 1
+	ok(warm_bad == 0, "no vertex has red above blue",
+		"%d of %d" % [warm_bad, cs.size()])
+	ok(cool_bad == 0, "no vertex colour is warm (blue >= red + 0.03)",
+		"%d of %d, tightest gap %+.3f" % [cool_bad, cs.size(), cool_worst])
+	for k in wc["colors"].keys():
+		var pc: Color = wc["colors"][k]
+		ok(pc.b >= pc.r + Whale.COOL_GAP,
+			"published %s stop is cool" % str(k), "r %.3f b %.3f" % [pc.r, pc.b])
+	ok(Whale.palette().size() == 6, "palette() publishes six stops",
+		str(Whale.palette().size()))
+
+	# --------------------------------------------------- re-tint without a rebuild
+	# The whole animal must be re-tintable from one call: same geometry, new
+	# colours, and the contract (cool, dark back, pale belly) survives whatever
+	# tint the caller passes.
+	var t1: Color = Whale.tint_for(5)
+	var t2: Color = Whale.tint_for(5)
+	ok(t1 == t2, "tint_for is deterministic for a seed")
+	ok(t1.b >= t1.r, "tint_for is itself cool", "r %.2f b %.2f" % [t1.r, t1.b])
+	var tr: Dictionary = Whale.build(5, {"tint": t1})
+	ok(int(tr["verts"]) == int(wc["verts"]) and int(tr["tris"]) == int(wc["tris"]),
+		"a tint reuses the same geometry", "%d verts" % int(tr["verts"]))
+	var trc: PackedColorArray = cols_of(tr["mesh"])
+	var tdiff: int = 0
+	var tbad: int = 0
+	var tmax: float = 0.0
+	for i in cs.size():
+		if trc[i] != cs[i]:
+			tdiff += 1
+		if trc[i].b < trc[i].r + Whale.COOL_GAP - COOL_TOL:
+			tbad += 1
+		tmax = maxf(tmax, lum(trc[i]))
+	ok(tdiff > cs.size() / 2, "a tint changes the committed colours",
+		"%d of %d" % [tdiff, cs.size()])
+	ok(tbad == 0, "a tint keeps every vertex cool", str(tbad))
+	ok(tmax <= LUM_CAP, "a tint keeps the vertex cap", "%.3f" % tmax)
+	ok(lum(tr["colors"]["back"]) >= BACK_BAND.x
+		and lum(tr["colors"]["back"]) <= BACK_BAND.y,
+		"the tinted back stays in band", "%.3f" % lum(tr["colors"]["back"]))
+	ok(lum(tr["colors"]["belly"]) >= BELLY_BAND.x
+		and lum(tr["colors"]["belly"]) <= BELLY_BAND.y,
+		"the tinted belly stays in band", "%.3f" % lum(tr["colors"]["belly"]))
+	# a deliberately hostile tint still cannot make the animal warm
+	var hot: Dictionary = Whale.build(5, {"tint": Color(2.4, 1.9, 1.1)})
+	var hot_bad: int = 0
+	for c in cols_of(hot["mesh"]):
+		if c.b < c.r + Whale.COOL_GAP - COOL_TOL:
+			hot_bad += 1
+	ok(hot_bad == 0, "a warm tint cannot reintroduce skin", str(hot_bad))
 
 	# ------------------------------------------------------------ mesh hygiene
 	var cn: PackedColorArray = cols_of(wc["mesh"])
@@ -929,9 +1003,9 @@ func _run_regression() -> void:
 	ok(hi - lo > 0.5, "the back-to-belly range is real", "%.2f..%.2f" % [lo, hi])
 	var l_back: float = lum(Whale.C_BACK)
 	var l_belly: float = lum(Whale.C_BELLY)
-	ok(l_back >= BACK_BAND.x and l_back <= BACK_BAND.y, "back albedo in 0.15..0.25",
+	ok(l_back >= BACK_BAND.x and l_back <= BACK_BAND.y, "back albedo in 0.10..0.16",
 		"%.3f" % l_back)
-	ok(l_belly >= BELLY_BAND.x and l_belly <= BELLY_BAND.y, "belly albedo in 0.75..0.85",
+	ok(l_belly >= BELLY_BAND.x and l_belly <= BELLY_BAND.y, "belly albedo in 0.62..0.72",
 		"%.3f" % l_belly)
 	ok(l_belly - l_back >= BACK_MIN_SPLIT, "the two tones are far apart",
 		"%.2f" % (l_belly - l_back))

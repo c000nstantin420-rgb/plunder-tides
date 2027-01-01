@@ -19,8 +19,8 @@ extends RefCounted
 ##      Measured on v1: 2526 of 6758 body vertices above luminance 0.85 (throat
 ##      colour 0.898, belly 0.828) — the underside read as emissive. v2 has NO
 ##      caps at all: both ends of the loft close to a single pole vertex, and the
-##      whole body stays under luminance 0.85 (back 0.191, belly 0.786, throat
-##      0.835).
+##      whole body stays under luminance 0.85 (v3: back 0.135, belly 0.648,
+##      throat 0.661 — v2's 0.191/0.786/0.835 was still too bright and too warm).
 ##   2. THE RINGS. v1 flat-shaded every quad (one face normal per quad), so 22
 ##      rings read as 22 bands — a stack of cylinders — and the pleats and
 ##      tubercles were separate strips standing proud of the skin. v2 is ONE
@@ -71,6 +71,13 @@ extends RefCounted
 ##   class_size(length_m) -> String      calf / juvenile / adult / great
 ##   phase(t, hz)         -> float       0..TAU tail-beat phase
 ##   fluke_angle(t, hz)   -> float       signed fluke swing in radians
+##   palette(tint)        -> Dictionary  the six resolved stops (all cool)
+##   tint_for(seed)       -> Color       deterministic per-animal cool tint
+##
+## Re-tinting: build(seed, {"tint": Color(...)}) — or tint_for(seed) — re-shades
+## the same geometry without rebuilding it. Whatever the tint, every committed
+## colour stays cool (blue >= red + COOL_GAP) and under the luminance cap, so a
+## tint cannot put the tan back.
 
 const LENGTH_MIN := 12.0
 const LENGTH_MAX := 22.0
@@ -114,18 +121,45 @@ const LIFT: Array = [
 ]
 
 ## Countershading ramp, piecewise linear in u = (sin(theta) + 1) / 2, so the
-## luminance step between two adjacent sides stays under 0.08 (measured 0.067 max
-## for 52 sides). Hard steps read as armour plating.
-const RAMP_U: Array = [0.0, 0.28, 0.66, 0.90, 1.0]
-const C_BELLY_LOW := Color(0.847, 0.835, 0.796)   # lum 0.835 throat
-const C_BELLY := Color(0.796, 0.788, 0.741)       # lum 0.786 belly
-const C_FLANK := Color(0.400, 0.435, 0.447)       # lum 0.428 flank
-const C_BACK := Color(0.161, 0.196, 0.224)        # lum 0.191 slate back
-const C_BACK_HI := Color(0.192, 0.231, 0.259)     # lum 0.225 hump ridge
-const C_PLEAT := Color(0.588, 0.569, 0.522)       # lum 0.570 groove line
+## luminance step between two adjacent sides stays under 0.08 (measured 0.070 max
+## for 48 sides). Hard steps read as armour plating.
+##
+## v3 palette — every stop is COOL (blue >= red + COOL_GAP) and the two ends sit
+## in the bands the frame asked for: back 0.135 (target 0.10..0.16), belly 0.648
+## (target 0.62..0.72), flank 0.456, throat 0.661.
+##
+## Why it had to go this far blue. v2 still rendered TAN/FLESH: its belly and
+## throat were warm (0.796/0.788/0.741 — red above blue) and the whole ramp sat
+## bright (back 0.191, belly 0.786, throat 0.835). Darkening and cooling it to
+## back 0.154 / belly 0.682 was not enough: the game's sun is golden hour
+## (lighting.gd: sun_colour 1.0/0.74/0.46 at energy 1.55, ambient 0.44/0.52/0.64),
+## and the flank is the surface the sun actually reaches. Measured in a rendered
+## frame, that lit flank came back (0.428, 0.386, 0.352) — red still above blue —
+## because the transfer there is about (1.10, 0.72, 0.53) per channel, so an
+## albedo with b/r = 1.78 only rendered b/r = 0.92. Blue has to beat red by
+## roughly 1 / 0.46 = 2.2 in ALBEDO before the sun gives it back at all; this ramp
+## runs 3.0..3.4 on the back and flank, and 1.9 on the belly, which is the underside
+## and only ever sees the (cool) sky. The belly stays pale and the back dark, so
+## the countershading survives; only the hue of the whole animal moved.
+##
+## Measured on the finished frame (tools/whale_frame_probe.gd, gameplay camera
+## pitch 56 / dist 120 / fov 38, exact mask, bands taken from the colour the mesh
+## actually paints): dorsal 0.180 lum, b-r +0.014; flank 0.335 lum, b-r +0.111.
+const RAMP_U: Array = [0.0, 0.28, 0.60, 0.88, 1.0]
+const C_BELLY_LOW := Color(0.465, 0.700, 0.855)   # lum 0.661 throat
+const C_BELLY := Color(0.440, 0.690, 0.840)       # lum 0.648 belly
+const C_FLANK := Color(0.235, 0.495, 0.715)       # lum 0.456 flank
+const C_BACK := Color(0.080, 0.138, 0.275)        # lum 0.135 slate back
+const C_BACK_HI := Color(0.100, 0.165, 0.300)     # lum 0.161 hump ridge
+const C_PLEAT := Color(0.380, 0.480, 0.585)       # lum 0.466 groove line
 
 const POLE_R := 0.020          # radius left at each end, as a fraction of the end
                                # radius: a 5 cm ring, closed by a fan
+const COOL_GAP := 0.03         # every committed colour keeps blue >= red + this
+## Vertex colours are stored 8-bit, so a committed gap can land up to 1/255 under
+## the stop's own gap; COOL_GAP is set above that floor so a quantised vertex is
+## still measurably cool (worst measured 0.026 with the neutral palette).
+const LUM_CAP := 0.85          # no colour the mesh can emit may exceed this
 const HUMP_HALF_W := 0.075     # hump half width in t (compact C2 bump)
 const PLEAT_ARC := 88.0        # degrees either side of the belly
 const TUBER_ARC := 62.0        # degrees either side of the spine top
@@ -133,8 +167,10 @@ const TUBER_ARC := 62.0        # degrees either side of the spine top
 
 # ----------------------------------------------------------------------- public
 
-static func build(seed_value: int = 1) -> Dictionary:
+static func build(seed_value: int = 1, opts: Dictionary = {}) -> Dictionary:
 	var rng := _rng(seed_value)
+	var tint: Color = opts.get("tint", Color(1.0, 1.0, 1.0))
+	var pal: Dictionary = palette(tint)
 	var length: float = rng.randf_range(LENGTH_MIN, LENGTH_MAX)
 	var jaw_len: float = rng.randf_range(JAW_MIN, minf(JAW_MAX, length - 3.0))
 	var fluke_hz: float = rng.randf_range(FLUKE_HZ_MIN, FLUKE_HZ_MAX)
@@ -150,7 +186,7 @@ static func build(seed_value: int = 1) -> Dictionary:
 	var ctx := {
 		"length": length, "r_max": radius_max, "hump_t": hump_t,
 		"hump_amp": hump_amp, "pleats": pleat_th.size(), "pleat_th": pleat_th,
-		"pleat_amp": radius_max * 0.026, "tubercles": tubercle_sites,
+		"pleat_amp": radius_max * 0.026, "tubercles": tubercle_sites, "pal": pal,
 	}
 
 	var body_buf: Array = _new_buf()
@@ -160,11 +196,11 @@ static func build(seed_value: int = 1) -> Dictionary:
 	var r_max: float = radius_max
 	var jaw: ArrayMesh = _jaw_mesh(jaw_len, r_max, ctx)
 	var fluke: ArrayMesh = _fluke_mesh(length * rng.randf_range(0.30, 0.36),
-		length * rng.randf_range(0.105, 0.130))
+		length * rng.randf_range(0.105, 0.130), pal)
 	var flip_l: ArrayMesh = _flipper_mesh(-1.0, length * rng.randf_range(0.17, 0.21),
-		r_max)
+		r_max, pal)
 	var flip_r: ArrayMesh = _flipper_mesh(1.0, length * rng.randf_range(0.17, 0.21),
-		r_max)
+		r_max, pal)
 
 	var y_stock: float = r_max * _lift(0.0)
 	var r_mid: float = r_max
@@ -204,12 +240,66 @@ static func build(seed_value: int = 1) -> Dictionary:
 		"spine": _spine(length, radius_max, hump_t, hump_amp),
 		"bump_apex": _bump_apex(ctx),
 		"head_top": _head_top(ctx),
-		"colors": {"back": C_BACK, "belly": C_BELLY, "flank": C_FLANK,
-			"pleat": C_PLEAT},
+		"colors": pal,
+		"tint": tint,
 		"verts": verts,
 		"tris": tris,
 		"aabb": body.get_aabb()
 	}
+
+
+## The resolved colour ramp for one animal. `tint` is a per-channel multiplier the
+## caller can vary without rebuilding: pass tint_for(seed) for a stable per-animal
+## slate, or a warmer/cooler colour of your own. Whatever comes in, the stops that
+## come out are COOL (blue >= red + COOL_GAP) and under the luminance cap, so a
+## tint can never reintroduce the tan wash.
+static func palette(tint: Color = Color(1.0, 1.0, 1.0)) -> Dictionary:
+	return {
+		"belly_low": _cool(_mul(C_BELLY_LOW, tint)),
+		"belly": _cool(_mul(C_BELLY, tint)),
+		"flank": _cool(_mul(C_FLANK, tint)),
+		"back": _cool(_mul(C_BACK, tint)),
+		"back_hi": _cool(_mul(C_BACK_HI, tint)),
+		"pleat": _cool(_mul(C_PLEAT, tint)),
+	}
+
+
+## Deterministic per-animal tint: a cool multiplier in 0.94..1.06, never warm, so
+## a pod of whales differs by shade while every one of them stays slate.
+static func tint_for(seed_value: int) -> Color:
+	var rng := _rng(seed_value * 31 + 7)
+	var f: float = rng.randf_range(0.0, 1.0)
+	# +-3 % at most: a pod differs by shade, not by class, and every tinted
+	# animal has to stay inside the same published bands as the neutral one
+	return Color(0.97 + 0.05 * f, 0.98 + 0.04 * f, 1.00 + 0.04 * f, 1.0)
+
+
+static func _mul(c: Color, tint: Color) -> Color:
+	return Color(c.r * tint.r, c.g * tint.g, c.b * tint.b, 1.0)
+
+
+## Enforce the colour contract: cool (blue above red) and under the cap. Iterate
+## because raising blue can push the luminance over the cap, and capping can pull
+## the gap back under COOL_GAP; a red-channel-saturating tint is scaled down
+## instead, because blue cannot be raised past 1.0 to beat it.
+static func _cool(c: Color) -> Color:
+	var r: float = clampf(c.r, 0.0, 1.0)
+	var g: float = clampf(c.g, 0.0, 1.0)
+	var b: float = clampf(c.b, 0.0, 1.0)
+	for _i in 4:
+		b = maxf(b, minf(r + COOL_GAP, 1.0))
+		if b < r + COOL_GAP:
+			var s: float = (1.0 - COOL_GAP) / maxf(r, 1e-6)
+			r *= s
+			g *= s
+			b = r + COOL_GAP
+		var l: float = 0.2126 * r + 0.7152 * g + 0.0722 * b
+		if l > LUM_CAP:
+			var k: float = LUM_CAP / l
+			r *= k
+			g *= k
+			b *= k
+	return Color(r, g, b, 1.0)
 
 
 ## Size class for a measured whale (the whaling loop uses it for the purse).
@@ -462,7 +552,7 @@ static func _body(out: Array, ctx: Dictionary) -> void:
 			var th: float = TAU * float(s) / float(n_sd)
 			pts.append(_surface(t, th, ctx))
 			nrm.append(_normal(t, th, ctx))
-			cols.append(_shade(sin(th)))
+			cols.append(_shade(sin(th), ctx["pal"]))
 		rings.append({"p": pts, "n": nrm, "c": cols})
 	_skin_grid(out, rings)
 	# close both ends: each ends in a 5 cm ring, capped by a fan, so the loft is
@@ -472,10 +562,12 @@ static func _body(out: Array, ctx: Dictionary) -> void:
 
 
 ## u = (sin(theta)+1)/2 runs 0 at the belly to 1 at the spine. Piecewise linear,
-## so no band edge is ever a step.
-static func _shade(sin_th: float) -> Color:
+## so no band edge is ever a step. `pal` is a resolved palette() result, so the
+## tint reaches every vertex through this one function.
+static func _shade(sin_th: float, pal: Dictionary) -> Color:
 	var u: float = clampf((sin_th + 1.0) * 0.5, 0.0, 1.0)
-	var stops: Array = [C_BELLY_LOW, C_BELLY, C_FLANK, C_BACK, C_BACK_HI]
+	var stops: Array = [pal["belly_low"], pal["belly"], pal["flank"],
+		pal["back"], pal["back_hi"]]
 	for i in RAMP_U.size() - 1:
 		if u <= float(RAMP_U[i + 1]):
 			var a: float = float(RAMP_U[i])
@@ -546,14 +638,14 @@ static func _jaw_mesh(jaw_len: float, r_max: float, ctx: Dictionary) -> ArrayMes
 		for s in sides:
 			var a: float = TAU * float(s) / float(sides)
 			pts.append(Vector3(cos(a) * w, cy + sin(a) * h, z))
-			cols.append(_shade(sin(a) * 0.85 - 0.25))
+			cols.append(_shade(sin(a) * 0.85 - 0.25, ctx["pal"]))
 		rings.append({"p": pts, "c": cols})
 	# the snout end collapses to one point so the jaw tips round, never a disc
 	var tip: Array = []
 	var tipc: Array = []
 	for s in sides:
 		tip.append(Vector3(0.0, cy, jaw_len))
-		tipc.append(_shade(-0.55))
+		tipc.append(_shade(-0.55, ctx["pal"]))
 	rings.append({"p": tip, "c": tipc})
 	_skin_grid(out, _with_normals(rings))
 	return _mesh_of(out)
@@ -561,7 +653,7 @@ static func _jaw_mesh(jaw_len: float, r_max: float, ctx: Dictionary) -> ArrayMes
 
 ## Tail fluke: one horizontal wing, two lobes, a notch at the centre, cambered
 ## tips. Local origin is the root's leading edge, span along X, chord back along -Z.
-static func _fluke_mesh(span: float, chord: float) -> ArrayMesh:
+static func _fluke_mesh(span: float, chord: float, pal: Dictionary) -> ArrayMesh:
 	var out: Array = _new_buf()
 	var sections: int = 8
 	var sides: int = 10
@@ -582,7 +674,7 @@ static func _fluke_mesh(span: float, chord: float) -> ArrayMesh:
 			pts.append(Vector3(x, yc + sin(a) * th, zc + cos(a) * c * 0.5))
 			# the fluke carries the same dark cape as the back on its upper face,
 			# pale underneath: a white blade on top read as a machine part
-			cols.append(_shade(sin(a) * 1.15 - 0.05))
+			cols.append(_shade(sin(a) * 1.15 - 0.05, pal))
 		rings.append({"p": pts, "c": cols})
 	var rn: Array = _with_normals(rings)
 	_skin_grid(out, rn)
@@ -593,7 +685,8 @@ static func _fluke_mesh(span: float, chord: float) -> ArrayMesh:
 
 
 ## One pectoral flipper: a flat paddle out to +-X, swept back and angled down.
-static func _flipper_mesh(side: float, fl: float, r_max: float) -> ArrayMesh:
+static func _flipper_mesh(side: float, fl: float, r_max: float,
+		pal: Dictionary) -> ArrayMesh:
 	var out: Array = _new_buf()
 	var sections: int = 5
 	var sides: int = 10
@@ -610,7 +703,7 @@ static func _flipper_mesh(side: float, fl: float, r_max: float) -> ArrayMesh:
 		for s in sides:
 			var a: float = TAU * float(s) / float(sides)
 			pts.append(Vector3(x, y + sin(a) * th, z + cos(a) * chord * 0.5))
-			cols.append(_shade(sin(a) * 0.8 - 0.2))
+			cols.append(_shade(sin(a) * 0.8 - 0.2, pal))
 		rings.append({"p": pts, "c": cols})
 	var rn: Array = _with_normals(rings)
 	_skin_grid(out, rn)
