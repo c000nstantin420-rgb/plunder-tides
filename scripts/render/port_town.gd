@@ -2,39 +2,146 @@ extends RefCounted
 ## PortTown — one merged ArrayMesh per harbour town.
 ##
 ## build(world, port) is the entry point main.gd calls (_sync_towns). It plans the town
-## from city_gen.gd (quay along the coast, spine road, plots, lighthouse, walls), builds
-## every building with buildings.gd straight into ONE SurfaceTool and commits a single
-## vertex-coloured ArrayMesh, so a whole town costs one draw call for the town plus one
-## for the additive chimney smoke.
+## from city_gen.gd (quay along the coast, spine road, plots, lighthouse, walls), then
+## builds every building, street, prop and harbour fixture straight into ONE SurfaceTool
+## and commits a single vertex-coloured ArrayMesh — a whole town is one draw call for the
+## town plus one for the additive chimney smoke.
 ##
 ## The mesh is built in WORLD space (same convention as the old implementation and as
 ## terrain_chunks), so main.gd can hang it off a node at the origin. Per port it is built
 ## once and cached; `build_count()` exposes how many meshes were actually generated, which
 ## the test uses to prove the rebuild guard works.
 ##
-## Smoke: 8-14 puffs, one baked quad each, in a second surface with an additive unshaded
+## -------------------------------------------------------------------- art rules
+## Everything below is a measured rule, not a taste:
+##
+##  * BUILDINGS — every house, warehouse and tavern is a timber-framed box: a stone plinth
+##    proud of the wall, a real gable roof with two slopes and a 0.42..0.78 m overhang with
+##    a hanging fascia, recessed window openings (the pane sits WIN_RECESS behind the wall
+##    plane, so the reveals are real geometry), a door and a doorstep. Three silhouettes:
+##    a tall narrow house, a wide warehouse and a tavern with a sign bracket. Framing is a
+##    tier of the detail ladder: the shell tier is 96 verts, the richest 348.
+##  * STREETS — the town's runs are simplified, stitched into one connected ribbon (no run
+##    may end in grass) and laid with a kerb KERB_H proud of the deck. Every building's
+##    doorstep lands on the kerb line.
+##  * HARBOUR — the stone quay keeps its coping; on top of it stand 3..6 bollards, 2..4
+##    cargo stacks that follow the quay line and (on every non-village port) the crane; the
+##    breakwater is 8..14 rocks.
+##  * PROPS — 3 lamp posts on the spine, 6..10 barrels/crates along the streets, 2..4
+##    striped market awnings (two alternating canvas colours) and a well in the square.
+##  * BUDGET — every town is built under VERT_BUDGET vertices. Buildings are built last and
+##    their detail tier is chosen from what is actually left, so the budget holds for any
+##    town size instead of for the towns the tests happen to use.
+##
+## Smoke: 8..10 puffs, one baked quad each, in a second surface with an additive unshaded
 ## shader. UV carries the quad corner (soft edge), UV2 carries (phase, radius), so the puffs
-## rise 7 m over 7.5 s and are carried 2.8 m downwind (+X in port space) before they fade —
-## from TIME alone, zero CPU per frame, zero allocation, one extra draw call. main.gd only
-## receives a mesh, so a node-driven MultiMesh or a 10 Hz CPU rebuild is impossible without
-## touching it, and both would cost more; this path is one extra draw call and nothing else.
+## rise SMOKE_RISE metres over SMOKE_LIFE seconds and are carried SMOKE_DRIFT metres
+## downwind (+X in port space) while their alpha ramps SMOKE_ALPHA -> 0.0 — from TIME
+## alone, zero CPU per frame, zero allocation, one extra draw call.
 
 const CityGen = preload("res://scripts/render/city_gen.gd")
 const Buildings = preload("res://scripts/render/buildings.gd")
 
-## Smoke: 8..14 puffs in total, split over 1..3 chimneys as staggered columns. Each puff is
+# ---------------------------------------------------------------- measurable art rules
+
+## Hard ceilings. A town that grew past these would stutter on a Pi 5, so the detail tier
+## of every building is chosen from the vertices actually left when the town is built.
+const VERT_BUDGET := 26000
+const TRI_BUDGET := 12000
+const BUILD_MS_BUDGET := 150
+
+## Roof overhang, measured from the wall face to the eave. Below 0.4 m the roof reads as a
+## lid; above 0.8 m it reads as a mushroom.
+const OV_MIN := 0.42
+const OV_MAX := 0.78
+const FASCIA_H := 0.26            # how far the fascia hangs below the eave
+## Stone plinth under every building: proud of the wall by PLINTH_PROUD, PLINTH_H tall.
+const PLINTH_H := 0.55
+const PLINTH_PROUD := 0.14
+## Window openings are real holes: the pane sits WIN_RECESS behind the wall plane and the
+## four reveals are emitted, so the recess survives the merge.
+const WIN_RECESS := 0.16
+## Timber framing member widths (verticals are a little fatter than the braces).
+const TIMBER_V := 0.20
+const TIMBER_D := 0.17
+const TIMBER_PROUD := 0.035
+
+## Street ribbon. The kerb stands KERB_H proud of the deck and is KERB_W wide; both are
+## asserted off the merged mesh.
+const STREET_W := 5.0
+const KERB_H := 0.18
+const KERB_W := 0.30
+const KERB_COL := Color(0.58, 0.56, 0.50)
+const KERB_FACE := Color(0.42, 0.40, 0.36)
+const STEP_COL := Color(0.50, 0.48, 0.43)
+const PATH_COL := Color(0.46, 0.44, 0.39)
+## Street stitching: a run endpoint is joined to the nearest street vertex or terminator
+## within LINK_MAX; a run may never end further from anything than that. A run that runs out
+## of the town ends at a building's footprint edge instead, within LINK_DOOR_MAX.
+const LINK_MAX := 34.0
+const LINK_DOOR_MAX := 26.0
+const LINK_TOL := 0.75
+const SIMPLIFY_TOL := 0.30
+## A doorstep reaches the kerb on its own up to this far; beyond it a flagged path does.
+const DOOR_DIRECT_MAX := 2.8
+const STEP_H := 0.30
+const STEP_W := 1.7
+
+## Harbour furniture counts (the ranges the test pins).
+const LAMP_COUNT := 3
+const BOLLARD_MIN := 3
+const BOLLARD_MAX := 6
+const QUAY_STACK_MIN := 2
+const QUAY_STACK_MAX := 4
+const PROP_MIN := 6
+const PROP_MAX := 10
+const AWNING_MIN := 2
+const AWNING_MAX := 4
+const ROCK_MIN := 8
+const ROCK_MAX := 14
+const AWNING_COL_A := Color(0.74, 0.26, 0.20)
+const AWNING_COL_B := Color(0.88, 0.83, 0.66)
+const BOLLARD_COL := Color(0.17, 0.18, 0.20)
+const SIGN_COL := Color(0.86, 0.79, 0.42)
+const LAMP_COL := Color(1.00, 0.72, 0.28)
+const CARGO_A := Color(0.46, 0.34, 0.20)
+const CARGO_B := Color(0.38, 0.28, 0.17)
+const ROCK_COL := Color(0.40, 0.39, 0.36)
+const ROCK_DARK := Color(0.30, 0.30, 0.28)
+
+## Building detail tiers, cheapest first, and what each one costs in vertices. The town
+## hands every building the richest tier that fits the budget it has left. The numbers are
+## the measured worst case per silhouette (see tests/test_city_art.gd), so a town can never
+## overspend: a house is cheaper than a tavern at every tier.
+const COST_DETAIL := {
+	"house": [96, 144, 216, 324],
+	"warehouse": [96, 156, 228, 336],
+	"tavern": [96, 168, 240, 348],
+}
+## The most any building costs at a tier, whichever silhouette it is.
+const COST_MAX := [96, 168, 240, 348]
+const DETAIL_SHELL := 0      # plinth, four walls, gable roof, door
+const DETAIL_WINDOW := 1     # + a punched street facade with one recessed window
+const DETAIL_TIMBER := 2     # + timber framing on both long facades, chimney
+const DETAIL_FULL := 3       # + flank framing, a second window and flat flank panes
+
+## Smoke: 8..10 puffs in total, split over 1..3 chimneys as staggered columns. Each puff is
 ## ONE horizontal quad (6 verts) in a second surface with an additive unshaded shader. UV
 ## carries the quad corner (soft edge), UV2 carries (phase, radius), so the puffs rise,
 ## drift downwind and fade from TIME alone — zero CPU per frame, zero allocation, one extra
 ## draw call. main.gd only receives a mesh, so a node-driven MultiMesh or a 10 Hz CPU
 ## rebuild is impossible without touching it, and both would cost more.
 const SMOKE_LIFE := 7.5
-const SMOKE_RISE := 7.0          # metres over one lifetime: slower than the old 12 m/6 s
+const SMOKE_RISE := 7.0          # metres over one lifetime
 const SMOKE_DRIFT := 2.8         # metres of downwind drift per lifetime
 const SMOKE_MIN_PUFFS := 8
-const SMOKE_MAX_PUFFS := 22
+const SMOKE_MAX_PUFFS := 10
 const SMOKE_R_MIN := 2.6
 const SMOKE_R_MAX := 4.2
+## The puffs used to fade in from zero and peak at 0.85 — a grey ghost. They now start at
+## half strength the moment they leave the chimney and ramp down to nothing, so a column
+## reads as a column instead of a smudge.
+const SMOKE_ALPHA := 0.5
 const QUAY_DECK_Y := 1.05
 const GROUND_SINK := 0.25
 
@@ -47,11 +154,12 @@ const SMOKE_SHADER := """
 shader_type spatial;
 render_mode unshaded, blend_mix, depth_draw_never, shadows_disabled, cull_disabled;
 
-uniform float rise_amount = 11.0;
+uniform float rise_amount = 7.0;
 uniform float life_time = 7.5;
-uniform float drift = 3.6;
+uniform float drift = 2.8;
+uniform float alpha_start = 0.5;
 uniform vec3 wind_dir = vec3(1.0, 0.0, 0.0);
-uniform vec3 smoke_tint : source_color = vec3(0.34, 0.32, 0.30);
+uniform vec3 smoke_tint : source_color = vec3(0.62, 0.62, 0.64);
 
 void vertex() {
 	// the phase and radius come baked in UV2, so every puff keeps its own rhythm
@@ -67,15 +175,19 @@ void vertex() {
 	// downwind drift: every puff is carried along +X of port space as it climbs
 	xz += wind_dir.xz * (ph * drift);
 	VERTEX = vec3(xz.x, VERTEX.y + ph * rise_amount, xz.y);
-	float fade = (1.0 - ph) * smoothstep(0.0, 0.10, ph);
-	COLOR = vec4(smoke_tint, fade * 0.85);
+	// alpha ramps from alpha_start at the chimney mouth to 0.0 when the puff is spent
+	float fade = alpha_start * (1.0 - ph);
+	COLOR = vec4(smoke_tint, fade);
 }
 
 void fragment() {
 	vec2 d = UV * 2.0 - 1.0;
 	float r2 = dot(d, d);
+	// a firm core with a soft rim, so the puff holds its shape at 240 m instead of washing
+	// out into the sky
+	float core = 1.0 - smoothstep(0.18, 0.95, r2);
 	ALBEDO = smoke_tint;
-	ALPHA = clamp(COLOR.a * (1.0 - smoothstep(0.0, 1.0, r2)) * 1.35, 0.0, 1.0);
+	ALPHA = clamp(COLOR.a * core, 0.0, 1.0);
 }
 """
 
@@ -102,7 +214,7 @@ static func build(world, port: Dictionary) -> ArrayMesh:
 
 
 ## Same as build() but returns the numbers the tests and STATUS notes care about:
-## {mesh, verts, plots, smoke, quay_points, tier, builds, key}.
+## {mesh, verts, plots, smoke, quay_points, tier, builds, key, streets, doors, props, ...}.
 static func build_info(world, port: Dictionary) -> Dictionary:
 	var key: String = _key(world, port)
 	if _cache.has(key):
@@ -151,6 +263,22 @@ static func _key(world, port: Dictionary) -> String:
 	return "%d|%s|%d|%d" % [id, String(port.get("id", "port")), int(round(pos.x)), int(round(pos.y))]
 
 
+## Commit one section and merge it into the town SurfaceTool, returning exactly how many
+## vertices it added. The section cost is what the building budget is spent from, so it has
+## to be measured rather than guessed.
+static func _add_section(st: SurfaceTool, fn: Callable) -> int:
+	var sub := SurfaceTool.new()
+	sub.begin(Mesh.PRIMITIVE_TRIANGLES)
+	fn.call(sub)
+	var m: ArrayMesh = sub.commit()
+	if m == null or m.get_surface_count() < 1:
+		return 0
+	var n: int = m.surface_get_arrays(0)[Mesh.ARRAY_VERTEX].size()
+	if n > 0:
+		st.append_from(m, 0, Transform3D.IDENTITY)
+	return n
+
+
 static func _build(world, port: Dictionary) -> Dictionary:
 	var rng := RandomNumberGenerator.new()
 	rng.seed = hash(String(port.get("id", "port"))) + 7717
@@ -176,37 +304,38 @@ static func _build(world, port: Dictionary) -> Dictionary:
 
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var used: int = 0
 
-	# --- quay: wall, deck, proud cap and mooring posts along the waterline
+	# --- quay: wall, deck, proud coping and mooring posts along the waterline
 	var quay_line: Array = plan.get("quay_line", [])
 	var inland: Vector2 = plan.get("inland", Vector2(0.0, 1.0))
 	var quay_mid: Vector2 = plan.get("mid", land)
 	if quay_line.size() >= 2:
-		Buildings.quay_into(st, Transform3D.IDENTITY, rng, quay_line,
-			float(plan.get("quay_depth", 9.0)), inland, QUAY_DECK_Y)
-		# --- jetty out towards the anchorage, so the harbour reads as a harbour
+		used += _add_section(st, func(s: SurfaceTool) -> void:
+			Buildings.quay_into(s, Transform3D.IDENTITY, rng, quay_line,
+				float(plan.get("quay_depth", 9.0)), inland, QUAY_DECK_Y))
+		# --- jetty out towards the anchorage, so the harbour reads as a harbour. It is
+		# clamped short: a 60 m boardwalk ate a tenth of the vertex budget for nothing.
 		var sea_dir: Vector2 = -inland
 		var reach: float = (pos - quay_mid).dot(sea_dir)
-		var plen: float = clampf(reach * 0.72, 12.0, 64.0)
+		var plen: float = clampf(reach * 0.55, 10.0, 26.0)
 		var root: Vector2 = quay_mid + sea_dir * 0.6
 		var jetty := Transform3D(Basis(Vector3.UP, atan2(sea_dir.x, sea_dir.y)),
 			Vector3(root.x, 0.0, root.y))
-		Buildings.pier_into(st, jetty, rng, plen, 3.4, QUAY_DECK_Y - 0.05)
+		used += _add_section(st, func(s: SurfaceTool) -> void:
+			Buildings.pier_into(s, jetty, rng, plen, 3.4, QUAY_DECK_Y - 0.05))
 
-	# --- breakwater: the rock mole that closes the harbour mouth
+	# --- breakwater: the rock mole that closes the harbour mouth, 8..14 stones
 	var breakwater: Array = plan.get("breakwater", [])
+	var rocks: int = 0
 	if breakwater.size() >= 2:
-		Buildings.breakwater_into(st, Transform3D.IDENTITY, rng, breakwater, 5.4, 0.9)
+		rocks = clampi(breakwater.size(), ROCK_MIN, ROCK_MAX)
+		used += _add_section(st, func(s: SurfaceTool) -> void:
+			_rocks_into(s, rng, breakwater, rocks))
 
-	# --- streets: a ribbon lifted off the ground and a shade darker than the terrain, so a
-	# road still reads as a road from the game camera
-	var road_verts: int = 0
-	var roads: Array = plan.get("roads", [])
-	for road in roads:
-		var edges: Array = _road_edges(land_at, road, 5.0)
-		if edges[0].size() >= 2:
-			road_verts += (mini(edges[0].size(), edges[1].size()) - 1) * 18
-			Buildings.road_into(st, Transform3D.IDENTITY, rng, edges[0], edges[1], 5.0)
+	# --- streets: one connected ribbon with a kerb, stitched so no run ends in grass
+	var streets: Dictionary = _streets_into(st, plan, land_at)
+	used += int(streets["verts"])
 
 	# --- harbour crane, standing on the quay deck with its jib over the water
 	var crane_p: Vector2 = plan.get("crane", Vector2(INF, INF))
@@ -214,107 +343,119 @@ static func _build(world, port: Dictionary) -> Dictionary:
 	if has_crane:
 		var crane_xf := Transform3D(Basis(Vector3.UP, float(plan.get("sea_rot", 0.0))),
 			Vector3(crane_p.x, QUAY_DECK_Y - 0.14, crane_p.y))
-		Buildings.crane_into(st, crane_xf, rng, rng.randf_range(7.2, 8.6))
+		used += _add_section(st, func(s: SurfaceTool) -> void:
+			Buildings.crane_into(s, crane_xf, rng, rng.randf_range(7.2, 8.6)))
 
-	# --- buildings
-	var smoke_anchors: Array = []
+	# --- plot walk: ground stats and the building specs are fixed before anything is built,
+	# so the town knows how deep every building is (the doorstep chains need it)
 	var plots: Array = plan.get("plots", [])
-	var built: int = 0
-	# house-variance bookkeeping: what this town actually built, so the histogram the test
-	# reads is measured from the same parameters the meshes were made with
 	var hist: Dictionary = {"houses": 0, "pitch_classes": {}, "pitch_deg": [], "roofs": {},
-		"storeys": {}, "widths": [], "depths": []}
+		"storeys": {}, "widths": [], "depths": [], "kinds": {}}
+	var specs: Array = []
+	var spec_by_plot: Dictionary = {}
+	var b_plots: Array = []
 	var house_i: int = 0
 	var salt_pitch: int = rng.randi_range(0, 11)
 	var salt_roof: int = rng.randi_range(0, 11)
+	var gys: Array = []
 	for plot in plots:
 		var p: Vector2 = plot["pos"]
 		var size: Vector2 = plot["size"]
 		var rot: float = float(plot.get("rot", 0.0))
-		var kind: String = String(plot.get("kind", "house"))
-		# stand the building on its highest footprint corner and fill the slope underneath
-		# with masonry, so nothing floats on a hillside and nothing is half buried
 		var gs: Vector3 = _ground_stats(land_at, p, size, rot)
+		gys.append(gs)
+		var kind: String = String(plot.get("kind", "house"))
+		if kind == "house" or kind == "tavern" or kind == "warehouse":
+			var spec: Dictionary = spec_for(plot, rng, house_i, salt_pitch, salt_roof,
+				gs.y - GROUND_SINK)
+			spec["slope"] = gs.y - gs.x
+			spec["plot_index"] = gys.size() - 1
+			b_plots.append(plot)
+			specs.append(spec)
+			spec_by_plot[gys.size() - 1] = specs.size() - 1
+			house_i += 1
+
+	var smoke_anchors: Array = []
+	var built: int = 0
+	for i in plots.size():
+		var plot: Dictionary = plots[i]
+		var p: Vector2 = plot["pos"]
+		var size: Vector2 = plot["size"]
+		var rot: float = float(plot.get("rot", 0.0))
+		var kind: String = String(plot.get("kind", "house"))
+		var gs: Vector3 = gys[i]
 		var gy: float = gs.y - GROUND_SINK
 		var xf := Transform3D(Basis(Vector3.UP, rot), Vector3(p.x, gy, p.y))
-		var slope: float = gs.y - gs.x
-		if slope > 0.45 and kind != "wall":
-			Buildings.box(st, xf, Vector3(0.0, -slope * 0.5 - 0.35, 0.0),
-				Vector3(size.x * 0.98, slope + 0.9, size.y * 0.98), Buildings.C_STONE_DARK)
-		var top: float = 0.0
 		match kind:
-			"warehouse":
-				top = rng.randf_range(7.2, 10.2)
-				Buildings.warehouse_into(st, xf, rng, size.x, size.y, top)
-			"tavern":
-				top = rng.randf_range(4.9, 6.2)
-				Buildings.house_into(st, xf, rng, size.x, size.y, top, 2)
-				var roof_xf := xf * Transform3D(Basis(), Vector3(0.0, top - 0.05, 0.0))
-				Buildings.palm_roof_into(st, roof_xf, rng, size.x * 1.04, size.y * 1.04, 2.35)
-				top += 2.3
-			"church":
-				top = rng.randf_range(8.6, 10.4)
-				Buildings.church_into(st, xf, rng, size.x, size.y, top)
 			"lighthouse":
-				top = rng.randf_range(13.0, 18.5)
-				Buildings.lighthouse_into(st, xf, rng, top)
+				used += _add_section(st, func(s: SurfaceTool) -> void:
+					Buildings.lighthouse_into(s, xf, rng, rng.randf_range(13.0, 18.5)))
+			"church":
+				used += _add_section(st, func(s: SurfaceTool) -> void:
+					Buildings.church_into(s, xf, rng, size.x, size.y, rng.randf_range(8.6, 10.4)))
 			"market":
-				Buildings.market_stalls_into(st, xf, rng, rng.randi_range(3, 5))
-				Buildings.market_well_into(st, xf * Transform3D(Basis(), Vector3(0, 0, -0.6)),
-					rng, 2.2)
-				top = 3.0
+				used += _add_section(st, func(s: SurfaceTool) -> void:
+					Buildings.market_well_into(s, xf * Transform3D(Basis(), Vector3(0, 0, -0.6)),
+						rng, 2.2))
 			"guard":
-				top = rng.randf_range(4.6, 5.6)
-				Buildings.guard_post_into(st, xf, rng, size.x, size.y, top)
+				used += _guard_into(st, xf, rng, size.x, size.y)
 			"wall":
-				Buildings.wall_segment_into(st, xf, rng, size.x, 3.2)
-				top = 3.2
+				used += _wall_into(st, xf, rng, size.x)
 			_:
-				# one street, many silhouettes: the pitch class, the roof palette and the
-				# storey count advance on strides coprime with their palette size, so they
-				# cycle through the whole palette instead of repeating, and the histogram
-				# below records exactly what was built
-				var storeys: int = 1 if (house_i % 2 == 0) else 2
-				var pitch_i: int = posmod(house_i * 2 + salt_pitch, Buildings.PITCH_CLASSES.size())
-				var roof_i: int = posmod(house_i * 5 + salt_roof, Buildings.ROOF_COLS.size())
-				# gabled, hipped and gabled-X in rotation: one style alone made the
-				# streets read as identical boxes in the screenshot pass
-				var style_i: int = posmod(house_i * 3 + salt_pitch, 3)
-				var hw: float = size.x * rng.randf_range(0.94, 1.06)
-				var hd: float = size.y * rng.randf_range(0.94, 1.06)
-				top = rng.randf_range(7.4, 9.0) if storeys >= 2 else rng.randf_range(4.5, 6.0)
-				var roof_c: Color = Buildings.roof_colour_at(roof_i, rng)
-				Buildings.house_into(st, xf, rng, hw, hd, top, style_i,
-					{"storeys": storeys, "pitch": pitch_i, "roof": roof_c})
-				hist["houses"] = int(hist["houses"]) + 1
-				var pk: String = str(pitch_i)
-				hist["pitch_classes"][pk] = int(hist["pitch_classes"].get(pk, 0)) + 1
-				hist["pitch_deg"].append(snappedf(
-					Buildings.pitch_degrees(hw, top, 0, pitch_i, storeys), 0.1))
-				var pal: Color = Buildings.ROOF_COLS[roof_i]
-				var rk: String = pal.to_html(false)
-				hist["roofs"][rk] = int(hist["roofs"].get(rk, 0)) + 1
-				var sk: String = str(storeys)
-				hist["storeys"][sk] = int(hist["storeys"].get(sk, 0)) + 1
-				hist["widths"].append(hw)
-				hist["depths"].append(hd)
-				house_i += 1
-		if kind == "house" or kind == "tavern" or kind == "warehouse":
-			# doorstep apron: a stone pad from the front wall out to the street, so the
-			# houses do not read as pasted onto the grass beside a road they never touch
-			var inland_dir: Vector2 = Vector2(plan.get("inland", Vector2(0.0, -1.0)))
-			if inland_dir.length() < 0.01:
-				inland_dir = Vector2(0.0, -1.0)
-			var front: Vector2 = p - inland_dir.normalized() * (size.y * 0.5 + 0.85)
-			var pad_xf := Transform3D(Basis(Vector3.UP, rot),
-				Vector3(front.x, gy + 0.02, front.y))
-			Buildings.box(st, pad_xf, Vector3.ZERO,
-				Vector3(minf(size.x * 0.45, 3.4), 0.16, 1.9), Buildings.C_STONE_DARK)
-		built += 1
+				pass
+		hist["kinds"][kind] = int(hist["kinds"].get(kind, 0)) + 1
 		if kind == "house" or kind == "tavern" or kind == "warehouse" or kind == "church":
-			if smoke_anchors.size() < SMOKE_MAX_PUFFS:
-				smoke_anchors.append(Vector3(p.x, gy + top + 0.6, p.y))
+			# the smoke leaves the top of the chimney, so the anchor is measured off the
+			# building's own spec instead of its footprint
+			var top: float = 9.0
+			var ch := Vector3.ZERO
+			if spec_by_plot.has(i):
+				var bs: Dictionary = specs[int(spec_by_plot[i])]
+				top = float(bs["h"])
+				ch = bs["chimney"]
+			smoke_anchors.append(Vector3(p.x + ch.x, gy + top + 0.75, p.y + ch.z))
 
+	# --- doorsteps: where every building's step lands on the kerb, fixed before the props
+	# are emitted (the props pay for them)
+	var chains: Array = door_chains(b_plots, specs, streets, land_at)
+	var props: Dictionary = _props_into(st, plan, streets, chains, land_at, rng)
+	used += int(props["verts"])
+
+	# --- buildings: every one of them gets the richest detail tier the budget still holds
+	var smoke_puffs: int = clampi(SMOKE_MIN_PUFFS + int(float(b_plots.size()) * 0.03),
+		SMOKE_MIN_PUFFS, SMOKE_MAX_PUFFS)
+	var budget: int = VERT_BUDGET - used - smoke_puffs * 6 - 64
+	var details: Array = _detail_plan(specs, budget, rng)
+	var detail_hist: Dictionary = {"0": 0, "1": 0, "2": 0, "3": 0}
+	for i in b_plots.size():
+		var plot: Dictionary = b_plots[i]
+		var spec: Dictionary = specs[i]
+		var p: Vector2 = plot["pos"]
+		var size: Vector2 = plot["size"]
+		var rot: float = float(plot.get("rot", 0.0))
+		var kind: String = String(plot.get("kind", "house"))
+		var xf := Transform3D(Basis(Vector3.UP, rot), Vector3(p.x, float(spec["gy"]), p.y))
+		var n: int = 0
+		if float(spec["slope"]) > 0.45:
+			# masonry under the footprint, so nothing floats on a hillside
+			n += _fill_into(st, xf, size, float(spec["slope"]))
+		var d: int = int(details[i])
+		n += timber_building(st, xf, spec, {"detail": d})
+		used += n
+		detail_hist[str(d)] = int(detail_hist.get(str(d), 0)) + 1
+		built += 1
+		# house-variance bookkeeping: what this town actually built, so the histogram the
+		# test reads is measured from the same parameters the meshes were made with
+		hist["houses"] = int(hist["houses"]) + 1
+		var pk: String = str(int(spec["pitch"]))
+		hist["pitch_classes"][pk] = int(hist["pitch_classes"].get(pk, 0)) + 1
+		hist["pitch_deg"].append(snappedf(float(spec["pitch_deg"]), 0.1))
+		var rk: String = (spec["roof"] as Color).to_html(false)
+		hist["roofs"][rk] = int(hist["roofs"].get(rk, 0)) + 1
+		var sk: String = str(int(spec["storeys"]))
+		hist["storeys"][sk] = int(hist["storeys"].get(sk, 0)) + 1
+		hist["widths"].append(float(spec["w"]))
+		hist["depths"].append(float(spec["d"]))
 	hist["width_var"] = _variance(hist["widths"])
 	hist["depth_var"] = _variance(hist["depths"])
 
@@ -330,8 +471,7 @@ static func _build(world, port: Dictionary) -> Dictionary:
 
 	# --- additive chimney smoke: one quad per puff, staggered into columns per chimney so a
 	# stack reads at 240 m, animated from TIME in the shader
-	var puffs: int = clampi(SMOKE_MIN_PUFFS + int(float(built) * 0.08),
-		SMOKE_MIN_PUFFS, SMOKE_MAX_PUFFS)
+	var puffs: int = smoke_puffs
 	var cols: int = clampi(1 + built / 18, 1, 3)
 	cols = mini(cols, smoke_anchors.size())
 	var phases: Array = []
@@ -375,50 +515,668 @@ static func _build(world, port: Dictionary) -> Dictionary:
 		"smoke_cols": cols,
 		"smoke_r_min": r_min,
 		"smoke_r_max": r_max,
+		"smoke_alpha": SMOKE_ALPHA,
 		"quay_points": quay_line.size(),
-		"road_verts": road_verts,
+		"road_verts": int(streets["verts"]),
 		"road_lift": Buildings.ROAD_LIFT,
 		"crane": has_crane,
 		"warehouses": int(plan.get("warehouses", 0)),
 		"breakwater_points": breakwater.size(),
+		"rocks": rocks,
 		"hist": hist,
 		"tier": int(plan.get("tier", 1)),
 		"plan": plan,
 		"land": land,
 		"shore_dir": shore_dir,
+		"streets": streets,
+		"doors": {"chains": chains, "direct": int(props.get("direct", 0)),
+			"paths": int(props.get("paths", 0))},
+		"props": props,
+		"buildings": {"details": details, "detail_hist": detail_hist,
+			"budget": budget},
 	}
 
 
-## Deterministic per-chimney phase offset, derived from the chimney's own position so the
-## same town always starts its columns at the same point in the cycle.
-static func _chimney_phase(anchors: Array, index: int) -> float:
-	if anchors.is_empty():
-		return 0.0
-	var a: Vector3 = anchors[posmod(index, anchors.size())]
-	return fposmod(a.x * 0.017 + a.z * 0.031, 1.0)
+## Every building starts at the shell tier and the town buys detail upwards while it fits:
+## first every house gets a window, then the timber framing, then the flank framing. The
+## order is rotated by a salted offset so the rich tier does not always land on the quay end.
+static func _detail_plan(specs: Array, budget: int, rng: RandomNumberGenerator) -> Array:
+	var n: int = specs.size()
+	var out: Array = []
+	var total: int = 0
+	for i in n:
+		out.append(DETAIL_SHELL)
+		total += _cost_of(specs[i], DETAIL_SHELL)
+	if n == 0:
+		return out
+	var off: int = rng.randi_range(0, n - 1)
+	for tier in [DETAIL_WINDOW, DETAIL_TIMBER, DETAIL_FULL]:
+		for k in n:
+			var i: int = (k + off) % n
+			if int(out[i]) != tier - 1:
+				continue
+			var cost: int = _cost_of(specs[i], tier)
+			var cur: int = _cost_of(specs[i], int(out[i]))
+			if total - cur + cost <= budget:
+				out[i] = tier
+				total += cost - cur
+	return out
 
 
-## (max - min) / mean of a numeric array: the percentage spread the tests read.
-static func _variance(values: Array) -> float:
-	if values.size() < 2:
-		return 0.0
-	var lo: float = INF
-	var hi: float = -INF
-	var sum: float = 0.0
-	for v in values:
-		var f: float = float(v)
-		lo = minf(lo, f)
-		hi = maxf(hi, f)
-		sum += f
-	var mean: float = sum / float(values.size())
-	if mean <= 0.0001:
-		return 0.0
-	return (hi - lo) / mean
+## What one building costs at a tier: the tier's own geometry plus the masonry skirt a
+## building on a slope needs.
+static func _cost_of(spec: Dictionary, tier: int) -> int:
+	var table: Array = COST_DETAIL.get(String(spec.get("kind", "house")), COST_MAX)
+	return int(table[tier]) + (24 if float(spec.get("slope", 0.0)) > 0.45 else 0)
 
 
-## Street edges: each side of the ribbon gets its own terrain height plus the lift, so a
-## street running across a slope is cut into the hill instead of levelling it, and it still
-## floats clear of the ground at the camera's distance.
+# ------------------------------------------------------------------- building specs
+
+## Everything random about one building, fixed before a single vertex is emitted. Keeping
+## the spec separate from the builder is what lets the town know how big each building will
+## be (for the doorstep chains) before it commits to building it.
+static func spec_for(plot: Dictionary, rng: RandomNumberGenerator, house_i: int,
+		salt_pitch: int, salt_roof: int, gy: float) -> Dictionary:
+	var kind: String = String(plot.get("kind", "house"))
+	var size: Vector2 = plot["size"]
+	var storeys: int = 1 if (house_i % 2 == 0) else 2
+	var pitch_i: int = posmod(house_i * 2 + salt_pitch, Buildings.PITCH_CLASSES.size())
+	var roof_i: int = posmod(house_i * 5 + salt_roof, Buildings.ROOF_COLS.size())
+	var roof: Color = Buildings.roof_colour_at(roof_i, rng)
+	var wall: Color = _wall_colour(rng)
+	var timber: Color = Buildings.C_WOOD_DARK.lerp(Buildings.C_WOOD, rng.randf() * 0.35)
+	var stone: Color = Buildings.C_STONE_DARK.lerp(Buildings.C_STONE_MID, rng.randf() * 0.5)
+	var ov: float = rng.randf_range(OV_MIN, OV_MAX)
+	# depth stride: a low-discrepancy walk across the allowed band, so a town of eight
+	# buildings still shows the full range of footprints instead of a narrow cluster
+	var d_scale: float = 0.80 + 0.30 * fposmod(float(house_i) * 0.38196601125, 1.0)
+	var w: float = 6.0
+	var d: float = 7.0
+	var h: float = 8.0
+	match kind:
+		"warehouse":
+			w = clampf(size.x * 1.05, 7.0, 13.5)
+			d = clampf(size.y * d_scale, 5.2, 9.2)
+			# a warehouse is WIDE: the ridge runs across it and h never outgrows the front
+			h = clampf(rng.randf_range(7.2, 9.6), 4.6, w / 1.15)
+		"tavern":
+			w = clampf(size.x * 1.0, 7.2, 9.8)
+			d = clampf(size.y * d_scale, 5.2, 9.2)
+			h = rng.randf_range(6.2, 7.6)
+		_:
+			# tall and narrow: h / w lands between 1.2 and 2.3, so the street reads as a row
+			# of gable ends instead of a row of sheds
+			w = clampf(size.x * 0.86, 4.8, 5.6)
+			d = clampf(size.y * d_scale, 5.2, 9.2)
+			h = rng.randf_range(8.6, 11.0) if storeys >= 2 else rng.randf_range(6.9, 8.1)
+	var wall_w: float = w - ov * 2.0
+	var wall_d: float = d - ov * 2.0
+	var wall_h: float = (h - PLINTH_H) * Buildings.wall_fraction(0, pitch_i, storeys)
+	var rise: float = maxf(h - PLINTH_H - wall_h, 0.10)
+	return {
+		"kind": kind,
+		"w": w, "d": d, "h": h, "overhang": ov,
+		"storeys": storeys, "pitch": pitch_i,
+		"pitch_deg": rad_to_deg(atan2(rise, maxf(w * 0.5, 0.05))),
+		"roof": roof, "wall": wall, "timber": timber, "stone": stone,
+		"wall_w": wall_w, "wall_d": wall_d, "wall_h": wall_h, "rise": rise,
+		"chimney": Vector3(rng.randf_range(-0.3, 0.3) * wall_w, 0.0,
+			rng.randf_range(-0.24, 0.24) * wall_d),
+		"gy": gy,
+		"slope": 0.0,
+		"sign": kind == "tavern",
+	}
+
+
+static func _wall_colour(rng: RandomNumberGenerator) -> Color:
+	var c: Color = Buildings.WALL_COLS[rng.randi_range(0, Buildings.WALL_COLS.size() - 1)]
+	return c.lerp(Color(1, 1, 1), rng.randf() * 0.12)
+
+
+# ------------------------------------------------------------------ cheap primitives
+
+static func _q(st: SurfaceTool, a: Vector3, b: Vector3, c: Vector3, d: Vector3,
+		col: Color) -> int:
+	st.set_color(col); st.add_vertex(a)
+	st.set_color(col); st.add_vertex(b)
+	st.set_color(col); st.add_vertex(c)
+	st.set_color(col); st.add_vertex(a)
+	st.set_color(col); st.add_vertex(c)
+	st.set_color(col); st.add_vertex(d)
+	return 6
+
+
+static func _tri(st: SurfaceTool, a: Vector3, b: Vector3, c: Vector3, col: Color) -> int:
+	st.set_color(col); st.add_vertex(a)
+	st.set_color(col); st.add_vertex(b)
+	st.set_color(col); st.add_vertex(c)
+	return 3
+
+
+## A quad whose normal is turned towards `want`: the town material is double sided, but a
+## flipped winding still makes the face light from behind, which is why every horizontal
+## face goes through here instead of being wound by hand.
+static func _q_want(st: SurfaceTool, a: Vector3, b: Vector3, c: Vector3, d: Vector3,
+		want: Vector3, col: Color) -> int:
+	if (b - a).cross(c - a).dot(want) < 0.0:
+		return _q(st, a, d, c, b, col)
+	return _q(st, a, b, c, d, col)
+
+
+static func _face_z(st: SurfaceTool, xf: Transform3D, z: float, x0: float, x1: float,
+		y0: float, y1: float, nz: float, col: Color) -> int:
+	return _q_want(st, xf * Vector3(x0, y0, z), xf * Vector3(x1, y0, z),
+		xf * Vector3(x1, y1, z), xf * Vector3(x0, y1, z), Vector3(0, 0, nz), col)
+
+
+static func _face_x(st: SurfaceTool, xf: Transform3D, x: float, z0: float, z1: float,
+		y0: float, y1: float, nx: float, col: Color) -> int:
+	return _q_want(st, xf * Vector3(x, y0, z0), xf * Vector3(x, y0, z1),
+		xf * Vector3(x, y1, z1), xf * Vector3(x, y1, z0), Vector3(nx, 0, 0), col)
+
+
+static func _face_y(st: SurfaceTool, xf: Transform3D, y: float, x0: float, x1: float,
+		z0: float, z1: float, ny: float, col: Color) -> int:
+	return _q_want(st, xf * Vector3(x0, y, z0), xf * Vector3(x1, y, z0),
+		xf * Vector3(x1, y, z1), xf * Vector3(x0, y, z1), Vector3(0, ny, 0), col)
+
+
+## A timber member laid on a vertical facade: a single quad, `width` thick, from a to b.
+## `axis` 0 puts the member on the plane z = plane (a and b are x/y), axis 1 on x = plane
+## (a and b are z/y).
+static func _plank(st: SurfaceTool, xf: Transform3D, axis: int, plane: float, nz: float,
+		a: Vector2, b: Vector2, width: float, col: Color) -> int:
+	var dv: Vector2 = b - a
+	if dv.length() < 0.0001:
+		return 0
+	var nv: Vector2 = Vector2(-dv.y, dv.x).normalized() * (width * 0.5)
+	var want := Vector3(0, 0, nz) if axis == 0 else Vector3(nz, 0, 0)
+	var p0: Vector3
+	var p1: Vector3
+	var p2: Vector3
+	var p3: Vector3
+	if axis == 0:
+		p0 = xf * Vector3(a.x + nv.x, a.y + nv.y, plane)
+		p1 = xf * Vector3(b.x + nv.x, b.y + nv.y, plane)
+		p2 = xf * Vector3(b.x - nv.x, b.y - nv.y, plane)
+		p3 = xf * Vector3(a.x - nv.x, a.y - nv.y, plane)
+	else:
+		p0 = xf * Vector3(plane, a.y + nv.y, a.x + nv.x)
+		p1 = xf * Vector3(plane, b.y + nv.y, b.x + nv.x)
+		p2 = xf * Vector3(plane, b.y - nv.y, b.x - nv.x)
+		p3 = xf * Vector3(plane, a.y - nv.y, a.x - nv.x)
+	return _q_want(st, p0, p1, p2, p3, want, col)
+
+
+## A tapered n-gon post (no bottom cap): `seg` side quads plus an n-gon top.
+static func _post(st: SurfaceTool, xf: Transform3D, base: Vector3, r0: float, r1: float,
+		h: float, seg: int, col: Color, cap_col: Color = Color(0, 0, 0, 0)) -> int:
+	var n: int = 0
+	var top: Color = col if cap_col.a <= 0.0 else cap_col
+	for i in seg:
+		var a0: float = TAU * float(i) / float(seg)
+		var a1: float = TAU * float(i + 1) / float(seg)
+		var p0: Vector3 = base + Vector3(cos(a0) * r0, 0.0, sin(a0) * r0)
+		var p1: Vector3 = base + Vector3(cos(a1) * r0, 0.0, sin(a1) * r0)
+		var q0: Vector3 = base + Vector3(cos(a0) * r1, h, sin(a0) * r1)
+		var q1: Vector3 = base + Vector3(cos(a1) * r1, h, sin(a1) * r1)
+		n += _q_want(st, xf * p0, xf * p1, xf * q1, xf * q0,
+			Vector3(p0.x + p1.x, 0.0, p0.z + p1.z), col)
+	for i in seg:
+		var a0: float = TAU * float(i) / float(seg)
+		var a1: float = TAU * float(i + 1) / float(seg)
+		n += _tri(st, xf * (base + Vector3(0.0, h, 0.0)),
+			xf * (base + Vector3(cos(a0) * r1, h, sin(a0) * r1)),
+			xf * (base + Vector3(cos(a1) * r1, h, sin(a1) * r1)), top)
+	return n
+
+
+## A slab (a box without a bottom face): four sides plus a top.
+static func _slab(st: SurfaceTool, xf: Transform3D, c: Vector3, sx: float, sy: float,
+		sz: float, col: Color, top_col: Color) -> int:
+	var n: int = 0
+	var hx: float = sx * 0.5
+	var hy: float = sy * 0.5
+	var hz: float = sz * 0.5
+	n += _face_z(st, xf, c.z + hz, c.x - hx, c.x + hx, c.y - hy, c.y + hy, 1.0, col)
+	n += _face_z(st, xf, c.z - hz, c.x - hx, c.x + hx, c.y - hy, c.y + hy, -1.0, col)
+	n += _face_x(st, xf, c.x + hx, c.z - hz, c.z + hz, c.y - hy, c.y + hy, 1.0, col)
+	n += _face_x(st, xf, c.x - hx, c.z - hz, c.z + hz, c.y - hy, c.y + hy, -1.0, col)
+	n += _face_y(st, xf, c.y + hy, c.x - hx, c.x + hx, c.z - hz, c.z + hz, 1.0, top_col)
+	return n
+
+
+# -------------------------------------------------------------------- facades
+
+## One long facade in the plane z = zf (local), facing nz, with a row of window openings.
+## `wins` is an Array of [x0, x1, y0, y1, lit]; the openings are real holes (the wall is
+## emitted as bands and piers around them) with four reveals and a pane WIN_RECESS back.
+## Returns {verts, piers}.
+static func _facade_z(st: SurfaceTool, xf: Transform3D, zf: float, nz: float, hw: float,
+		y0: float, y1: float, wins: Array, wall: Color, glass_lit: Color, glass_dim: Color,
+		recess: float, stone: Color) -> Dictionary:
+	if wins.is_empty():
+		return {"verts": _face_z(st, xf, zf, -hw, hw, y0, y1, nz, wall), "piers": [[-hw, hw]]}
+	var n: int = 0
+	var zin: float = zf - nz * recess
+	var wy0: float = INF
+	var wy1: float = -INF
+	for wv in wins:
+		wy0 = minf(wy0, float(wv[2]))
+		wy1 = maxf(wy1, float(wv[3]))
+	n += _face_z(st, xf, zf, -hw, hw, y0, wy0, nz, wall)
+	n += _face_z(st, xf, zf, -hw, hw, wy1, y1, nz, wall)
+	var xs: Array = []
+	for wv in wins:
+		xs.append([float(wv[0]), float(wv[1]), bool(wv[4])])
+	xs.sort_custom(func(a, b): return float(a[0]) < float(b[0]))
+	var piers: Array = []
+	var cursor: float = -hw
+	for wv in xs:
+		if float(wv[0]) > cursor + 0.02:
+			n += _face_z(st, xf, zf, cursor, float(wv[0]), wy0, wy1, nz, wall)
+			piers.append([cursor, float(wv[0])])
+		cursor = float(wv[1])
+	if cursor < hw - 0.02:
+		n += _face_z(st, xf, zf, cursor, hw, wy0, wy1, nz, wall)
+		piers.append([cursor, hw])
+	var jamb: Color = stone.darkened(0.10)
+	var sill: Color = stone.lightened(0.22)
+	for wv in xs:
+		var x0: float = float(wv[0])
+		var x1: float = float(wv[1])
+		var col: Color = glass_lit if bool(wv[2]) else glass_dim
+		n += _face_x(st, xf, x0, zin, zf, wy0, wy1, 1.0, jamb)
+		n += _face_x(st, xf, x1, zin, zf, wy0, wy1, -1.0, jamb)
+		n += _face_y(st, xf, wy0, x0, x1, minf(zf, zin), maxf(zf, zin), 1.0, sill)
+		n += _face_y(st, xf, wy1, x0, x1, minf(zf, zin), maxf(zf, zin), -1.0, sill)
+		n += _face_z(st, xf, zin, x0, x1, wy0, wy1, nz, col)
+	return {"verts": n, "piers": piers}
+
+
+## Timber framing on a facade that has no openings: n_v verticals spread across it and n_d
+## braces in the outer bays.
+static func _timber_plain(st: SurfaceTool, xf: Transform3D, axis: int, plane: float,
+		nz: float, a0: float, a1: float, y0: float, y1: float, n_v: int, n_d: int,
+		col: Color) -> int:
+	var n: int = 0
+	var span: float = a1 - a0
+	for i in n_v:
+		var t: float = (float(i) + 0.5) / float(n_v)
+		var x: float = a0 + span * t
+		n += _plank(st, xf, axis, plane, nz, Vector2(x, y0 + 0.06), Vector2(x, y1 - 0.06),
+			TIMBER_V, col)
+	for i in n_d:
+		var x0: float = a0 + span * 0.06
+		var x1: float = a0 + span * 0.30
+		var x2: float = a1 - span * 0.30
+		var x3: float = a1 - span * 0.06
+		if i % 2 == 0:
+			n += _plank(st, xf, axis, plane, nz, Vector2(x0, y0 + 0.10),
+				Vector2(x1, y0 + (y1 - y0) * 0.58), TIMBER_D, col)
+		else:
+			n += _plank(st, xf, axis, plane, nz, Vector2(x3, y0 + 0.10),
+				Vector2(x2, y0 + (y1 - y0) * 0.58), TIMBER_D, col)
+	return n
+
+
+# ------------------------------------------------------------------ buildings
+
+## Build one timber-framed building straight into the town SurfaceTool. `spec` comes from
+## spec_for(); `opts` may force a detail tier and any colour, which is what the test uses to
+## isolate one member type.
+static func timber_building(st: SurfaceTool, xf: Transform3D, spec: Dictionary,
+		opts: Dictionary = {}) -> int:
+	var n: int = 0
+	var kind: String = String(spec.get("kind", "house"))
+	var detail: int = clampi(int(opts.get("detail", DETAIL_FULL)), 0, DETAIL_FULL)
+	var w: float = float(spec["w"])
+	var d: float = float(spec["d"])
+	var h: float = float(spec["h"])
+	var ov: float = clampf(float(opts.get("overhang", spec["overhang"])), OV_MIN, OV_MAX)
+	var wall: Color = opts.get("wall", spec["wall"])
+	var timber: Color = opts.get("timber", spec["timber"])
+	var roof: Color = opts.get("roof", spec["roof"])
+	var stone: Color = opts.get("stone", spec["stone"])
+	var glass_lit: Color = opts.get("glass_lit", Buildings.C_GLASS)
+	var glass_dim: Color = opts.get("glass_dim", Buildings.C_GLASS_DIM)
+	var along_z: bool = kind != "warehouse"
+
+	var hw: float = w * 0.5
+	var hd: float = d * 0.5
+	var hww: float = (w - ov * 2.0) * 0.5
+	var hdd: float = (d - ov * 2.0) * 0.5
+	var footing: float = PLINTH_H
+	var wall_h: float = float(spec["wall_h"])
+	if absf(float(spec["overhang"]) - ov) > 0.001:
+		wall_h = (h - footing) * Buildings.wall_fraction(0, int(spec["pitch"]), int(spec["storeys"]))
+	var rise: float = maxf(h - footing - wall_h, 0.10)
+	var eave_y: float = footing + wall_h
+
+	# --- plinth: four faces proud of the wall plus a cap that closes the footprint
+	var pw: float = hww + PLINTH_PROUD
+	var pd: float = hdd + PLINTH_PROUD
+	n += _face_z(st, xf, pd, -pw, pw, 0.0, footing, 1.0, stone)
+	n += _face_z(st, xf, -pd, -pw, pw, 0.0, footing, -1.0, stone)
+	n += _face_x(st, xf, pw, -pd, pd, 0.0, footing, 1.0, stone)
+	n += _face_x(st, xf, -pw, -pd, pd, 0.0, footing, -1.0, stone)
+	n += _face_y(st, xf, footing, -pw, pw, -pd, pd, 1.0, stone.lightened(0.14))
+
+	# --- the street facade: recessed openings when the tier allows one
+	var n_win: int = 1
+	if detail >= DETAIL_FULL and hww * 2.0 >= 4.3:
+		n_win = 2
+	var win_w: float = clampf(hww * 0.42, 0.62, 1.02)
+	var win_y0: float = footing + wall_h * 0.52
+	var win_y1: float = win_y0 + minf(1.15, wall_h * 0.28)
+	var wins: Array = []
+	if detail >= DETAIL_WINDOW:
+		if n_win == 1:
+			wins.append([-win_w * 0.5, win_w * 0.5, win_y0, win_y1, true])
+		else:
+			var c: float = hww * 0.48
+			wins.append([-c - win_w * 0.5, -c + win_w * 0.5, win_y0, win_y1, true])
+			wins.append([c - win_w * 0.5, c + win_w * 0.5, win_y0, win_y1, false])
+	var front: Dictionary = _facade_z(st, xf, hdd, 1.0, hww, footing, eave_y, wins, wall,
+		glass_lit, glass_dim, WIN_RECESS, stone)
+	n += int(front["verts"])
+	# --- back and flanks: plain walls; the flat panes wait for the richest tier, where they
+	# still buy a lit window on the far side of the building for six vertices
+	n += _face_z(st, xf, -hdd, -hww, hww, footing, eave_y, -1.0, wall)
+	n += _face_x(st, xf, hww, -hdd, hdd, footing, eave_y, 1.0, wall)
+	n += _face_x(st, xf, -hww, -hdd, hdd, footing, eave_y, -1.0, wall)
+	if detail >= DETAIL_FULL:
+		var by: float = footing + wall_h * 0.52
+		var bh: float = minf(1.05, wall_h * 0.26)
+		n += _face_z(st, xf, -hdd - 0.03, -win_w * 0.5, win_w * 0.5, by, by + bh, -1.0,
+			glass_dim if n_win == 1 else glass_lit)
+		for sx in [-1.0, 1.0]:
+			n += _face_x(st, xf, sx * (hww + 0.03), -hdd * 0.20, hdd * 0.20, by, by + bh,
+				sx, glass_dim)
+
+	# --- gable roof: two slopes, an overhang past the wall and a hanging fascia
+	n += _gable_into(st, xf, eave_y, h, hw, hd, hww, hdd, roof, wall, along_z)
+
+	# --- timber framing: 2..4 verticals and 2..3 braces per facade
+	if detail >= DETAIL_TIMBER:
+		var piers: Array = front["piers"]
+		if piers.is_empty():
+			n += _timber_plain(st, xf, 0, hdd + TIMBER_PROUD, 1.0, -hww, hww, footing, eave_y,
+				3, 2, timber)
+		else:
+			var nv: int = clampi(piers.size(), 2, 4)
+			for i in nv:
+				var pc: float = (float(piers[i][0]) + float(piers[i][1])) * 0.5
+				n += _plank(st, xf, 0, hdd + TIMBER_PROUD, 1.0,
+					Vector2(pc, footing + 0.06), Vector2(pc, eave_y - 0.06), TIMBER_V, timber)
+			var d0: Array = piers[0]
+			var d1: Array = piers[piers.size() - 1]
+			n += _plank(st, xf, 0, hdd + TIMBER_PROUD, 1.0,
+				Vector2(float(d0[0]) + 0.12, footing + 0.10),
+				Vector2(float(d0[1]) - 0.12, footing + wall_h * 0.58), TIMBER_D, timber)
+			n += _plank(st, xf, 0, hdd + TIMBER_PROUD, 1.0,
+				Vector2(float(d1[1]) - 0.12, footing + 0.10),
+				Vector2(float(d1[0]) + 0.12, footing + wall_h * 0.58), TIMBER_D, timber)
+		n += _timber_plain(st, xf, 0, -hdd - TIMBER_PROUD, -1.0, -hww, hww, footing, eave_y,
+			3, 2, timber)
+	if detail >= DETAIL_FULL:
+		for sx in [-1.0, 1.0]:
+			n += _timber_plain(st, xf, 1, sx * (hww + TIMBER_PROUD), sx, -hdd, hdd,
+				footing, eave_y, 2, 2, timber)
+
+	# --- door: a dark leaf on the street facade
+	var door_w: float = minf(1.15, hww * 0.55)
+	var door_h: float = minf(2.10, wall_h * 0.55)
+	n += _face_z(st, xf, hdd + 0.02, -door_w, door_w, footing, footing + door_h, 1.0,
+		Buildings.C_DOOR)
+	n += _face_z(st, xf, hdd + 0.03, -door_w - 0.10, door_w + 0.10, footing + door_h,
+		footing + door_h + 0.16, 1.0, timber)
+
+	# --- chimney: two faces and a cap, just past the ridge
+	if detail >= DETAIL_TIMBER:
+		var ch: Vector3 = spec["chimney"]
+		var cy0: float = h - 0.35
+		var cy1: float = h + 0.72
+		n += _face_z(st, xf, ch.z + 0.31, ch.x - 0.31, ch.x + 0.31, cy0, cy1, 1.0,
+			Buildings.C_STONE_MID)
+		n += _face_x(st, xf, ch.x + 0.31, ch.z - 0.31, ch.z + 0.31, cy0, cy1, 1.0,
+			Buildings.C_STONE_MID)
+		n += _face_y(st, xf, cy1, ch.x - 0.36, ch.x + 0.36, ch.z - 0.36, ch.z + 0.36, 1.0,
+			Buildings.C_STONE_LIGHT)
+
+	# --- tavern sign bracket: a post, an arm and a hanging board
+	if kind == "tavern" and detail >= DETAIL_WINDOW:
+		var sy: float = footing + wall_h * 0.70
+		var sx: float = hww * 0.70
+		var reach: float = 1.15
+		n += _plank(st, xf, 0, hdd + 0.03, 1.0, Vector2(sx, sy - 1.30), Vector2(sx, sy),
+			TIMBER_V, timber)
+		n += _face_y(st, xf, sy, sx - 0.07, sx + 0.07, hdd, hdd + reach, 1.0, timber)
+		n += _face_x(st, xf, sx, hdd + reach - 0.62, hdd + reach - 0.04, sy - 1.02, sy - 0.16,
+			1.0, SIGN_COL)
+		n += _face_x(st, xf, sx, hdd + reach - 0.62, hdd + reach - 0.04, sy - 0.10, sy,
+			1.0, timber)
+
+	# --- warehouse hoist beam over the cargo door
+	if kind == "warehouse" and detail >= DETAIL_WINDOW:
+		n += _face_y(st, xf, footing + wall_h + 0.12, -0.17, 0.17, hdd, hdd + 1.5, 1.0, timber)
+		n += _face_z(st, xf, hdd + 1.5, -0.10, 0.10, footing + wall_h - 1.1,
+			footing + wall_h + 0.12, 1.0, Buildings.C_ROPE)
+	return n
+
+
+## The gable roof: two slopes from the eave line to the ridge, a gable triangle at each end
+## and a fascia hanging off both eaves. `ov` is the visible overhang past the wall face.
+static func _gable_into(st: SurfaceTool, xf: Transform3D, eave_y: float, ridge_y: float,
+		hw: float, hd: float, hww: float, hdd: float, roof: Color, wall: Color,
+		along_z: bool) -> int:
+	var n: int = 0
+	var fascia: Color = roof.darkened(0.34)
+	if along_z:
+		n += _q_want(st, xf * Vector3(-hw, eave_y, -hd), xf * Vector3(-hw, eave_y, hd),
+			xf * Vector3(0.0, ridge_y, hd), xf * Vector3(0.0, ridge_y, -hd),
+			Vector3(-1.0, 1.0, 0.0), roof)
+		n += _q_want(st, xf * Vector3(hw, eave_y, hd), xf * Vector3(hw, eave_y, -hd),
+			xf * Vector3(0.0, ridge_y, -hd), xf * Vector3(0.0, ridge_y, hd),
+			Vector3(1.0, 1.0, 0.0), roof)
+		n += _tri(st, xf * Vector3(-hww, eave_y, -hdd), xf * Vector3(hww, eave_y, -hdd),
+			xf * Vector3(0.0, ridge_y, -hdd), wall)
+		n += _tri(st, xf * Vector3(hww, eave_y, hdd), xf * Vector3(-hww, eave_y, hdd),
+			xf * Vector3(0.0, ridge_y, hdd), wall)
+		n += _q_want(st, xf * Vector3(-hw, eave_y, -hd), xf * Vector3(-hw, eave_y, hd),
+			xf * Vector3(-hw, eave_y - FASCIA_H, hd), xf * Vector3(-hw, eave_y - FASCIA_H, -hd),
+			Vector3(-1.0, 0.0, 0.0), fascia)
+		n += _q_want(st, xf * Vector3(hw, eave_y, hd), xf * Vector3(hw, eave_y, -hd),
+			xf * Vector3(hw, eave_y - FASCIA_H, -hd), xf * Vector3(hw, eave_y - FASCIA_H, hd),
+			Vector3(1.0, 0.0, 0.0), fascia)
+	else:
+		n += _q_want(st, xf * Vector3(-hw, eave_y, -hd), xf * Vector3(hw, eave_y, -hd),
+			xf * Vector3(hw, ridge_y, 0.0), xf * Vector3(-hw, ridge_y, 0.0),
+			Vector3(0.0, 1.0, -1.0), roof)
+		n += _q_want(st, xf * Vector3(hw, eave_y, hd), xf * Vector3(-hw, eave_y, hd),
+			xf * Vector3(-hw, ridge_y, 0.0), xf * Vector3(hw, ridge_y, 0.0),
+			Vector3(0.0, 1.0, 1.0), roof)
+		n += _tri(st, xf * Vector3(-hww, eave_y, -hdd), xf * Vector3(-hww, eave_y, hdd),
+			xf * Vector3(-hww, ridge_y, 0.0), wall)
+		n += _tri(st, xf * Vector3(hww, eave_y, hdd), xf * Vector3(hww, eave_y, -hdd),
+			xf * Vector3(hww, ridge_y, 0.0), wall)
+		n += _q_want(st, xf * Vector3(-hw, eave_y, -hd), xf * Vector3(hw, eave_y, -hd),
+			xf * Vector3(hw, eave_y - FASCIA_H, -hd), xf * Vector3(-hw, eave_y - FASCIA_H, -hd),
+			Vector3(0.0, 0.0, -1.0), fascia)
+		n += _q_want(st, xf * Vector3(hw, eave_y, hd), xf * Vector3(-hw, eave_y, hd),
+			xf * Vector3(-hw, eave_y - FASCIA_H, hd), xf * Vector3(hw, eave_y - FASCIA_H, hd),
+			Vector3(0.0, 0.0, 1.0), fascia)
+	return n
+
+
+## Masonry skirt under a building standing on a slope, so nothing floats. Four side faces
+## only: the top is under the building and the bottom is under the ground.
+static func _fill_into(st: SurfaceTool, xf: Transform3D, size: Vector2, slope: float) -> int:
+	var h: float = slope + 0.9
+	var sx: float = size.x * 0.98
+	var sz: float = size.y * 0.98
+	var y0: float = -slope - 0.80
+	var y1: float = y0 + h
+	var n: int = 0
+	n += _face_z(st, xf, sz * 0.5, -sx * 0.5, sx * 0.5, y0, y1, 1.0, Buildings.C_STONE_DARK)
+	n += _face_z(st, xf, -sz * 0.5, -sx * 0.5, sx * 0.5, y0, y1, -1.0, Buildings.C_STONE_DARK)
+	n += _face_x(st, xf, sx * 0.5, -sz * 0.5, sz * 0.5, y0, y1, 1.0, Buildings.C_STONE_DARK)
+	n += _face_x(st, xf, -sx * 0.5, -sz * 0.5, sz * 0.5, y0, y1, -1.0, Buildings.C_STONE_DARK)
+	return n
+
+
+## Curtain wall: body, walkway and merlons, a third of the cost of the old segment.
+static func _wall_into(st: SurfaceTool, xf: Transform3D, rng: RandomNumberGenerator,
+		length: float) -> int:
+	var n: int = 0
+	var hl: float = length * 0.5
+	var h: float = 3.2
+	var thick: float = 1.5
+	var wall: Color = Buildings.C_STONE.lerp(Buildings.C_STONE_MID, rng.randf() * 0.6)
+	n += _face_z(st, xf, thick * 0.5, -hl, hl, 0.0, h, 1.0, wall)
+	n += _face_z(st, xf, -thick * 0.5, -hl, hl, 0.0, h, -1.0, wall)
+	n += _face_x(st, xf, hl, -thick * 0.5, thick * 0.5, 0.0, h, 1.0, wall)
+	n += _face_x(st, xf, -hl, -thick * 0.5, thick * 0.5, 0.0, h, -1.0, wall)
+	n += _face_y(st, xf, h, -hl, hl, -thick * 0.5, thick * 0.5, 1.0, Buildings.C_STONE_LIGHT)
+	var merlons: int = maxi(2, int(length / 2.0))
+	for i in merlons:
+		var t: float = (float(i) + 0.5) / float(merlons)
+		var x: float = -hl + length * t
+		for sz in [-1.0, 1.0]:
+			var z: float = sz * (thick * 0.5 + 0.05)
+			n += _face_z(st, xf, z + sz * 0.18, x - 0.42, x + 0.42, h, h + 0.70, sz, wall)
+			n += _face_y(st, xf, h + 0.70, x - 0.42, x + 0.42, z - 0.18, z + 0.18, 1.0,
+				Buildings.C_STONE_LIGHT)
+	return n
+
+
+## Guard post: a stone blockhouse with a parapet, merlons and a lean-to.
+static func _guard_into(st: SurfaceTool, xf: Transform3D, rng: RandomNumberGenerator,
+		w: float, d: float) -> int:
+	var n: int = 0
+	var wall: Color = Buildings.C_STONE.lerp(Buildings.C_STONE_LIGHT, rng.randf() * 0.5)
+	var h: float = rng.randf_range(4.6, 5.6)
+	var hx: float = w * 0.5
+	var hz: float = d * 0.5
+	n += _face_z(st, xf, hz, -hx, hx, 0.0, h, 1.0, wall)
+	n += _face_z(st, xf, -hz, -hx, hx, 0.0, h, -1.0, wall)
+	n += _face_x(st, xf, hx, -hz, hz, 0.0, h, 1.0, wall)
+	n += _face_x(st, xf, -hx, -hz, hz, 0.0, h, -1.0, wall)
+	n += _face_y(st, xf, h, -hx, hx, -hz, hz, 1.0, Buildings.C_STONE_MID)
+	# parapet ring and merlons on the two long sides
+	for sz in [-1.0, 1.0]:
+		n += _face_z(st, xf, sz * (hz + 0.18), -hx - 0.18, hx + 0.18, h, h + 0.36, sz,
+			Buildings.C_STONE_MID)
+		var merlons: int = maxi(3, int(w / 1.7))
+		for i in merlons:
+			var t: float = (float(i) + 0.5) / float(merlons)
+			var x: float = -hx + w * t
+			n += _face_z(st, xf, sz * (hz + 0.18), x - 0.45, x + 0.45, h + 0.36, h + 0.86, sz,
+				wall)
+	n += _face_z(st, xf, hz + 0.03, -0.75, 0.75, 0.0, 2.0, 1.0, Buildings.C_DOOR)
+	for sx in [-1.0, 1.0]:
+		n += _face_x(st, xf, sx * (hx + 0.03), -0.22, 0.22, h * 0.55, h * 0.55 + 0.4, sx,
+			Buildings.C_DOOR)
+	# lean-to store against one flank
+	var lx: float = -hx - 0.9
+	n += _face_z(st, xf, hz, lx - 0.9, lx + 0.9, 0.0, 2.6, 1.0, Buildings.C_WOOD)
+	n += _face_x(st, xf, lx - 0.9, -1.6, 1.6, 0.0, 2.6, -1.0, Buildings.C_WOOD)
+	n += _face_y(st, xf, 2.6, lx - 0.9, lx + 0.9, -1.6, 1.6, 1.0, Buildings.C_WOOD_DARK)
+	return n
+
+
+# ------------------------------------------------------------------- streets
+
+## Simplify a polyline (Douglas-Peucker). A row street is sampled every 6 m along a nearly
+## straight coast; dropping the collinear samples halves the ribbon for free.
+static func _simplify(pts: Array, tol: float) -> Array:
+	var n: int = pts.size()
+	if n < 3:
+		return pts.duplicate()
+	var keep: Array = []
+	keep.resize(n)
+	for i in n:
+		keep[i] = false
+	keep[0] = true
+	keep[n - 1] = true
+	_simplify_rec(pts, 0, n - 1, tol, keep)
+	var out: Array = []
+	for i in n:
+		if bool(keep[i]):
+			out.append(pts[i])
+	return out
+
+
+static func _simplify_rec(pts: Array, i0: int, i1: int, tol: float, keep: Array) -> void:
+	var a: Vector2 = pts[i0]
+	var b: Vector2 = pts[i1]
+	var best: float = -1.0
+	var best_i: int = -1
+	for i in range(i0 + 1, i1):
+		var d: float = _seg_dist(pts[i], a, b)
+		if d > best:
+			best = d
+			best_i = i
+	if best > tol and best_i > 0:
+		keep[best_i] = true
+		_simplify_rec(pts, i0, best_i, tol, keep)
+		_simplify_rec(pts, best_i, i1, tol, keep)
+
+
+static func _seg_dist(p: Vector2, a: Vector2, b: Vector2) -> float:
+	var ab: Vector2 = b - a
+	var t: float = clampf((p - a).dot(ab) / maxf(ab.length_squared(), 0.0001), 0.0, 1.0)
+	return p.distance_to(a + ab * t)
+
+
+## Nearest point on a list of polylines to p: [point, distance, polyline index].
+static func _nearest_on(polylines: Array, p: Vector2) -> Array:
+	var best: Vector2 = Vector2.ZERO
+	var best_d: float = INF
+	var best_i: int = -1
+	for pi in polylines.size():
+		var line: Array = polylines[pi]
+		for i in maxi(0, line.size() - 1):
+			var a: Vector2 = line[i]
+			var b: Vector2 = line[i + 1]
+			var ab: Vector2 = b - a
+			var t: float = clampf((p - a).dot(ab) / maxf(ab.length_squared(), 0.0001), 0.0, 1.0)
+			var q: Vector2 = a + ab * t
+			var d: float = p.distance_to(q)
+			if d < best_d:
+				best_d = d
+				best = q
+				best_i = pi
+	return [best, best_d, best_i]
+
+
+## Nearest point on a polyline to p, measured on the polyline itself.
+static func _nearest_pt(line: Array, p: Vector2) -> Array:
+	return _nearest_on([line], p)
+
+
+## Point at a fraction of a polyline's arc length.
+static func _along(line: Array, t: float) -> Vector2:
+	if line.is_empty():
+		return Vector2.ZERO
+	var total: float = 0.0
+	for i in maxi(0, line.size() - 1):
+		total += (line[i + 1] as Vector2).distance_to(line[i])
+	if total <= 0.0001:
+		return line[0]
+	var want: float = clampf(t, 0.0, 1.0) * total
+	var run: float = 0.0
+	for i in maxi(0, line.size() - 1):
+		var a: Vector2 = line[i]
+		var b: Vector2 = line[i + 1]
+		var seg: float = a.distance_to(b)
+		if run + seg >= want:
+			return a.lerp(b, (want - run) / maxf(seg, 0.0001))
+		run += seg
+	return line[line.size() - 1]
+
+
+## Left/right edge polylines of a ribbon, each carrying its own ground height plus the lift.
 static func _road_edges(land_at: Callable, road: Array, width: float) -> Array:
 	var left: Array = []
 	var right: Array = []
@@ -447,6 +1205,695 @@ static func _road_edges(land_at: Callable, road: Array, width: float) -> Array:
 		left.append(Vector3(pl.x, float(land_at.call(pl)) + lift, pl.y))
 		right.append(Vector3(pr.x, float(land_at.call(pr)) + lift, pr.y))
 	return [left, right]
+
+
+## The street ribbon: one deck quad per span (wide enough to run under both kerbs) plus a
+## kerb strip on each edge, KERB_H proud of the deck and KERB_W wide.
+static func _ribbon_into(st: SurfaceTool, road: Array, width: float, land_at: Callable,
+		kerb_lines: Array) -> int:
+	var edges: Array = _road_edges(land_at, road, width)
+	var left: Array = edges[0]
+	var right: Array = edges[1]
+	var n: int = mini(left.size(), right.size())
+	if n < 2:
+		return 0
+	var verts: int = 0
+	var kerb_l: Array = []
+	var kerb_r: Array = []
+	for i in n - 1:
+		var a: Vector3 = left[i]
+		var b: Vector3 = left[i + 1]
+		var c: Vector3 = right[i + 1]
+		var dd: Vector3 = right[i]
+		if Vector2(b.x - a.x, b.z - a.z).length() < 0.01:
+			continue
+		var col: Color = Buildings.ROAD_COL_A if (i % 2 == 0) else Buildings.ROAD_COL_B
+		var wv := Vector2(dd.x - a.x, dd.z - a.z)
+		if wv.length() < 0.001:
+			wv = Vector2(0.0, 1.0)
+		wv = wv.normalized()
+		# the deck runs under both kerbs, so the ribbon has no slot in it
+		var lo0: Vector3 = a - Vector3(wv.x, 0.0, wv.y) * KERB_W
+		var lo1: Vector3 = b - Vector3(wv.x, 0.0, wv.y) * KERB_W
+		var ro0: Vector3 = dd + Vector3(wv.x, 0.0, wv.y) * KERB_W
+		var ro1: Vector3 = c + Vector3(wv.x, 0.0, wv.y) * KERB_W
+		verts += _q_want(st, lo0, lo1, ro1, ro0, Vector3.UP, col)
+		verts += _kerb_into(st, a, b, -wv, kerb_l)
+		verts += _kerb_into(st, dd, c, wv, kerb_r)
+	kerb_lines.append(kerb_l)
+	kerb_lines.append(kerb_r)
+	return verts
+
+
+## One kerb run: the top strip KERB_H above the deck and the outer face down to the ground.
+static func _kerb_into(st: SurfaceTool, p0: Vector3, p1: Vector3, out: Vector2,
+		kerb_line: Array) -> int:
+	var n: int = 0
+	var off := Vector3(out.x * KERB_W, 0.0, out.y * KERB_W)
+	n += _q_want(st, Vector3(p0.x, p0.y + KERB_H, p0.z), Vector3(p0.x + off.x, p0.y + KERB_H, p0.z + off.z),
+		Vector3(p1.x + off.x, p1.y + KERB_H, p1.z + off.z), Vector3(p1.x, p1.y + KERB_H, p1.z),
+		Vector3.UP, KERB_COL)
+	var g0: float = p0.y - Buildings.ROAD_LIFT + 0.02
+	var g1: float = p1.y - Buildings.ROAD_LIFT + 0.02
+	n += _q_want(st, Vector3(p0.x + off.x, p0.y + KERB_H, p0.z + off.z),
+		Vector3(p1.x + off.x, p1.y + KERB_H, p1.z + off.z),
+		Vector3(p1.x + off.x, g1, p1.z + off.z), Vector3(p0.x + off.x, g0, p0.z + off.z),
+		Vector3(out.x, 0.0, out.y), KERB_FACE)
+	kerb_line.append(Vector2(p0.x + off.x, p0.z + off.z))
+	kerb_line.append(Vector2(p1.x + off.x, p1.z + off.z))
+	return n
+
+
+## Build every street of the town: simplify, stitch into one connected network, lay the
+## ribbon. Returns the polylines, the kerb edges and the terminator report.
+static func _streets_into(st: SurfaceTool, plan: Dictionary, land_at: Callable) -> Dictionary:
+	var inland: Vector2 = plan.get("inland", Vector2(0.0, 1.0))
+	var quay_line: Array = plan.get("quay_line", [])
+	var quay_depth: float = float(plan.get("quay_depth", 9.0))
+	var lift: float = Buildings.ROAD_LIFT
+
+	var runs: Array = []
+	for road in plan.get("roads", []):
+		var pts: Array = []
+		for p in road:
+			if p is Vector2:
+				pts.append(p)
+		if pts.size() < 2:
+			continue
+		var s: Array = _simplify(pts, SIMPLIFY_TOL)
+		if s.size() < 2:
+			continue
+		# a lane stops at the last house it passes instead of running on into the field
+		var t: Array = _trim_to_plots(s, plan.get("plots", []), 6.0)
+		if t.size() >= 2:
+			s = t
+		s = _trim_tail(s, plan.get("plots", []), 12.0)
+		if s.size() >= 2:
+			runs.append(s)
+
+	# terminators: the quay deck edge, the market square and the walled compound's gate
+	var quay_edge: Array = []
+	for p in quay_line:
+		if p is Vector2:
+			quay_edge.append(p + inland * quay_depth)
+	var market_plot: Dictionary = {}
+	var walls: Array = []
+	for plot in plan.get("plots", []):
+		var k: String = String(plot.get("kind", ""))
+		if k == "market":
+			market_plot = plot
+		elif k == "wall":
+			walls.append(plot)
+	var gate := Vector2(INF, INF)
+	if walls.size() >= 2:
+		var best: float = INF
+		for i in walls.size():
+			for j in range(i + 1, walls.size()):
+				var di: float = (walls[i]["pos"] as Vector2).distance_to(walls[j]["pos"])
+				if di < best:
+					best = di
+					gate = ((walls[i]["pos"] as Vector2) + (walls[j]["pos"] as Vector2)) * 0.5
+	var market_pt: Vector2 = market_plot.get("pos", Vector2(INF, INF))
+
+	# stitch: the street runs are joined into ONE network first (a minimum spanning tree
+	# over the run endpoints, so no run can be an island), then every endpoint that is
+	# still free is tied to whatever it stands next to — the quay, the market, the gate or
+	# a building's doorstep
+	var plot_lines: Array = []
+	for plot in plan.get("plots", []):
+		plot_lines.append(_rect_outline(plot))
+	var links: Array = []
+	var dangling: Array = []
+
+	var cand: Array = []
+	for ri in runs.size():
+		var crun: Array = runs[ri]
+		for end_i in [0, crun.size() - 1]:
+			var ce: Vector2 = crun[end_i]
+			for rj in runs.size():
+				if rj == ri:
+					continue
+				for v in runs[rj]:
+					var cd: float = ce.distance_to(v)
+					if cd <= LINK_MAX:
+						cand.append({"d": cd, "ri": ri, "rj": rj, "e": ce, "v": v})
+	cand.sort_custom(func(a, b): return float(a["d"]) < float(b["d"]))
+	var uf: Array = []
+	for i in runs.size():
+		uf.append(i)
+	for c in cand:
+		var ra: int = _uf_root(uf, int(c["ri"]))
+		var rb: int = _uf_root(uf, int(c["rj"]))
+		if ra == rb:
+			continue
+		uf[rb] = ra
+		if float(c["d"]) > 0.02:
+			var lk: Array = [c["e"], c["v"]]
+			links.append({"run": lk, "kind": "street", "len": float(c["d"])})
+			runs.append(lk)
+
+	for ri in runs.size():
+		var run: Array = runs[ri]
+		for end_i in [0, run.size() - 1]:
+			var e: Vector2 = run[end_i]
+			# already part of the network: within touching distance of another run's vertex
+			var joined: bool = false
+			for rj in runs.size():
+				if rj == ri:
+					continue
+				for v in runs[rj]:
+					if e.distance_to(v) <= LINK_TOL:
+						joined = true
+						break
+				if joined:
+					break
+			if joined:
+				continue
+			var best_kind: String = "street"
+			var best_p: Vector2 = Vector2.ZERO
+			var best_d: float = INF
+			if quay_edge.size() >= 2:
+				var hq: Array = _nearest_on([quay_edge], e)
+				if float(hq[1]) < best_d:
+					best_d = float(hq[1])
+					best_p = hq[0]
+					best_kind = "quay"
+			if market_pt.x != INF:
+				var hm: Array = _nearest_pt(_rect_outline(market_plot), e)
+				if float(hm[1]) < best_d:
+					best_d = float(hm[1])
+					best_p = hm[0]
+					best_kind = "market"
+			if gate.x != INF:
+				var dg: float = e.distance_to(gate)
+				if dg < best_d:
+					best_d = dg
+					best_p = gate
+					best_kind = "gate"
+			# a street that runs out of town ends at a doorstep, not in a field
+			if not plot_lines.is_empty():
+				var hd: Array = _nearest_on(plot_lines, e)
+				if float(hd[1]) < best_d and float(hd[1]) <= LINK_DOOR_MAX:
+					best_d = float(hd[1])
+					best_p = hd[0]
+					best_kind = "door"
+			if best_d > LINK_MAX or best_d == INF:
+				dangling.append({"p": e, "run": ri, "d": best_d})
+				continue
+			if not _on_land(land_at, e, best_p):
+				dangling.append({"p": e, "run": ri, "d": best_d, "wet": true})
+				continue
+			var link: Array = [e, best_p]
+			links.append({"run": link, "kind": best_kind, "len": best_d})
+			runs.append(link)
+
+	# the network has to touch the quay and (in a walled town) the gate: if the stitching
+	# above did not put a link there, push one out from the nearest street vertex
+	var has_quay: bool = false
+	var has_gate: bool = false
+	for l in links:
+		if String(l["kind"]) == "quay":
+			has_quay = true
+		elif String(l["kind"]) == "gate":
+			has_gate = true
+	if not has_quay and quay_edge.size() >= 2:
+		var bq: Array = _closest_to(quay_edge, runs, 34.0)
+		if bq.size() == 2:
+			runs.append([bq[0], bq[1]])
+			links.append({"run": [bq[0], bq[1]], "kind": "quay", "len": (bq[0] as Vector2).distance_to(bq[1])})
+	if not has_gate and gate.x != INF:
+		# a single point is not a polyline, so the gate is passed as a two-point run
+		var bg: Array = _closest_to([gate, gate], runs, 44.0)
+		if bg.size() == 2:
+			runs.append([bg[0], bg[1]])
+			links.append({"run": [bg[0], bg[1]], "kind": "gate", "len": (bg[0] as Vector2).distance_to(bg[1])})
+
+	# lay the ribbon
+	var kerb_lines: Array = []
+	var verts: int = 0
+	var spans: int = 0
+	for run in runs:
+		verts += _ribbon_into(st, run, STREET_W, land_at, kerb_lines)
+		spans += maxi(0, run.size() - 1)
+	var all_kerb: Array = []
+	for kl in kerb_lines:
+		all_kerb.append(kl)
+
+	# the spine: the longest of the first few runs (city_gen puts the spine first)
+	var spine: Array = []
+	for i in mini(3, runs.size()):
+		var r: Array = runs[i]
+		if r.size() > spine.size():
+			spine = r
+	return {
+		"runs": runs,
+		"links": links,
+		"dangling": dangling,
+		"kerb_edges": all_kerb,
+		"quay_edge": quay_edge,
+		"gate": gate,
+		"market": market_pt,
+		"market_plot": market_plot,
+		"spine": spine,
+		"verts": verts,
+		"spans": spans,
+		"lift": lift,
+		"width": STREET_W,
+		"kerb_h": KERB_H,
+		"kerb_w": KERB_W,
+	}
+
+
+## Union-find root over a plain Array (index -> parent index).
+static func _uf_root(uf: Array, x: int) -> int:
+	var r: int = x
+	while int(uf[r]) != r:
+		r = int(uf[r])
+	while int(uf[x]) != r:
+		var nxt: int = int(uf[x])
+		uf[x] = r
+		x = nxt
+	return r
+
+
+## Nearest street vertex to a target polyline, with the matching point on the target.
+## Returns [street_vertex, target_point] or [] when nothing is within `max_d`.
+static func _closest_to(target: Array, runs: Array, max_d: float) -> Array:
+	var best_p: Vector2 = Vector2.ZERO
+	var best_q: Vector2 = Vector2.ZERO
+	var best_d: float = INF
+	for run in runs:
+		for v in run:
+			var h: Array = _nearest_on([target], v)
+			if float(h[1]) < best_d:
+				best_d = float(h[1])
+				best_p = v
+				best_q = h[0]
+	if best_d > max_d:
+		return []
+	return [best_p, best_q]
+
+
+static func _on_land(land_at: Callable, a: Vector2, b: Vector2) -> bool:
+	var steps: int = maxi(2, int(a.distance_to(b) / 2.0))
+	for i in steps + 1:
+		var p: Vector2 = a.lerp(b, float(i) / float(steps))
+		if float(land_at.call(p)) <= 0.15:
+			return false
+	return true
+
+
+## Cut the ends off a street run until it starts and ends near a plot, so a lane stops at a
+## doorstep instead of in a field. `run` is left untouched.
+static func _trim_to_plots(run: Array, plots: Array, margin: float) -> Array:
+	if run.size() < 2 or plots.is_empty():
+		return run
+	var first: int = -1
+	var last: int = -1
+	for i in run.size():
+		var p: Vector2 = run[i]
+		var hit: bool = false
+		for pl in plots:
+			var reach: float = margin + float((pl["size"] as Vector2).x) * 0.5
+			if p.distance_to(pl["pos"]) <= reach:
+				hit = true
+				break
+		if hit:
+			if first < 0:
+				first = i
+			last = i
+	if first < 0 or last - first < 1:
+		return run
+	return run.slice(first, last + 1)
+
+
+## Shortest distance from p to any plot's footprint centre (a circle test, like city_gen).
+static func _nearest_plot(p: Vector2, plots: Array) -> float:
+	var best: float = INF
+	for pl in plots:
+		best = minf(best, p.distance_to(pl["pos"]))
+	return best
+
+
+## Shorten the far end of a run while it is still further from every plot than `max_d`: a
+## street that wanders out of the town is cut back to the last house it passed.
+static func _trim_tail(run: Array, plots: Array, max_d: float) -> Array:
+	if plots.is_empty():
+		return run
+	var out: Array = run.duplicate()
+	while out.size() > 2 and _nearest_plot(out[out.size() - 1], plots) > max_d:
+		out.pop_back()
+	return out
+
+
+static func _rect_outline(plot: Dictionary) -> Array:
+	var p: Vector2 = plot["pos"]
+	var size: Vector2 = plot["size"]
+	var rot: float = float(plot.get("rot", 0.0))
+	var ax := Vector2(cos(rot), -sin(rot)) * (size.x * 0.5)
+	var az := Vector2(sin(rot), cos(rot)) * (size.y * 0.5)
+	return [p + ax + az, p + ax - az, p - ax - az, p - ax + az, p + ax + az]
+
+
+# --------------------------------------------------------------- doorsteps
+
+## For every building: where its doorstep lands on the kerb. Computed before anything is
+## emitted, because the building's own depth decides where the front wall stands.
+static func door_chains(b_plots: Array, specs: Array, streets: Dictionary,
+		land_at: Callable) -> Array:
+	var kerb: Array = streets["kerb_edges"]
+	var out: Array = []
+	for i in b_plots.size():
+		if kerb.is_empty():
+			break
+		var plot: Dictionary = b_plots[i]
+		var spec: Dictionary = specs[i]
+		var p: Vector2 = plot["pos"]
+		var rot: float = float(plot.get("rot", 0.0))
+		var fwd := Vector2(sin(rot), cos(rot))
+		var hdd: float = (float(spec["d"]) - float(spec["overhang"]) * 2.0) * 0.5
+		var front: Vector2 = p + fwd * hdd
+		var hit: Array = _nearest_on(kerb, front)
+		var k: Vector2 = hit[0]
+		var vec: Vector2 = k - front
+		var dist: float = vec.length()
+		# the step runs straight at the kerb point, so its far edge lands on the kerb line
+		# instead of at the same distance along the wall normal
+		var dir: Vector2 = fwd
+		if dist > 0.001:
+			dir = vec / dist
+		var direct: bool = dist <= DOOR_DIRECT_MAX
+		var step_len: float = dist if direct else 1.5
+		var step_end: Vector2 = front + dir * step_len
+		var ty: float = maxf(float(land_at.call(k)), float(land_at.call(front))) + STEP_H
+		out.append({
+			"i": i, "front": front, "k": k, "dist": dist, "direct": direct,
+			"step_len": step_len, "step_end": step_end, "y": ty, "fwd": fwd, "dir": dir,
+			"path": not direct,
+		})
+	return out
+
+
+## Emit every doorstep: a slab from the wall out to the kerb (or to the path end) and, when
+## the building stands back, a flagged path from the step onto the kerb line.
+static func _steps_into(st: SurfaceTool, chains: Array, land_at: Callable) -> Dictionary:
+	var n: int = 0
+	var direct: int = 0
+	var paths: int = 0
+	for ch in chains:
+		var fwd: Vector2 = ch.get("dir", ch["fwd"])
+		var side := Vector2(-fwd.y, fwd.x)
+		var front: Vector2 = ch["front"]
+		var end: Vector2 = ch["step_end"]
+		var y: float = float(ch["y"])
+		var w: float = STEP_W * 0.5
+		# the pad starts a little inside the wall, so even a building standing on the kerb
+		# gets a doorstep with real depth
+		var near: Vector2 = front - fwd * 0.25
+		n += _q_want(st, Vector3(near.x - side.x * w, y, near.y - side.y * w),
+			Vector3(end.x - side.x * w, y, end.y - side.y * w),
+			Vector3(end.x + side.x * w, y, end.y + side.y * w),
+			Vector3(near.x + side.x * w, y, near.y + side.y * w), Vector3.UP, STEP_COL)
+		n += _q_want(st, Vector3(end.x - side.x * w, y, end.y - side.y * w),
+			Vector3(end.x - side.x * w, y - STEP_H, end.y - side.y * w),
+			Vector3(end.x + side.x * w, y - STEP_H, end.y + side.y * w),
+			Vector3(end.x + side.x * w, y, end.y + side.y * w),
+			Vector3(fwd.x, 0.0, fwd.y), STEP_COL.darkened(0.28))
+		# a doorstep on a slope must reach the ground, so the riser drops past its own
+		# height when the street falls away under it
+		var gy: float = float(land_at.call(end)) + 0.02
+		if gy < y - STEP_H:
+			n += _q_want(st, Vector3(end.x - side.x * w, y - STEP_H, end.y - side.y * w),
+				Vector3(end.x - side.x * w, gy, end.y - side.y * w),
+				Vector3(end.x + side.x * w, gy, end.y + side.y * w),
+				Vector3(end.x + side.x * w, y - STEP_H, end.y + side.y * w),
+				Vector3(fwd.x, 0.0, fwd.y), STEP_COL.darkened(0.40))
+		if bool(ch["direct"]):
+			direct += 1
+			continue
+		# a flagged path from the step out onto the kerb
+		var k: Vector2 = ch["k"]
+		var pf: Vector2 = end
+		var dir: Vector2 = (k - pf)
+		if dir.length() < 0.05:
+			continue
+		dir = dir.normalized()
+		var ps := Vector2(-dir.y, dir.x)
+		var py: float = maxf(y - 0.12, float(land_at.call(pf)) + 0.10)
+		var ky: float = maxf(y - 0.12, float(land_at.call(k)) + 0.10)
+		var pw: float = 0.85
+		n += _q_want(st, Vector3(pf.x - ps.x * pw, py, pf.y - ps.y * pw),
+			Vector3(k.x - ps.x * pw, ky, k.y - ps.y * pw),
+			Vector3(k.x + ps.x * pw, ky, k.y + ps.y * pw),
+			Vector3(pf.x + ps.x * pw, py, pf.y + ps.y * pw), Vector3.UP, PATH_COL)
+		paths += 1
+	return {"verts": n, "direct": direct, "paths": paths}
+
+
+# ---------------------------------------------------------------------- props
+
+static func _lamp_into(st: SurfaceTool, xf: Transform3D) -> int:
+	var n: int = 0
+	n += _post(st, xf, Vector3.ZERO, 0.26, 0.20, 0.35, 4, Buildings.C_STONE_MID,
+		Buildings.C_STONE_LIGHT)
+	n += _post(st, xf, Vector3(0.0, 0.35, 0.0), 0.09, 0.07, 3.15, 4, Buildings.C_IRON)
+	n += _face_z(st, xf, 0.26, -0.26, 0.26, 3.5, 4.05, 1.0, LAMP_COL)
+	n += _face_z(st, xf, -0.26, -0.26, 0.26, 3.5, 4.05, -1.0, LAMP_COL)
+	n += _face_x(st, xf, 0.26, -0.26, 0.26, 3.5, 4.05, 1.0, LAMP_COL)
+	n += _face_x(st, xf, -0.26, -0.26, 0.26, 3.5, 4.05, -1.0, LAMP_COL)
+	n += _face_y(st, xf, 4.05, -0.32, 0.32, -0.32, 0.32, 1.0, Buildings.C_IRON)
+	return n
+
+
+static func _bollard_into(st: SurfaceTool, xf: Transform3D, h: float) -> int:
+	return _post(st, xf, Vector3.ZERO, 0.30, 0.24, h, 4, BOLLARD_COL, BOLLARD_COL.lightened(0.22))
+
+
+static func _barrel_into(st: SurfaceTool, xf: Transform3D, r: float, h: float) -> int:
+	return _post(st, xf, Vector3.ZERO, r, r * 0.92, h, 5, CARGO_B, CARGO_A)
+
+
+static func _crate_into(st: SurfaceTool, xf: Transform3D, s: float) -> int:
+	return _slab(st, xf, Vector3(0.0, s * 0.5, 0.0), s, s, s,
+		CARGO_B.lerp(CARGO_A, 0.4), CARGO_A)
+
+
+## Every prop in the town, measured exactly (the buildings spend what this leaves).
+static func _props_into(st: SurfaceTool, plan: Dictionary, streets: Dictionary,
+		chains: Array, land_at: Callable, rng: RandomNumberGenerator) -> Dictionary:
+	var n: int = 0
+	var lamps: Array = []
+	var bollards: Array = []
+	var stacks: Array = []
+	var props: Array = []
+	var awnings: Array = []
+
+	# --- doorsteps first: they are geometry every building owns
+	var step_stats: Dictionary = _steps_into(st, chains, land_at)
+	n += int(step_stats["verts"])
+
+	# --- 3 lamp posts along the main street, alternating sides of the kerb
+	var spine: Array = streets.get("spine", [])
+	if spine.size() >= 2:
+		for i in LAMP_COUNT:
+			var t: float = (float(i) + 0.75) / float(LAMP_COUNT + 0.5)
+			var p: Vector2 = _along(spine, t)
+			var dir: Vector2 = _along(spine, minf(t + 0.05, 1.0)) - _along(spine, maxf(t - 0.05, 0.0))
+			if dir.length() < 0.001:
+				dir = Vector2.RIGHT
+			dir = dir.normalized()
+			var side := Vector2(-dir.y, dir.x) * (1.0 if i % 2 == 0 else -1.0)
+			var q: Vector2 = p + side * (STREET_W * 0.5 + 0.45)
+			var gy: float = float(land_at.call(q))
+			var xf := Transform3D(Basis(Vector3.UP, rng.randf_range(0.0, TAU)), Vector3(q.x, gy, q.y))
+			n += _lamp_into(st, xf)
+			lamps.append({"pos": q, "t": t})
+
+	# --- bollards along the quay, seated on the deck behind the coping
+	var quay_line: Array = plan.get("quay_line", [])
+	var inland: Vector2 = plan.get("inland", Vector2(0.0, 1.0))
+	var n_boll: int = BOLLARD_MAX
+	if quay_line.size() >= 2:
+		for i in n_boll:
+			var t: float = (float(i) + 0.6) / float(n_boll + 0.2)
+			var q: Vector2 = _along(quay_line, t) + inland * 0.95
+			var gy: float = QUAY_DECK_Y + Buildings.QUAY_CAP_H - 0.02
+			var xf := Transform3D(Basis(Vector3.UP, rng.randf_range(0.0, TAU)), Vector3(q.x, gy, q.y))
+			n += _bollard_into(st, xf, rng.randf_range(0.85, 1.15))
+			bollards.append({"pos": q, "t": t})
+
+	# --- cargo stacks that follow the quay line
+	var n_stacks: int = QUAY_STACK_MAX
+	if quay_line.size() >= 2:
+		for i in n_stacks:
+			var t: float = (float(i) + 0.5) / float(n_stacks)
+			var base: Vector2 = _along(quay_line, t) + inland * rng.randf_range(1.9, 3.0)
+			var side := Vector2(-inland.y, inland.x)
+			var slots: int = rng.randi_range(2, 3)
+			for s in slots:
+				var off: Vector2 = side * (float(s) - float(slots - 1) * 0.5) * 1.05
+				var q: Vector2 = base + off
+				var xf := Transform3D(Basis(Vector3.UP, rng.randf_range(0.0, TAU)),
+					Vector3(q.x, QUAY_DECK_Y, q.y))
+				if rng.randf() < 0.62:
+					n += _crate_into(st, xf, rng.randf_range(0.85, 1.15))
+				else:
+					n += _barrel_into(st, xf, rng.randf_range(0.34, 0.42), rng.randf_range(0.9, 1.15))
+			stacks.append({"pos": base, "t": t, "slots": slots})
+
+	# --- barrels and crates along the streets
+	var n_props: int = PROP_MAX
+	for i in n_props:
+		var run: Array = []
+		if streets["runs"].size() > 0:
+			run = streets["runs"][i % streets["runs"].size()]
+		if run.size() < 2:
+			continue
+		var t: float = 0.18 + 0.64 * (float(i) / float(maxi(n_props - 1, 1)))
+		var p: Vector2 = _along(run, t)
+		var dir: Vector2 = _along(run, minf(t + 0.05, 1.0)) - _along(run, maxf(t - 0.05, 0.0))
+		if dir.length() < 0.001:
+			dir = Vector2.RIGHT
+		dir = dir.normalized()
+		var side := Vector2(-dir.y, dir.x) * (1.0 if i % 2 == 0 else -1.0)
+		var q: Vector2 = p + side * (STREET_W * 0.5 + 0.55)
+		var gy: float = float(land_at.call(q))
+		var xf := Transform3D(Basis(Vector3.UP, rng.randf_range(0.0, TAU)), Vector3(q.x, gy, q.y))
+		if rng.randf() < 0.55:
+			n += _crate_into(st, xf, rng.randf_range(0.7, 1.0))
+		else:
+			n += _barrel_into(st, xf, rng.randf_range(0.3, 0.4), rng.randf_range(0.8, 1.05))
+		props.append({"pos": q, "t": t})
+
+	# --- market awnings: 2..4 striped canopies with a counter, in a row on the square
+	var market_plot: Dictionary = streets.get("market_plot", {})
+	if not market_plot.is_empty():
+		var cnt: int = AWNING_MAX
+		var mp: Vector2 = market_plot["pos"]
+		var mrot: float = float(market_plot.get("rot", 0.0))
+		var msize: Vector2 = market_plot["size"]
+		var ax := Vector2(cos(mrot), -sin(mrot))
+		var az := Vector2(sin(mrot), cos(mrot))
+		for i in cnt:
+			var t: float = (float(i) + 0.5) / float(cnt) - 0.5
+			var q: Vector2 = mp + ax * (t * msize.x * 0.82) + az * (msize.y * 0.5 - 1.5)
+			var gy: float = float(land_at.call(q))
+			var xf := Transform3D(Basis(Vector3.UP, mrot), Vector3(q.x, gy, q.y))
+			n += _awning_into(st, xf, rng)
+			awnings.append({"pos": q, "rot": mrot})
+	return {
+		"verts": n, "lamps": lamps, "bollards": bollards, "stacks": stacks,
+		"props": props, "awnings": awnings, "direct": int(step_stats["direct"]),
+		"paths": int(step_stats["paths"]), "well": not market_plot.is_empty(),
+	}
+
+
+## One striped market awning: four posts, a counter and a canopy of alternating canvas
+## stripes (two colours only, so the striping reads from 240 m).
+static func _awning_into(st: SurfaceTool, xf: Transform3D, rng: RandomNumberGenerator) -> int:
+	var n: int = 0
+	var w: float = rng.randf_range(3.0, 3.6)
+	var d: float = rng.randf_range(1.9, 2.3)
+	var ph: float = rng.randf_range(2.1, 2.4)
+	var wood: Color = Buildings.C_WOOD
+	for sx in [-1.0, 1.0]:
+		for sz in [-1.0, 1.0]:
+			n += _slab(st, xf, Vector3(sx * w * 0.5, ph * 0.5, sz * d * 0.5), 0.12, ph, 0.12,
+				wood, wood.lightened(0.1))
+	# counter
+	n += _face_y(st, xf, 0.86, -w * 0.48, w * 0.48, d * 0.16, d * 0.42, 1.0,
+		Buildings.C_WOOD_LIGHT)
+	n += _face_z(st, xf, d * 0.42, -w * 0.48, w * 0.48, 0.0, 0.86, 1.0, wood)
+	# striped canopy: 6 alternating stripes down the slope
+	var stripes: int = 6
+	var rise: float = 0.55
+	for s in stripes:
+		var t0: float = -w * 0.56 + (w * 1.12) * (float(s) / float(stripes))
+		var t1: float = -w * 0.56 + (w * 1.12) * (float(s + 1) / float(stripes))
+		var col: Color = AWNING_COL_A if (s % 2 == 0) else AWNING_COL_B
+		n += _q_want(st, xf * Vector3(t0, ph + rise, -d * 0.62), xf * Vector3(t1, ph + rise, -d * 0.62),
+			xf * Vector3(t1, ph, d * 0.62), xf * Vector3(t0, ph, d * 0.62), Vector3.UP, col)
+	return n
+
+
+# -------------------------------------------------------------------- harbour
+
+## The breakwater as a line of rocks: `count` stones spread by arc length along the mole,
+## each a squat irregular block that breaks the water.
+static func _rocks_into(st: SurfaceTool, rng: RandomNumberGenerator, stations: Array,
+		count: int) -> int:
+	var pts: Array = []
+	for p in stations:
+		if p is Vector2:
+			pts.append(p)
+	if pts.size() < 2 or count < 1:
+		return 0
+	var n: int = 0
+	for i in count:
+		var t: float = (float(i) + 0.5) / float(count)
+		var p: Vector2 = _along(pts, t)
+		var dir: Vector2 = _along(pts, minf(t + 0.05, 1.0)) - _along(pts, maxf(t - 0.05, 0.0))
+		if dir.length() < 0.001:
+			dir = Vector2.RIGHT
+		dir = dir.normalized()
+		var r: float = rng.randf_range(2.0, 3.2)
+		var h: float = rng.randf_range(1.4, 2.6)
+		var xf := Transform3D(Basis(Vector3.UP, atan2(dir.x, dir.y) + rng.randf_range(-0.4, 0.4)),
+			Vector3(p.x, 0.0, p.y))
+		n += _rock_into(st, xf, rng, r, h)
+	return n
+
+
+## One rock: a four-sided prism with a canted top, so it reads as a boulder and not a post.
+static func _rock_into(st: SurfaceTool, xf: Transform3D, rng: RandomNumberGenerator,
+		r: float, h: float) -> int:
+	var n: int = 0
+	var seg: int = 4
+	var r_top: float = r * rng.randf_range(0.55, 0.8)
+	var lean := Vector3(rng.randf_range(-0.25, 0.25) * r, 0.0, rng.randf_range(-0.25, 0.25) * r)
+	var base := Vector3(0.0, -1.2, 0.0)
+	for i in seg:
+		var a0: float = TAU * float(i) / float(seg)
+		var a1: float = TAU * float(i + 1) / float(seg)
+		var p0: Vector3 = base + Vector3(cos(a0) * r, 0.0, sin(a0) * r)
+		var p1: Vector3 = base + Vector3(cos(a1) * r, 0.0, sin(a1) * r)
+		var q0: Vector3 = Vector3(cos(a0) * r_top, h, sin(a0) * r_top) + lean
+		var q1: Vector3 = Vector3(cos(a1) * r_top, h, sin(a1) * r_top) + lean
+		var col: Color = ROCK_COL.lerp(ROCK_DARK, rng.randf() * 0.7)
+		n += _q_want(st, xf * p0, xf * p1, xf * q1, xf * q0,
+			Vector3(p0.x + p1.x, 0.0, p0.z + p1.z), col)
+		n += _tri(st, xf * (Vector3(0.0, h, 0.0) + lean), xf * q0, xf * q1,
+			ROCK_COL.lightened(0.12))
+	return n
+
+
+# ------------------------------------------------------------------- deterministic
+
+## Deterministic per-chimney phase offset, derived from the chimney's own position so the
+## same town always starts its columns at the same point in the cycle.
+static func _chimney_phase(anchors: Array, index: int) -> float:
+	if anchors.is_empty():
+		return 0.0
+	var a: Vector3 = anchors[posmod(index, anchors.size())]
+	return fposmod(a.x * 0.017 + a.z * 0.031, 1.0)
+
+
+## (max - min) / mean of a numeric array: the percentage spread the tests read.
+static func _variance(values: Array) -> float:
+	if values.size() < 2:
+		return 0.0
+	var lo: float = INF
+	var hi: float = -INF
+	var sum: float = 0.0
+	for v in values:
+		var f: float = float(v)
+		lo = minf(lo, f)
+		hi = maxf(hi, f)
+		sum += f
+	var mean: float = sum / float(values.size())
+	if mean <= 0.0001:
+		return 0.0
+	return (hi - lo) / mean
 
 
 ## Lowest, highest and centre terrain height over a footprint (Vector3 x=min y=max z=centre).
@@ -496,5 +1943,6 @@ static func _smoke_material() -> ShaderMaterial:
 		_smoke_mat.set_shader_parameter("rise_amount", SMOKE_RISE)
 		_smoke_mat.set_shader_parameter("life_time", SMOKE_LIFE)
 		_smoke_mat.set_shader_parameter("drift", SMOKE_DRIFT)
+		_smoke_mat.set_shader_parameter("alpha_start", SMOKE_ALPHA)
 		_smoke_mat.set_shader_parameter("wind_dir", SMOKE_WIND)
 	return _smoke_mat

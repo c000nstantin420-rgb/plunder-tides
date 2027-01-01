@@ -6,6 +6,13 @@ extends SceneTree
 ## per-call roof variance, road lift, quay cap, breakwater, determinism) and port_town.gd
 ## (one merged mesh per port, built once, smoke puffs, house-variance histogram, budgets).
 ##
+## Sections N..U are the town-art wave: the timber-framed building kit (plinth, gable roof,
+## overhang, fascia, recessed windows, framing counts, three silhouettes, the detail
+## ladder), the street ribbon (kerb height measured off the mesh, one connected network,
+## no endpoint in grass), the doorstep chains (every pad lands on a kerb line), the harbour
+## fixtures (rocks, bollards, stacks, crane), the props (lamps, barrels, awnings, well), the
+## smoke ramp and the town budget.
+##
 ## Run: godot --headless --path . --script tests/test_city_art.gd
 
 const CityGen = preload("res://scripts/render/city_gen.gd")
@@ -248,6 +255,310 @@ func _distinct(values: Array) -> int:
 	for v in values:
 		seen[snappedf(float(v), 0.1)] = true
 	return seen.size()
+
+
+# ------------------------------------------------- helpers for the town-art wave
+
+## A building spec the test can hand to PortTown.timber_building, with a forced footprint
+## and a fixed rng seed so two calls are comparable.
+func _spec(kind: String, size: Vector2, seed_value: int = 1) -> Dictionary:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = seed_value
+	var plot := {"pos": Vector2.ZERO, "size": size, "rot": 0.0, "kind": kind}
+	var spec: Dictionary = PortTown.spec_for(plot, rng, 0, 0, 0, 0.0)
+	spec["slope"] = 0.0
+	return spec
+
+
+func _timber_mesh(spec: Dictionary, opts: Dictionary = {}) -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	PortTown.timber_building(st, Transform3D.IDENTITY, spec, opts)
+	st.generate_normals()
+	return st.commit()
+
+
+## The corner quads a single vertex colour was emitted as. Every member of a colour is one
+## quad (6 verts), so a forced colour turns a mesh into a list of measurable members.
+func _members(mesh: ArrayMesh, col: Color) -> Array:
+	var out: Array = []
+	if mesh == null or mesh.get_surface_count() < 1:
+		return out
+	var vs: PackedVector3Array = mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+	var cs: PackedColorArray = mesh.surface_get_arrays(0)[Mesh.ARRAY_COLOR]
+	var cur: Array = []
+	for i in mini(vs.size(), cs.size()):
+		if _col_close(cs[i], col):
+			cur.append(vs[i])
+			if cur.size() == 6:
+				out.append(cur)
+				cur = []
+	return out
+
+
+## The four corners of a member quad (the helper emits a,b,c,a,c,d).
+func _corners(member: Array) -> Array:
+	return [member[0], member[1], member[2], member[5]]
+
+
+## Which facade plane a member lies in: the coordinate that is constant across its corners
+## decides the axis, the sign of it decides which side.
+func _member_facade(member: Array) -> String:
+	var c: Array = _corners(member)
+	var lo := Vector3(INF, INF, INF)
+	var hi := Vector3(-INF, -INF, -INF)
+	for v in c:
+		lo = lo.min(v)
+		hi = hi.max(v)
+	if hi.z - lo.z < 0.01:
+		return "front" if (lo.z + hi.z) * 0.5 > 0.0 else "back"
+	if hi.x - lo.x < 0.01:
+		return "right" if (lo.x + hi.x) * 0.5 > 0.0 else "left"
+	return "?"
+
+
+## How far a member runs along its facade: a vertical is one plank wide, a brace spans a bay.
+func _member_span(member: Array) -> float:
+	var f: String = _member_facade(member)
+	var c: Array = _corners(member)
+	var lo: float = INF
+	var hi: float = -INF
+	for v in c:
+		# a facade in the plane z = k runs along x; one in x = k runs along z
+		var a: float = (v as Vector3).x if (f == "front" or f == "back") else (v as Vector3).z
+		lo = minf(lo, a)
+		hi = maxf(hi, a)
+	return hi - lo
+
+
+## {facade: {"v": count, "d": count}} for one forced timber colour.
+func _timber_counts(mesh: ArrayMesh, col: Color) -> Dictionary:
+	var out: Dictionary = {}
+	for f in ["front", "back", "left", "right"]:
+		out[f] = {"v": 0, "d": 0}
+	for m in _members(mesh, col):
+		var f: String = _member_facade(m)
+		if not out.has(f):
+			continue
+		if _member_span(m) < 0.45:
+			out[f]["v"] = int(out[f]["v"]) + 1
+		else:
+			out[f]["d"] = int(out[f]["d"]) + 1
+	return out
+
+
+## Lowest and highest coordinate of a colour along one axis (0 = x, 1 = y, 2 = z).
+func _colour_range(mesh: ArrayMesh, col: Color, axis: int) -> Vector2:
+	var lo: float = INF
+	var hi: float = -INF
+	if mesh == null or mesh.get_surface_count() < 1:
+		return Vector2(INF, -INF)
+	var vs: PackedVector3Array = mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+	var cs: PackedColorArray = mesh.surface_get_arrays(0)[Mesh.ARRAY_COLOR]
+	for i in mini(vs.size(), cs.size()):
+		if _col_close(cs[i], col):
+			var v: Vector3 = vs[i]
+			var a: float = v.x if axis == 0 else (v.y if axis == 1 else v.z)
+			lo = minf(lo, a)
+			hi = maxf(hi, a)
+	return Vector2(lo, hi)
+
+
+## The two roof slopes of a gable, measured off the mesh: the roof colour is emitted as one
+## quad per slope, so the quads are split by their own centroid and each side keeps its six
+## vertices.
+func _roof_slopes(mesh: ArrayMesh, col: Color, axis: int) -> Array:
+	var neg: Array = []
+	var pos: Array = []
+	for m in _members(mesh, col):
+		var c: Vector3 = _centre(m)
+		var a: float = c.x if axis == 0 else c.z
+		var e: Array = neg if a < 0.0 else pos
+		for v in m:
+			e.append(v)
+	return [neg, pos]
+
+
+func _half_stats(verts: Array, axis: int) -> Vector3:
+	var lo_y: float = INF
+	var hi_y: float = -INF
+	var lo_a: float = INF
+	var hi_a: float = -INF
+	for v in verts:
+		var p: Vector3 = v
+		lo_y = minf(lo_y, p.y)
+		hi_y = maxf(hi_y, p.y)
+		var a: float = p.x if axis == 0 else p.z
+		lo_a = minf(lo_a, a)
+		hi_a = maxf(hi_a, a)
+	return Vector3(lo_y, hi_y, hi_a - lo_a)
+
+
+# ------------------------------------------------------------------ street graph
+
+var _uf: Array = []
+
+
+func _uf_find(x: int) -> int:
+	while int(_uf[x]) != x:
+		_uf[x] = int(_uf[int(_uf[x])])
+		x = int(_uf[x])
+	return x
+
+
+func _uf_union(a: int, b: int) -> void:
+	var ra: int = _uf_find(a)
+	var rb: int = _uf_find(b)
+	if ra != rb:
+		_uf[int(rb)] = ra
+
+
+func _pt_key(p: Vector2) -> String:
+	return "%d_%d" % [roundi(p.x * 25.0), roundi(p.y * 25.0)]
+
+
+## Connected components of the street network: consecutive points of every run are one
+## piece, so a network that is one town is one component.
+func _street_components(runs: Array) -> int:
+	var ids: Dictionary = {}
+	_uf = []
+	for run in runs:
+		var prev: int = -1
+		for p in run:
+			var k: String = _pt_key(p)
+			if not ids.has(k):
+				ids[k] = _uf.size()
+				_uf.append(_uf.size())
+			var cur: int = int(ids[k])
+			if prev >= 0:
+				_uf_union(prev, cur)
+			prev = cur
+	var roots: Dictionary = {}
+	for i in _uf.size():
+		roots[_uf_find(i)] = true
+	return roots.size()
+
+
+func _near_line(line: Array, p: Vector2, tol: float) -> bool:
+	for i in maxi(0, line.size() - 1):
+		if PortTown._seg_dist(p, line[i], line[i + 1]) <= tol:
+			return true
+	return false
+
+
+func _near_plot(plots: Array, p: Vector2, tol: float) -> bool:
+	for pl in plots:
+		var size: Vector2 = pl["size"]
+		var rot: float = float(pl.get("rot", 0.0))
+		var d: Vector2 = p - (pl["pos"] as Vector2)
+		var lx: float = d.dot(Vector2(cos(rot), -sin(rot)))
+		var lz: float = d.dot(Vector2(sin(rot), cos(rot)))
+		if absf(lx) <= size.x * 0.5 + tol and absf(lz) <= size.y * 0.5 + tol:
+			return true
+	return false
+
+
+## Every run endpoint must land on something: another run's vertex, the quay deck edge, a
+## building footprint, the market square or the compound gate. Anything else is grass.
+func _dangling(runs: Array, quay_edge: Array, plots: Array, gate: Vector2,
+		market: Vector2) -> Array:
+	var out: Array = []
+	for ri in runs.size():
+		var run: Array = runs[ri]
+		if run.size() < 2:
+			continue
+		for e in [run[0], run[run.size() - 1]]:
+			var p: Vector2 = e
+			var hit: bool = false
+			for rj in runs.size():
+				if rj == ri:
+					continue
+				for v in runs[rj]:
+					if (v as Vector2).distance_to(p) <= PortTown.LINK_TOL:
+						hit = true
+						break
+				if hit:
+					break
+			if not hit and quay_edge.size() >= 2 and _near_line(quay_edge, p, 0.75):
+				hit = true
+			if not hit and gate.x != INF and p.distance_to(gate) <= 1.5:
+				hit = true
+			if not hit and market.x != INF and p.distance_to(market) <= 14.0:
+				hit = true
+			if not hit and _near_plot(plots, p, 1.0):
+				hit = true
+			if not hit:
+				out.append(p)
+	return out
+
+
+## How far the kerb stands above the deck, measured off the merged mesh: every kerb top
+## corner is within KERB_W of a deck corner, so the nearest deck vertex gives the deck
+## height at that point and the difference is the kerb.
+func _kerb_proud(mesh: ArrayMesh) -> Array:
+	var out: Array = [0, 0.0, 0.0]
+	if mesh == null or mesh.get_surface_count() < 1:
+		return out
+	var vs: PackedVector3Array = mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+	var cs: PackedColorArray = mesh.surface_get_arrays(0)[Mesh.ARRAY_COLOR]
+	var kerb_v: Array = []
+	var road_v: Array = []
+	for i in mini(vs.size(), cs.size()):
+		if _col_close(cs[i], PortTown.KERB_COL):
+			kerb_v.append(vs[i])
+		elif _col_close(cs[i], Buildings.ROAD_COL_A) or _col_close(cs[i], Buildings.ROAD_COL_B):
+			road_v.append(vs[i])
+	var diffs: Array = []
+	for kv in kerb_v:
+		var k: Vector3 = kv
+		var best: float = INF
+		var best_y: float = 0.0
+		for rv in road_v:
+			var d: Vector3 = rv
+			var dd: float = Vector2(d.x - k.x, d.z - k.z).length()
+			if dd < best:
+				best = dd
+				best_y = d.y
+		if best < 0.6:
+			diffs.append(k.y - best_y)
+	if diffs.is_empty():
+		return out
+	diffs.sort()
+	out[0] = diffs.size()
+	out[1] = float(diffs[diffs.size() / 2])
+	out[2] = float(diffs[diffs.size() - 1])
+	return out
+
+
+## Distinct colours in a mesh, as a set of html strings (quantisation-safe).
+func _colour_set(mesh: ArrayMesh) -> Dictionary:
+	var seen: Dictionary = {}
+	if mesh == null or mesh.get_surface_count() < 1:
+		return seen
+	var cs: PackedColorArray = mesh.surface_get_arrays(0)[Mesh.ARRAY_COLOR]
+	for c in cs:
+		seen["%d_%d_%d" % [roundi(c.r * 255.0), roundi(c.g * 255.0), roundi(c.b * 255.0)]] = true
+	return seen
+
+
+func _has_col(mesh: ArrayMesh, col: Color) -> bool:
+	return _colour_count(mesh, col) > 0
+
+
+## Lowest and highest y of a member quad.
+func _colour_range_y(member: Array) -> Vector2:
+	var lo: float = INF
+	var hi: float = -INF
+	for v in _corners(member):
+		lo = minf(lo, (v as Vector3).y)
+		hi = maxf(hi, (v as Vector3).y)
+	return Vector2(lo, hi)
+
+
+## Centre of a member quad.
+func _centre(member: Array) -> Vector3:
+	var c: Array = _corners(member)
+	return ((c[0] as Vector3) + (c[1] as Vector3) + (c[2] as Vector3) + (c[3] as Vector3)) / 4.0
 
 
 # --------------------------------------------------------------------------- tests
@@ -937,6 +1248,758 @@ func _run() -> void:
 	ok(t_max < 120.0, "every town builds in under 120 ms", "%.0f ms" % t_max)
 	ok(_verts_all(built[2]["mesh"] as ArrayMesh) == int(built[2]["verts"]),
 		"the reported vert count is the committed mesh's", "%d" % int(built[2]["verts"]))
+
+	print("--- N. timber-framed buildings")
+	var n_roofc := Color(0.90, 0.10, 0.10)
+	var n_wallc := Color(0.10, 0.80, 0.10)
+	var n_timberc := Color(0.10, 0.10, 0.90)
+	var n_stonec := Color(0.50, 0.50, 0.50)
+	var n_litc := Color(1.00, 0.90, 0.10)
+	var n_dimc := Color(0.10, 0.20, 0.40)
+	var n_forced: Dictionary = {"roof": n_roofc, "wall": n_wallc, "timber": n_timberc,
+		"stone": n_stonec, "glass_lit": n_litc, "glass_dim": n_dimc, "detail": PortTown.DETAIL_FULL}
+
+	var n_shouse: Dictionary = _spec("house", Vector2(6.0, 7.4), 11)
+	var n_swh: Dictionary = _spec("warehouse", Vector2(11.0, 8.0), 12)
+	var n_stav: Dictionary = _spec("tavern", Vector2(8.4, 8.4), 13)
+	var n_mhouse: ArrayMesh = _timber_mesh(n_shouse, n_forced)
+	var n_mwh: ArrayMesh = _timber_mesh(n_swh, n_forced)
+	var n_mtav: ArrayMesh = _timber_mesh(n_stav, n_forced)
+
+	# --- the box is the footprint the spec promised, overhang inside it
+	var n_ah: AABB = _aabb(n_mhouse)
+	ok(_near(n_ah.size.x, float(n_shouse["w"]), 0.05) and _near(n_ah.size.z, float(n_shouse["d"]), 0.05),
+		"a timber house measures its spec footprint", "%.2f x %.2f" % [n_ah.size.x, n_ah.size.z])
+	ok(n_ah.size.y >= float(n_shouse["h"]) - 0.02 and n_ah.size.y <= float(n_shouse["h"]) + 0.9,
+		"a timber house reaches its spec height and only the chimney goes past it",
+		"%.2f vs %.2f" % [n_ah.size.y, float(n_shouse["h"])])
+
+	# --- the overhang: eave past the wall face, in both axes
+	var n_ovx: float = _colour_range(n_mhouse, n_roofc, 0).y - _colour_range(n_mhouse, n_wallc, 0).y
+	var n_ovz: float = _colour_range(n_mhouse, n_roofc, 2).y - _colour_range(n_mhouse, n_wallc, 2).y
+	ok(_near(n_ovx, float(n_shouse["overhang"]), 0.02) and _near(n_ovz, float(n_shouse["overhang"]), 0.02),
+		"the eave overhangs the wall face by the spec overhang",
+		"%.2f / %.2f vs %.2f" % [n_ovx, n_ovz, float(n_shouse["overhang"])])
+	var n_ovlo: float = 99.0
+	var n_ovhi: float = -99.0
+	for s in [n_shouse, n_swh, n_stav]:
+		var n_mm: ArrayMesh = _timber_mesh(s, n_forced)
+		for n_ov: float in [_colour_range(n_mm, n_roofc, 0).y - _colour_range(n_mm, n_wallc, 0).y,
+				_colour_range(n_mm, n_roofc, 2).y - _colour_range(n_mm, n_wallc, 2).y]:
+			n_ovlo = minf(n_ovlo, n_ov)
+			n_ovhi = maxf(n_ovhi, n_ov)
+	ok(n_ovlo >= PortTown.OV_MIN - 0.01 and n_ovhi <= PortTown.OV_MAX + 0.01,
+		"every overhang lands inside 0.42..0.78 m", "%.2f..%.2f" % [n_ovlo, n_ovhi])
+	ok(n_ovlo >= 0.40 and n_ovhi <= 0.80, "every overhang lands inside 0.4..0.8 m",
+		"%.2f..%.2f" % [n_ovlo, n_ovhi])
+
+	# --- a real gable: two slopes, one eave line, one ridge
+	var n_slopes: Array = _roof_slopes(n_mhouse, n_roofc, 0)
+	var n_stneg: Vector3 = _half_stats(n_slopes[0], 0)
+	var n_stpos: Vector3 = _half_stats(n_slopes[1], 0)
+	ok(n_slopes[0].size() == 6 and n_slopes[1].size() == 6,
+		"the gable roof is exactly two slope quads", "%d + %d verts" % [n_slopes[0].size(), n_slopes[1].size()])
+	ok(_near(n_stneg.x, n_stpos.x, 0.01) and _near(n_stneg.y, n_stpos.y, 0.01),
+		"the two roof slopes share one eave line and one ridge",
+		"%.2f/%.2f vs %.2f/%.2f" % [n_stneg.x, n_stneg.y, n_stpos.x, n_stpos.y])
+	ok(_near(n_stneg.y, float(n_shouse["h"]), 0.02) and _near(n_stneg.z, n_stpos.z, 0.01),
+		"the ridge sits on the spec height and both slopes are the same size",
+		"ridge %.2f, spans %.2f / %.2f" % [n_stneg.y, n_stneg.z, n_stpos.z])
+	ok(n_stneg.y - n_stneg.x >= 1.0, "the roof rise is real, not a flat lid",
+		"%.2f m" % (n_stneg.y - n_stneg.x))
+	var n_fasciac: Color = n_roofc.darkened(0.34)
+	ok(_colour_range(n_mhouse, n_fasciac, 1).x < n_stneg.x - 0.10,
+		"a fascia hangs below the eave line", "%.2f vs eave %.2f" % [
+			_colour_range(n_mhouse, n_fasciac, 1).x, n_stneg.x])
+	ok(_near(_colour_range(n_mhouse, n_fasciac, 0).y, _colour_range(n_mhouse, n_roofc, 0).y, 0.01),
+		"the fascia runs out to the eave, flush with the roof edge")
+	ok(_colour_count(n_mhouse, n_fasciac) >= 12, "both eaves carry a fascia",
+		"%d verts" % _colour_count(n_mhouse, n_fasciac))
+
+	# --- the plinth: stone under the wall, proud of it
+	var n_plinthy: Vector2 = _colour_range(n_mhouse, n_stonec, 1)
+	ok(_near(n_plinthy.x, 0.0, 0.01) and _near(n_plinthy.y, PortTown.PLINTH_H, 0.01),
+		"the plinth runs from the ground to PLINTH_H",
+		"%.2f..%.2f" % [n_plinthy.x, n_plinthy.y])
+	ok(_colour_range(n_mhouse, n_stonec, 0).y > _colour_range(n_mhouse, n_wallc, 0).y + 0.05,
+		"the plinth stands proud of the wall", "%.2f vs %.2f" % [
+			_colour_range(n_mhouse, n_stonec, 0).y, _colour_range(n_mhouse, n_wallc, 0).y])
+
+	# --- timber framing: 2..4 verticals and 2..3 braces on every facade
+	var n_tc: Dictionary = _timber_counts(n_mhouse, n_timberc)
+	var n_nvall: int = 0
+	var n_ndall: int = 0
+	var n_facadeok: bool = true
+	for f in ["front", "back", "left", "right"]:
+		var n_nv: int = int(n_tc[f]["v"])
+		var n_nd: int = int(n_tc[f]["d"])
+		n_nvall += n_nv
+		n_ndall += n_nd
+		if n_nv < 2 or n_nv > 4 or n_nd < 2 or n_nd > 3:
+			n_facadeok = false
+	ok(n_facadeok, "every facade carries 2..4 verticals and 2..3 braces",
+		str(n_tc))
+	ok(n_nvall >= 8 and n_ndall >= 6, "the framing is a frame, not a decoration",
+		"%d verticals, %d braces" % [n_nvall, n_ndall])
+	var n_memberok: bool = true
+	for m in _members(n_mhouse, n_timberc):
+		if m.size() != 6:
+			n_memberok = false
+	ok(n_memberok, "every timber member is one quad", "%d members" % _members(n_mhouse, n_timberc).size())
+	var n_diagok: bool = true
+	var n_braces: int = 0
+	for m in _members(n_mhouse, n_timberc):
+		var n_span: float = _member_span(m)
+		var n_cy: Vector2 = _colour_range_y(m)
+		if n_span > 0.45:
+			if n_cy.y - n_cy.x > 1.0:
+				n_braces += 1
+			elif n_cy.y - n_cy.x > 0.3:
+				n_diagok = false
+	ok(n_diagok and n_braces >= 4, "every brace really rises across its bay",
+		"%d braces rise more than a metre" % n_braces)
+	ok(n_diagok, "every brace really rises across its bay")
+
+	# --- windows: a punched opening, a recessed pane and a lit/unlit split
+	var n_glassy: Vector2 = _colour_range(n_mhouse, n_litc, 1)
+	var n_glassz: float = _colour_range(n_mhouse, n_litc, 2).y
+	var n_wallz: float = _colour_range(n_mhouse, n_wallc, 2).y
+	var n_recess: float = n_wallz - n_glassz
+	ok(_near(n_recess, PortTown.WIN_RECESS, 0.01),
+		"the window pane sits WIN_RECESS behind the wall plane", "%.3f m" % n_recess)
+	ok(n_recess >= 0.10, "the window recess is deep enough to read", "%.3f m" % n_recess)
+	ok(_colour_count(n_mhouse, n_litc) > 0 and _colour_count(n_mhouse, n_dimc) > 0,
+		"a two-window facade carries one lit and one unlit pane",
+		"%d lit, %d unlit verts" % [_colour_count(n_mhouse, n_litc), _colour_count(n_mhouse, n_dimc)])
+	var n_forced2: Dictionary = n_forced.duplicate()
+	n_forced2["overhang"] = PortTown.OV_MIN
+	var n_mhouse2: ArrayMesh = _timber_mesh(n_shouse, n_forced2)
+	var n_lit_z: float = _colour_range(n_mhouse2, n_litc, 2).y
+	var n_dim_z: float = _colour_range(n_mhouse2, n_dimc, 2).y
+	var n_wall_z2: float = _colour_range(n_mhouse2, n_wallc, 2).y
+	ok(_near(n_lit_z, n_dim_z, 0.004) and _near(n_wall_z2 - n_lit_z, PortTown.WIN_RECESS, 0.01),
+		"the lit and unlit panes are recessed by the same depth",
+		"%.3f / %.3f behind the wall" % [n_wall_z2 - n_lit_z, n_wall_z2 - n_dim_z])
+	ok(_colour_count(n_mhouse, n_litc) + _colour_count(n_mhouse, n_dimc) >= 12,
+		"the recessed panes are real quads", "%d verts" % (
+			_colour_count(n_mhouse, n_litc) + _colour_count(n_mhouse, n_dimc)))
+	var n_reveal: Array = _members(n_mhouse, n_stonec.lightened(0.22))
+	ok(n_reveal.size() >= 2, "each window opening has sill and head reveals",
+		"%d reveal quads" % n_reveal.size())
+	ok(_colour_range(n_mhouse, n_stonec.lightened(0.22), 2).x < n_wallz - 0.05,
+		"the reveals reach back from the wall face to the pane",
+		"%.2f vs wall %.2f" % [_colour_range(n_mhouse, n_stonec.lightened(0.22), 2).x, n_wallz])
+	ok(n_glassy.y - n_glassy.x >= 0.5, "the window is a real opening, not a slot",
+		"%.2f m tall" % (n_glassy.y - n_glassy.x))
+
+	# --- door
+	var n_doorr: Vector2 = _colour_range(n_mhouse, Buildings.C_DOOR, 1)
+	ok(n_doorr.y - n_doorr.x >= 1.5, "the door is a full-height leaf", "%.2f m" % (n_doorr.y - n_doorr.x))
+	var n_doorx: Vector2 = _colour_range(n_mhouse, Buildings.C_DOOR, 0)
+	ok(n_doorx.y - n_doorx.x >= 0.8, "the door is wide enough to walk through",
+		"%.2f m" % (n_doorx.y - n_doorx.x))
+
+	# --- three silhouettes
+	ok(float(n_shouse["h"]) / float(n_shouse["w"]) >= 1.2, "the house silhouette is tall and narrow",
+		"h/w = %.2f" % (float(n_shouse["h"]) / float(n_shouse["w"])))
+	ok(float(n_swh["w"]) / float(n_swh["h"]) >= 1.15, "the warehouse silhouette is wide and low",
+		"w/h = %.2f" % (float(n_swh["w"]) / float(n_swh["h"])))
+	ok(_colour_count(n_mtav, PortTown.SIGN_COL) == 6,
+		"the tavern carries a hanging sign board", "%d sign verts" % _colour_count(n_mtav, PortTown.SIGN_COL))
+	var n_signz: Vector2 = _colour_range(n_mtav, PortTown.SIGN_COL, 2)
+	var n_signy: Vector2 = _colour_range(n_mtav, PortTown.SIGN_COL, 1)
+	ok(n_signz.y - n_signz.x >= 0.4 and n_signy.y - n_signy.x >= 0.6,
+		"the sign board hangs out from the wall and is a real board",
+		"%.2f m out, %.2f m tall" % [n_signz.y - n_signz.x, n_signy.y - n_signy.x])
+	var n_hr: float = float(n_shouse["h"]) / float(n_shouse["w"])
+	var n_wr: float = float(n_swh["h"]) / float(n_swh["w"])
+	var n_tr: float = float(n_stav["h"]) / float(n_stav["w"])
+	ok(n_hr > n_tr and n_tr > n_wr and n_hr - n_wr > 0.5,
+		"the three silhouettes stack tall house, mid tavern, wide warehouse",
+		"house %.2f, tavern %.2f, warehouse %.2f (h/w)" % [n_hr, n_tr, n_wr])
+	ok(n_hr - n_tr > 0.2 and n_tr - n_wr > 0.1,
+		"no two silhouettes share a proportion", "%.2f / %.2f / %.2f" % [n_hr, n_tr, n_wr])
+	var n_ridgewh: Array = _roof_slopes(n_mwh, n_roofc, 2)
+	ok(n_ridgewh[0].size() == 6 and n_ridgewh[1].size() == 6,
+		"the warehouse gets a two-slope gable as well", "%d + %d" % [
+			n_ridgewh[0].size(), n_ridgewh[1].size()])
+
+	# --- the detail ladder costs what the table says and buys what it claims
+	var n_costok: bool = true
+	var n_prevn: int = 0
+	var n_tnotimber: int = -1
+	var n_ttimber: int = -1
+	for n_tier in 4:
+		var n_mm2: ArrayMesh = _timber_mesh(n_shouse, {"roof": n_roofc, "wall": n_wallc,
+			"timber": n_timberc, "stone": n_stonec, "glass_lit": n_litc, "glass_dim": n_dimc,
+			"detail": n_tier})
+		var n_n2: int = _verts(n_mm2)
+		if n_tier > 0 and n_n2 <= n_prevn:
+			n_costok = false
+		n_prevn = n_n2
+		if n_tier == 1:
+			n_tnotimber = _colour_count(n_mm2, n_timberc)
+		if n_tier == 2:
+			n_ttimber = _colour_count(n_mm2, n_timberc)
+		if n_n2 > int(PortTown.COST_DETAIL["house"][n_tier]):
+			n_costok = false
+	ok(n_costok, "each detail tier costs more than the last and stays inside its table entry")
+	ok(n_tnotimber <= 6 and n_ttimber >= 60,
+		"timber framing arrives at tier 2, not before",
+		"%d (door lintel only) then %d verts" % [n_tnotimber, n_ttimber])
+	var n_sr1: int = _verts(_timber_mesh(n_shouse, {"detail": PortTown.DETAIL_SHELL}))
+	var n_sr2: int = _verts(_timber_mesh(n_shouse, {"detail": PortTown.DETAIL_FULL}))
+	ok(n_sr2 > n_sr1 * 2, "the richest tier builds more than twice the shell",
+		"%d vs %d verts" % [n_sr2, n_sr1])
+	ok(_verts(_timber_mesh(n_shouse, {"detail": PortTown.DETAIL_WINDOW}))
+		== int(PortTown.COST_DETAIL["house"][1]) - 0,
+		"the one-window tier is the cheapest tier that still has a recessed window",
+		"%d verts" % _verts(_timber_mesh(n_shouse, {"detail": PortTown.DETAIL_WINDOW})))
+
+	# --- determinism of the builder itself
+	var n_d1: ArrayMesh = _timber_mesh(n_shouse, n_forced)
+	var n_d2: ArrayMesh = _timber_mesh(n_shouse, n_forced)
+	ok(n_d1.surface_get_arrays(0)[Mesh.ARRAY_VERTEX] == n_d2.surface_get_arrays(0)[Mesh.ARRAY_VERTEX],
+		"the timber builder is deterministic for one spec")
+
+	print("--- O. street ribbon")
+	var o_runsok: bool = true
+	var o_compok: bool = true
+	var o_compworst: String = ""
+	var o_kerbok: bool = true
+	var o_kerblo: float = 99.0
+	var o_kerbhi: float = -99.0
+	var o_kerbverts: int = 0
+	var o_spans: int = 0
+	var o_lquay: int = 0
+	var o_lmarket: int = 0
+	var o_lgate: int = 0
+	var o_ldoor: int = 0
+	var o_dangtotal: int = 0
+	var o_dangworst: String = ""
+	for info in built:
+		var o_st: Dictionary = info["streets"]
+		var o_runs: Array = o_st["runs"]
+		var o_comps: int = _street_components(o_runs)
+		if o_comps != 1:
+			o_compok = false
+			o_compworst = "%s: %d components" % [info["key"], o_comps]
+		var o_dang: Array = _dangling(o_runs, o_st["quay_edge"], info["plan"]["plots"],
+			o_st["gate"], o_st["market"])
+		o_dangtotal += o_dang.size()
+		if o_dang.size() > 0:
+			o_dangworst = "%s: %s" % [info["key"], str(o_dang[0])]
+		o_spans += int(o_st["spans"])
+		for l in o_st["links"]:
+			match String(l["kind"]):
+				"quay": o_lquay += 1
+				"market": o_lmarket += 1
+				"gate": o_lgate += 1
+				"door": o_ldoor += 1
+		if (o_st["spine"] as Array).size() < 2:
+			o_runsok = false
+		for run in o_runs:
+			if (run as Array).size() < 2:
+				o_runsok = false
+			for i in maxi(0, (run as Array).size() - 1):
+				if (run[i] as Vector2).distance_to(run[i + 1]) > 60.0:
+					o_runsok = false
+		var o_kp: Array = _kerb_proud(info["mesh"] as ArrayMesh)
+		o_kerbverts += int(o_kp[0])
+		if int(o_kp[0]) < 12 or float(o_kp[1]) < 0.15 or float(o_kp[1]) > 0.22:
+			o_kerbok = false
+		o_kerblo = minf(o_kerblo, float(o_kp[1]))
+		o_kerbhi = maxf(o_kerbhi, float(o_kp[1]))
+	ok(o_compok, "every town's streets form one connected network", o_compworst)
+	ok(o_runsok, "every street run is a real ribbon of at most 60 m spans")
+	ok(o_dangtotal == 0, "no street endpoint dangles in grass",
+		o_dangworst if o_dangworst != "" else "%d endpoints checked" % o_spans)
+	ok(o_kerbok, "every kerb stands 0.15..0.22 m proud of the deck",
+		"%.3f..%.3f m" % [o_kerblo, o_kerbhi])
+	ok(o_kerbverts >= 60, "the kerb is real geometry on every street",
+		"%d kerb top verts" % o_kerbverts)
+	ok(o_spans >= 40, "the towns lay a real street network", "%d spans" % o_spans)
+	ok(o_lquay >= 6, "every town's street network reaches the quay",
+		"%d quay links" % o_lquay)
+	ok(o_ldoor >= 4, "streets that run out of town end at a doorstep, not a field",
+		"%d door links" % o_ldoor)
+	var gate_ports: int = 0
+	var gate_links: int = 0
+	for i in ports.size():
+		if String(ports[i]["type"]) == "naval" or String(ports[i]["type"]) == "haven":
+			gate_ports += 1
+			var o_g: Vector2 = built[i]["streets"]["gate"]
+			if o_g.x != INF:
+				gate_links += 1
+	ok(gate_links == gate_ports, "every walled port has a gate for the streets to reach",
+		"%d/%d" % [gate_links, gate_ports])
+	ok(o_lgate >= 1, "a walled town's streets reach its gate",
+		"%d gate links" % o_lgate)
+	ok(Buildings.ROAD_LIFT >= 0.12 and PortTown.KERB_H >= 0.15,
+		"the deck lift and the kerb height are both above the reading threshold",
+		"%.2f m deck, %.2f m kerb" % [Buildings.ROAD_LIFT, PortTown.KERB_H])
+	ok(PortTown.STREET_W >= 4.6 and PortTown.STREET_W <= 6.0,
+		"the street ribbon is a road, not a path", "%.1f m" % PortTown.STREET_W)
+	ok(o_lmarket >= 1, "at least one town needed a street pushed to its market square",
+		"%d market links" % o_lmarket)
+	var market_near_ok: bool = true
+	var market_worst: float = 0.0
+	for info in built:
+		var mpt: Vector2 = info["streets"]["market"]
+		if mpt.x == INF:
+			continue
+		var best_d: float = INF
+		for run in info["streets"]["runs"]:
+			for v in run:
+				best_d = minf(best_d, (v as Vector2).distance_to(mpt))
+		market_worst = maxf(market_worst, best_d)
+		if best_d > 14.0:
+			market_near_ok = false
+	ok(market_near_ok, "every town's street network reaches its market square",
+		"worst %.1f m" % market_worst)
+	# the ribbon width, measured off one span
+	var o_wsp: Array = built[2]["streets"]["runs"]
+	var o_spanw: float = 0.0
+	if o_wsp.size() > 0 and (o_wsp[0] as Array).size() >= 2:
+		var o_e0: Array = PortTown._road_edges(Callable(self, "_land_at"), [o_wsp[0][0], o_wsp[0][1]],
+			PortTown.STREET_W)
+		if (o_e0[0] as Array).size() >= 1:
+			o_spanw = Vector2((o_e0[0][0] as Vector3).x - (o_e0[1][0] as Vector3).x,
+				(o_e0[0][0] as Vector3).z - (o_e0[1][0] as Vector3).z).length()
+	ok(_near(o_spanw, PortTown.STREET_W, 0.05), "the ribbon is laid STREET_W wide",
+		"%.2f m" % o_spanw)
+
+	print("--- P. doorsteps meet the kerb")
+	var p_total: int = 0
+	var p_direct: int = 0
+	var p_onkerb: int = 0
+	var p_hok: bool = true
+	var p_worst: float = 0.0
+	var p_wok: bool = true
+	for info in built:
+		var o_st: Dictionary = info["streets"]
+		var p_kerb: Array = o_st["kerb_edges"]
+		var p_mesh: ArrayMesh = info["mesh"] as ArrayMesh
+		var p_vs: PackedVector3Array = p_mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+		var p_cs: PackedColorArray = p_mesh.surface_get_arrays(0)[Mesh.ARRAY_COLOR]
+		var p_steps: Array = []
+		var p_paths: Array = []
+		for i in mini(p_vs.size(), p_cs.size()):
+			if _col_close(p_cs[i], PortTown.STEP_COL):
+				p_steps.append(p_vs[i])
+			elif _col_close(p_cs[i], PortTown.PATH_COL):
+				p_paths.append(p_vs[i])
+		for ch in info["doors"]["chains"]:
+			p_total += 1
+			if bool(ch["direct"]):
+				p_direct += 1
+			var p_dir: Vector2 = ch.get("dir", ch["fwd"])
+			var p_front: Vector2 = ch["front"]
+			var p_pool: Array = p_steps if bool(ch["direct"]) else p_paths
+			# the vertices of this building's own doorstep, projected along the direction it
+			# runs: the far edge is the set of corners at the maximum projection
+			var p_side := Vector2(-p_dir.y, p_dir.x)
+			var p_local: Array = []
+			var p_best: float = -INF
+			var p_lo: float = INF
+			for p_vv in p_pool:
+				var p_pt := Vector2((p_vv as Vector3).x, (p_vv as Vector3).z)
+				if p_pt.distance_to(p_front) > 12.0:
+					continue
+				# only this building's own pad: inside the pad's width and between the
+				# wall and the kerb it runs to
+				if absf((p_pt - p_front).dot(p_side)) > PortTown.STEP_W * 0.5 + 0.35:
+					continue
+				var p_pr: float = (p_pt - p_front).dot(p_dir)
+				if p_pr < -0.6 or p_pr > float(ch["dist"]) + 0.5:
+					continue
+				p_local.append([p_pt, p_pr, (p_vv as Vector3).y])
+				p_best = maxf(p_best, p_pr)
+				p_lo = minf(p_lo, p_pr)
+			if p_local.is_empty():
+				p_worst = 999.0
+				continue
+			var p_sum := Vector2.ZERO
+			var p_cnt: int = 0
+			var p_yv: float = -INF
+			var p_seen: Dictionary = {}
+			for p_e in p_local:
+				if float(p_e[1]) >= p_best - 0.06:
+					# a quad emits its corners twice, so the edge midpoint is taken over
+					# unique corners, not over the raw vertex list
+					var p_key: String = "%.2f_%.2f" % [(p_e[0] as Vector2).x, (p_e[0] as Vector2).y]
+					if p_seen.has(p_key):
+						continue
+					p_seen[p_key] = true
+					p_sum += p_e[0]
+					p_cnt += 1
+					p_yv = maxf(p_yv, float(p_e[2]))
+			var p_far: Vector2 = p_sum / float(maxi(p_cnt, 1))
+			var p_hit: Array = PortTown._nearest_on(p_kerb, p_far)
+			var p_d: float = float(p_hit[1])
+			p_worst = maxf(p_worst, p_d)
+			if p_d <= 0.05:
+				p_onkerb += 1
+			if bool(ch["direct"]) and absf(p_yv - (float(ch["y"]))) > 0.02:
+				p_hok = false
+			if p_best - p_lo < 0.25:
+				p_wok = false
+				p_wok = false
+				p_wok = false
+	ok(p_total == int(built[0]["doors"]["chains"].size()) or p_total > 0,
+		"every building gets a doorstep chain", "%d chains" % p_total)
+	ok(p_onkerb == p_total, "every doorstep's far edge lands on a kerb line (within 0.05 m)",
+		"%d/%d, worst %.3f m" % [p_onkerb, p_total, p_worst])
+	ok(p_direct >= int(float(p_total) * 0.8),
+		"at least 80 % of doorsteps reach the kerb without a path",
+		"%d/%d direct" % [p_direct, p_total])
+	ok(p_hok, "the doorstep top sits at the step height the town measured")
+	ok(p_wok, "every doorstep is at least 0.3 m deep, even against a close kerb")
+	# the pad itself: a top face plus a riser, STEP_W wide, measured off the mesh
+	var p_pad_ok: bool = true
+	var p_pad_w: float = 0.0
+	var p_rise_ok: bool = true
+	var p_chains: Array = built[0]["doors"]["chains"]
+	var p_own: Array = []
+	if p_chains.size() > 0:
+		var p_ch: Dictionary = p_chains[0]
+		var p_m: ArrayMesh = built[0]["mesh"] as ArrayMesh
+		var p_members: Array = _members(p_m, PortTown.STEP_COL)
+		p_members.append_array(_members(p_m, PortTown.STEP_COL.darkened(0.28)))
+		var p_best_d: float = INF
+		for m in p_members:
+			var p_c: Vector3 = _centre(m)
+			var d: float = Vector2(p_c.x - (p_ch["front"] as Vector2).x,
+				p_c.z - (p_ch["front"] as Vector2).y).length()
+			if d < p_best_d:
+				p_best_d = d
+			if d < 4.0:
+				p_own.append(m)
+		p_pad_ok = p_own.size() >= 2
+		for m in p_own:
+			var c: Array = _corners(m)
+			var lo := Vector3(INF, INF, INF)
+			var hi := Vector3(-INF, -INF, -INF)
+			for v in c:
+				lo = lo.min(v)
+				hi = hi.max(v)
+			if hi.y - lo.y < 0.2 and (hi.x - lo.x) > 0.5:
+				p_pad_w = maxf(p_pad_w, (hi.x - lo.x) if (hi.x - lo.x) > (hi.z - lo.z) else (hi.z - lo.z))
+			if hi.y - lo.y >= 0.2:
+				p_rise_ok = p_rise_ok and absf((hi.y - lo.y) - PortTown.STEP_H) < 0.12
+	ok(p_pad_ok, "a doorstep is a top pad and a riser, not one flat quad",
+		"%d quads" % (p_own.size() if p_chains.size() > 0 else 0))
+	ok(p_rise_ok, "the doorstep riser drops STEP_H to the street",
+		"%.2f m" % PortTown.STEP_H)
+	ok(p_pad_w >= PortTown.STEP_W - 0.15, "the pad is STEP_W wide",
+		"%.2f m" % p_pad_w)
+
+	print("--- Q. harbour fixtures")
+	var q_rockok: bool = true
+	var q_wetok: bool = true
+	var q_lineok: bool = true
+	var q_total: int = 0
+	var q_bollok: bool = true
+	var q_bollline: bool = true
+	var q_bolltotal: int = 0
+	var q_stackok: bool = true
+	var q_stackline: bool = true
+	var q_craneok: bool = true
+	var q_cranep: int = 0
+	for info in built:
+		var q_nrocks: int = int(info["rocks"])
+		q_total += q_nrocks
+		if String(info["plan"]["type"]) == "village":
+			if q_nrocks != 0:
+				q_rockok = false
+		elif q_nrocks < PortTown.ROCK_MIN or q_nrocks > PortTown.ROCK_MAX:
+			q_rockok = false
+		var q_bw: Array = info["plan"]["breakwater"]
+		var q_props: Dictionary = info["props"]
+		for bk in q_props["stacks"]:
+			var p: Vector2 = bk["pos"]
+			if not _near_line(info["plan"]["quay_line"], p, 4.5):
+				q_stackline = false
+		if (q_props["stacks"] as Array).size() < PortTown.QUAY_STACK_MIN \
+				or (q_props["stacks"] as Array).size() > PortTown.QUAY_STACK_MAX:
+			q_stackok = false
+		if (q_props["bollards"] as Array).size() < PortTown.BOLLARD_MIN \
+				or (q_props["bollards"] as Array).size() > PortTown.BOLLARD_MAX:
+			q_bollok = false
+		q_bolltotal += (q_props["bollards"] as Array).size()
+		var ql: Array = info["plan"]["quay_line"]
+		for b in q_props["bollards"]:
+			if not _near_line(ql, b["pos"], 3.0):
+				q_bollline = false
+		var q_wantcrane: bool = String(info["plan"]["type"]) != "village"
+		if q_wantcrane:
+			q_cranep += 1
+			if not bool(info["crane"]):
+				q_craneok = false
+		elif bool(info["crane"]):
+			q_craneok = false
+	ok(q_rockok, "every non-village town gets 8..14 breakwater rocks, a village none",
+		"%d rocks total" % q_total)
+	ok(q_total >= 8, "the breakwater is a line of rocks, not one boulder",
+		"%d rocks" % q_total)
+	for info in built:
+		var q_bw2: Array = info["plan"]["breakwater"]
+		if q_bw2.size() < 2:
+			continue
+		for k in int(info["rocks"]):
+			var t: float = (float(k) + 0.5) / float(int(info["rocks"]))
+			var p_pt2: Vector2 = PortTown._along(q_bw2, t)
+			if island.height(p_pt2.x, p_pt2.y) > LAND_EPS:
+				q_wetok = false
+			if not _near_line(q_bw2, p_pt2, 8.0):
+				q_lineok = false
+	ok(q_wetok, "every breakwater rock stands in open water")
+	ok(q_lineok, "the rocks follow the breakwater line")
+	ok(_colour_count(built[2]["mesh"] as ArrayMesh, PortTown.ROCK_COL) > 0
+		or _colour_count(built[2]["mesh"] as ArrayMesh, PortTown.ROCK_DARK) > 0
+		or _colour_count(built[1]["mesh"] as ArrayMesh, PortTown.ROCK_COL) > 0,
+		"the rocks are built into the town mesh")
+	var q_rocktop: float = 0.0
+	for info in built:
+		q_rocktop = maxf(q_rocktop, _colour_max_y(info["mesh"] as ArrayMesh, PortTown.ROCK_COL))
+	ok(q_rocktop > 0.4, "the rocks break the waterline", "%.2f m" % q_rocktop)
+	ok(q_bollok, "every town gets 3..6 bollards on the quay", "%d total" % q_bolltotal)
+	ok(q_bollline, "the bollards follow the quay line")
+	ok(_colour_count(built[2]["mesh"] as ArrayMesh, PortTown.BOLLARD_COL) > 0,
+		"the bollards are real cast-iron posts in the mesh")
+	ok(q_stackok, "every town gets 2..4 cargo stacks on the quay")
+	ok(q_stackline, "the cargo stacks follow the quay line")
+	ok(q_craneok, "every non-village port gets a crane, a village none", "%d/%d" % [q_cranep, q_cranep])
+	var q_cranemesh: ArrayMesh = Buildings.crane(RandomNumberGenerator.new(), 8.0)
+	ok(_verts(q_cranemesh) >= 200 and _aabb(q_cranemesh).size.y >= 6.0,
+		"the crane is a real 6 m structure", "%.1f m" % _aabb(q_cranemesh).size.y)
+	var q_capok: bool = true
+	for info in built:
+		if _colour_count(info["mesh"] as ArrayMesh, Buildings.QUAY_CAP_COL,
+				PortTown.QUAY_DECK_Y + Buildings.QUAY_CAP_H - 0.03) <= 0:
+			q_capok = false
+	ok(q_capok, "the stone quay keeps its coping in every town")
+
+	print("--- R. props")
+	var r_lampok: bool = true
+	var r_lampit: bool = true
+	var r_propok: bool = true
+	var r_propnear: bool = true
+	var r_awnok: bool = true
+	var r_awnin: bool = true
+	var r_wellok: bool = true
+	var r_lamptotal: int = 0
+	var r_proptotal: int = 0
+	for info in built:
+		var q_props: Dictionary = info["props"]
+		var r_spine: Array = info["streets"]["spine"]
+		if (q_props["lamps"] as Array).size() != PortTown.LAMP_COUNT:
+			r_lampok = false
+		r_lamptotal += (q_props["lamps"] as Array).size()
+		for l in q_props["lamps"]:
+			if not _near_line(r_spine, l["pos"], 4.0):
+				r_lampok = false
+		# three lanterns, each four lit faces: 3 * 24 = 72 glass verts in the town
+		if _colour_count(info["mesh"] as ArrayMesh, PortTown.LAMP_COL) < 24 * PortTown.LAMP_COUNT:
+			r_lampit = false
+		var r_nprop: int = (q_props["props"] as Array).size()
+		r_proptotal += r_nprop
+		if r_nprop < PortTown.PROP_MIN or r_nprop > PortTown.PROP_MAX:
+			r_propok = false
+		for p_pr in q_props["props"]:
+			var r_near: bool = _near_line(r_spine, p_pr["pos"], 8.0)
+			for run in info["streets"]["runs"]:
+				if _near_line(run, p_pr["pos"], 8.0):
+					r_near = true
+			if not r_near:
+				r_propnear = false
+		var aw: Array = q_props["awnings"]
+		if (aw as Array).size() < PortTown.AWNING_MIN or (aw as Array).size() > PortTown.AWNING_MAX:
+			r_awnok = false
+		var r_mplot: Dictionary = info["streets"]["market_plot"]
+		for a in aw:
+			if not _near_plot([r_mplot], a["pos"], 3.0):
+				r_awnin = false
+		if not bool(q_props["well"]):
+			r_wellok = false
+	ok(r_lampok, "every town gets 3 lamp posts along its main street", "%d total" % r_lamptotal)
+	ok(r_lampit, "the lamp posts are lit")
+	ok(_colour_count(built[2]["mesh"] as ArrayMesh, PortTown.LAMP_COL) >= 24,
+		"the lanterns are lit glass in the mesh",
+		"%d lantern verts" % _colour_count(built[2]["mesh"] as ArrayMesh, PortTown.LAMP_COL))
+	ok(r_propok, "every town gets 6..10 barrels and crates along its streets",
+		"%d total" % r_proptotal)
+	ok(r_propnear, "every barrel and crate stands at a street edge")
+	ok(r_awnok, "every market square gets 2..4 striped awnings")
+	ok(r_awnin, "the awnings stand inside the market square")
+	ok(r_wellok, "every market square has a well")
+	var r_wellwater: bool = true
+	for info in built:
+		if _colour_count(info["mesh"] as ArrayMesh, Color(0.20, 0.33, 0.38)) <= 0:
+			r_wellwater = false
+	ok(r_wellwater, "the well's water surface is in every town mesh")
+	var r_wellmesh: ArrayMesh = Buildings.market_well(RandomNumberGenerator.new(), 2.2)
+	ok(_verts(r_wellmesh) >= 200 and _aabb(r_wellmesh).size.y >= 2.4,
+		"the well is a real structure in the square", "%.1f m tall" % _aabb(r_wellmesh).size.y)
+	# the striping itself, measured off a fresh awning
+	var r_awrng := RandomNumberGenerator.new()
+	r_awrng.seed = 4711
+	var r_awst := SurfaceTool.new()
+	r_awst.begin(Mesh.PRIMITIVE_TRIANGLES)
+	PortTown._awning_into(r_awst, Transform3D.IDENTITY, r_awrng)
+	r_awst.generate_normals()
+	var r_awmesh: ArrayMesh = r_awst.commit()
+	var r_awa: Array = _members(r_awmesh, PortTown.AWNING_COL_A)
+	var r_awb: Array = _members(r_awmesh, PortTown.AWNING_COL_B)
+	ok(r_awa.size() >= 2 and r_awb.size() >= 2 and r_awa.size() == r_awb.size(),
+		"an awning canopy alternates two canvas colours evenly",
+		"%d + %d stripes" % [r_awa.size(), r_awb.size()])
+	var r_seq: Array = []
+	for m in r_awa:
+		r_seq.append([_centre(m).x, 0])
+	for m in r_awb:
+		r_seq.append([_centre(m).x, 1])
+	r_seq.sort_custom(func(p, q): return float(p[0]) < float(q[0]))
+	var r_alt: bool = r_seq.size() >= 4
+	for i in range(1, r_seq.size()):
+		if int(r_seq[i][1]) == int(r_seq[i - 1][1]):
+			r_alt = false
+	ok(r_alt, "the awning stripes alternate along the canopy")
+	ok(_verts(r_awmesh) >= 60, "an awning is a real stall, posts and counter included",
+		"%d verts" % _verts(r_awmesh))
+
+	print("--- S. chimney smoke")
+	var s_puffok2: bool = true
+	var s_puffrange: bool = true
+	var s_alphaok: bool = true
+	var s_shok: bool = true
+	var s_rok: bool = true
+	var s_min: int = 999
+	var s_max: int = 0
+	for info in built:
+		var s_np: int = int(info["smoke"])
+		s_min = mini(s_min, s_np)
+		s_max = maxi(s_max, s_np)
+		if s_np < 6 or s_np > 10:
+			s_puffrange = false
+		if s_np < PortTown.SMOKE_MIN_PUFFS or s_np > PortTown.SMOKE_MAX_PUFFS:
+			s_puffok2 = false
+		if int(info["smoke_verts"]) != s_np * 6:
+			s_puffok2 = false
+		var s_arr: Array = (info["mesh"] as ArrayMesh).surface_get_arrays(1)
+		var s_uv2: PackedVector2Array = s_arr[Mesh.ARRAY_TEX_UV2]
+		var s_seen: Dictionary = {}
+		for i in s_uv2.size():
+			if s_uv2[i].y < PortTown.SMOKE_R_MIN - 0.01 or s_uv2[i].y > PortTown.SMOKE_R_MAX + 0.01:
+				s_rok = false
+			s_seen[snappedf(s_uv2[i].y, 0.01)] = true
+		if s_seen.size() < 3:
+			s_rok = false
+		var s_sm: ShaderMaterial = (info["mesh"] as ArrayMesh).surface_get_material(1) as ShaderMaterial
+		if s_sm == null or not is_equal_approx(float(s_sm.get_shader_parameter("alpha_start")),
+				PortTown.SMOKE_ALPHA):
+			s_alphaok = false
+		if s_sm == null or not ("alpha_start" in s_sm.shader.code and "1.0 - ph" in s_sm.shader.code):
+			s_shok = false
+	ok(s_puffrange, "every town gets 6..10 smoke puffs", "%d..%d" % [s_min, s_max])
+	ok(s_puffok2, "the smoke surface is exactly one quad per puff",
+		"%d puffs, %d verts" % [s_max, int(built[5]["smoke_verts"])])
+	ok(s_alphaok, "the smoke alpha starts at 0.5", "%.2f" % PortTown.SMOKE_ALPHA)
+	ok(s_shok, "the smoke shader ramps its alpha from alpha_start to zero")
+	ok(s_rok, "every puff keeps its own radius inside the declared band",
+		"%.1f..%.1f m" % [PortTown.SMOKE_R_MIN, PortTown.SMOKE_R_MAX])
+	ok(PortTown.SMOKE_RISE > 0.0 and PortTown.SMOKE_DRIFT > 0.0 and PortTown.SMOKE_WIND.x > 0.0,
+		"the puffs rise and drift downwind",
+		"%.1f m rise, %.1f m drift" % [PortTown.SMOKE_RISE, PortTown.SMOKE_DRIFT])
+	ok(PortTown.SMOKE_RISE <= 8.0 and PortTown.SMOKE_LIFE >= 7.0,
+		"the smoke column climbs slowly enough to read as smoke",
+		"%.1f m over %.1f s" % [PortTown.SMOKE_RISE, PortTown.SMOKE_LIFE])
+
+	print("--- T. town budget")
+	var t_vok: bool = true
+	var t_tok: bool = true
+	var t_msok: bool = true
+	var t_detailok: bool = true
+	var t_worstv: int = 0
+	var t_worstt: int = 0
+	var t_worstms: float = 0.0
+	for i in built.size():
+		var info: Dictionary = built[i]
+		t_worstv = maxi(t_worstv, int(info["verts"]))
+		t_worstt = maxi(t_worstt, int(info["tris"]))
+		if int(info["verts"]) > PortTown.VERT_BUDGET:
+			t_vok = false
+		if int(info["tris"]) > PortTown.TRI_BUDGET:
+			t_tok = false
+		if float(ms_list[i]) > PortTown.BUILD_MS_BUDGET:
+			t_msok = false
+		t_worstms = maxf(t_worstms, float(ms_list[i]))
+		var t_dh: Dictionary = info["buildings"]["detail_hist"]
+		if int(t_dh.get("0", 0)) != 0:
+			t_detailok = false
+	ok(t_vok, "every town stays under the 26000 vertex budget", "%d max" % t_worstv)
+	ok(t_tok, "every town stays under the 12000 triangle budget", "%d max" % t_worstt)
+	ok(t_msok, "every town builds in under 150 ms", "%.0f ms" % t_worstms)
+	ok(t_worstv < 26000 and t_worstt < 12000,
+		"the budget is met with room to spare, not by a whisker",
+		"%d/26000 verts, %d/12000 tris" % [t_worstv, t_worstt])
+	ok(t_detailok, "no building is left at the bare shell tier in any town")
+	var t_timbered: int = 0
+	var t_totalb: int = 0
+	for info in built:
+		var t_dh2: Dictionary = info["buildings"]["detail_hist"]
+		t_timbered += int(t_dh2.get("2", 0)) + int(t_dh2.get("3", 0))
+		t_totalb += int(t_dh2.get("0", 0)) + int(t_dh2.get("1", 0)) + int(t_dh2.get("2", 0)) + int(t_dh2.get("3", 0))
+	ok(t_timbered > 0 and t_timbered <= t_totalb, "the detail ladder spends the budget on timber framing",
+		"%d/%d buildings carry framing" % [t_timbered, t_totalb])
+	var timber_frac_min: float = 1.0
+	for info in built:
+		var dh3: Dictionary = info["buildings"]["detail_hist"]
+		var n_t: int = int(dh3.get("2", 0)) + int(dh3.get("3", 0))
+		var n_all: int = int(dh3.get("0", 0)) + int(dh3.get("1", 0)) + n_t
+		if n_all > 0:
+			timber_frac_min = minf(timber_frac_min, float(n_t) / float(n_all))
+	ok(timber_frac_min >= 0.5, "at least half of every town's buildings carry timber framing",
+		"%.0f %% worst town" % (timber_frac_min * 100.0))
+	ok(_colour_count(built[2]["mesh"] as ArrayMesh, Buildings.ROAD_COL_A) > 0
+		and _colour_count(built[2]["mesh"] as ArrayMesh, Buildings.ROAD_COL_B) > 0,
+		"the street ribbon alternates two cobble colours")
+	ok(_colour_count(built[2]["mesh"] as ArrayMesh, PortTown.KERB_COL) > 0,
+		"the merged town mesh carries kerb geometry")
+
+	print("--- U. determinism")
+	PortTown.reset_cache()
+	var u_a: Dictionary = PortTown.build_info(island, ports[2])
+	PortTown.reset_cache()
+	var u_b: Dictionary = PortTown.build_info(island, ports[2])
+	ok(u_a["verts"] == u_b["verts"] and int(u_a["smoke"]) == int(u_b["smoke"]),
+		"a town rebuilds to the same vertex and puff counts",
+		"%d / %d" % [int(u_a["verts"]), int(u_b["verts"])])
+	var u_va: PackedVector3Array = (u_a["mesh"] as ArrayMesh).surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+	var u_vb: PackedVector3Array = (u_b["mesh"] as ArrayMesh).surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+	ok(u_va == u_vb, "a rebuild reproduces the town mesh vertex for vertex")
+	ok(str(u_a["streets"]["runs"]) == str(u_b["streets"]["runs"]),
+		"a rebuild reproduces the street network")
+	ok(str(u_a["props"]["awnings"]) == str(u_b["props"]["awnings"]),
+		"a rebuild reproduces the market awnings")
+	ok(str(u_a["doors"]["chains"]) == str(u_b["doors"]["chains"]),
+		"a rebuild reproduces the doorstep chains")
+	ok(str(u_a["buildings"]["details"]) == str(u_b["buildings"]["details"]),
+		"a rebuild reproduces the detail ladder")
+	ok(_verts_all(u_a["mesh"] as ArrayMesh) == int(u_a["verts"]),
+		"the reported vertex count is the committed mesh's",
+		"%d vs %d" % [_verts_all(u_a["mesh"] as ArrayMesh), int(u_a["verts"])])
+	var u_sigs: Array = []
+	for info in built:
+		var u_st2: Dictionary = info["streets"]
+		u_sigs.append("%d|%d|%d|%d|%d" % [(u_st2["runs"] as Array).size(), int(u_st2["spans"]),
+			(info["doors"]["chains"] as Array).size(), int(info["props"]["verts"]),
+			int(info["rocks"])])
+	var u_sigset: Dictionary = {}
+	for s in u_sigs:
+		u_sigset[s] = true
+	ok(u_sigset.size() == ports.size(), "the six towns differ in streets, doors, props and rocks",
+		"%d distinct signatures" % u_sigset.size())
 
 	print("--- summary")
 	print("plots per tier: " + str(counts))

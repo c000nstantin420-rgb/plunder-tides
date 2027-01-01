@@ -4,6 +4,31 @@ extends RefCounted
 ## Every colour is baked into vertices (the hull material uses
 ## vertex_color_use_as_albedo = true), so this file never builds a material for a mesh.
 ##
+## Hull shape (wave 12):
+##   * sheer    — the deck line rises toward bow and stern; the gunwale, rails, deck,
+##                castles and mast steps all follow it (sheer_y()).
+##   * tumblehome — the topsides curve inboard above the wale; the widest point of every
+##                section is the wale strake at +0.45 of the local sheer height.
+##   * wale      — one strake of every section is baked C_WALE so the band reads along
+##                the whole hull.
+##   * gear      — a rudder blade with pintles, a stem post, and a bowsprit whose
+##                overhang scales with the hull (the hull body is shortened by exactly
+##                that overhang, so the mesh AABB length stays on the def length).
+##
+## Deck furniture is class driven (parts in CLASSES): thwarts, a cabin, hatches,
+## capstans, belaying pins, a quarterdeck with a stanchion railing and real gunports —
+## every port is a recessed box (back wall + three jambs) with an open lid, not a quad
+## painted on the planking.
+##
+## Rigging is real geometry: 6..12 shrouds per mast side as thin ribbons, 3..5 ratlines
+## per side, and one stay per mast back to the bowsprit. Ribbons are sized from the
+## gameplay camera (120 m, 38 deg vertical fov, 800 px -> 9.68 px per metre) so a line
+## is at least a pixel wide at chart range.
+##
+## Sails: square sails are a 4x3 vertex grid with a belly and a curved foot; the jib is
+## a triangle with a bowed luff. No textures, no autoloads, no class_name, no print, no
+## global RNG.
+##
 ## build() is pure, deterministic and cached. The cache key carries length, beam, mast
 ## count, class, requested cannon count, flag colour and the sail damage quantised to
 ## 1/20 steps, so two equal ships share one ArrayMesh and two different ships never do.
@@ -12,17 +37,27 @@ extends RefCounted
 ##   hull: ArrayMesh          sails: ArrayMesh        flag: ArrayMesh (empty when no flag)
 ##   masts: Array             mast_top: Vector3       deck_y: float     draft: float
 ##   length: float            beam: float
-## plus wave-4 keys:
-##   class: String            sail_kind: "lug"|"gaff"|"square"
-##   castle_h: float          forecastle_h: float     gunports_per_side: int   cannons: int
-##   verts: int  tris: int    measured over hull + sails + flag from the committed meshes
-##   hull_verts, hull_tris, sail_verts, sail_tris, flag_verts, flag_tris
-##
-## No autoloads, no class_name, no print, no global RNG.
+## plus the wave-4 keys (class, sail_kind, castle_h, forecastle_h, gunports_per_side,
+## cannons, verts/tris and their per-mesh halves) and the wave-12 addition:
+##   parts: Dictionary   derived geometry — sheer rises, tumblehome, bowsprit overhang,
+##                       rudder and stem heights, port size/depth, shroud and ratline
+##                       counts, stanchion count, hull body extents, rig ribbon width.
 
 const BARREL_OUT := 0.35
 const MAX_PORTS := 9
 const MIN_PORTS := 2
+
+## Gunport lids hang open from the head of the port at this angle.
+const LID_DEG := 34.0
+## Port frame depth (the visible recess behind the lid) as a fraction of hull length.
+const PORT_DEPTH := 0.0045
+## Brace angle for fore-and-aft cloth, degrees off the centreline.
+const BRACE_DEG := 21.0
+
+## The gameplay camera, mirrored from scripts/render/camera_rig.gd and ocean.gd.
+const GAMEPLAY_CAM_DIST := 120.0
+const GAMEPLAY_CAM_FOV := 38.0
+const GAMEPLAY_CAM_HEIGHT := 800.0
 
 # --- palette (vertex colours) -------------------------------------------------
 const C_HULL := Color(0.27, 0.19, 0.13)
@@ -40,6 +75,32 @@ const C_CASTLE := Color(0.31, 0.22, 0.14)
 const C_GALLERY := Color(0.72, 0.60, 0.32)
 const C_GUNPORT := Color(0.05, 0.04, 0.035)
 const C_IRON := Color(0.16, 0.16, 0.18)
+# --- wave-12 additions: gear, furniture and rigging --------------------------
+const C_LID := Color(0.33, 0.30, 0.21)
+const C_RUDDER := Color(0.215, 0.145, 0.095)
+const C_STEM := Color(0.30, 0.265, 0.165)
+const C_BOWSPRIT := Color(0.49, 0.355, 0.235)
+const C_SHROUD := Color(0.245, 0.175, 0.125)
+const C_RATLINE := Color(0.305, 0.235, 0.175)
+const C_STAY := Color(0.20, 0.155, 0.115)
+const C_THWART := Color(0.56, 0.43, 0.28)
+const C_HATCH := Color(0.435, 0.345, 0.225)
+const C_CAPSTAN := Color(0.385, 0.295, 0.19)
+const C_PIN := Color(0.62, 0.50, 0.31)
+const C_RAIL := Color(0.465, 0.39, 0.26)
+const C_QUARTERDECK := Color(0.585, 0.455, 0.30)
+const C_PINTLE := Color(0.105, 0.115, 0.135)
+const C_CABIN := Color(0.275, 0.215, 0.155)
+const C_STANCHION := Color(0.68, 0.545, 0.36)
+
+## Moulded section, half breadth: height fraction of the local sheer above the waterline
+## (negative = fraction of the draft below it) against half-breadth before tumblehome.
+## Index 2 is the wale and the widest point of the section; index 0 is the gunwale.
+const SEC_H := [1.00, 0.62, 0.45, 0.16, -0.42, -1.00]
+const SEC_B := [1.00, 0.985, 1.00, 0.975, 0.88, 0.00]
+## Height fraction of the wale strake: the section is widest here and nothing above it
+## may be wider (that is what makes the sides tumble home).
+const WALE_H := 0.45
 
 # --- class silhouettes --------------------------------------------------------
 ## masts      masts the class carries (the masts argument wins only when it is larger)
@@ -50,46 +111,75 @@ const C_IRON := Color(0.16, 0.16, 0.18)
 ## draft      metres below the waterline, as a fraction of L
 ## freeboard  deck height above the waterline, as a fraction of L
 ## mast_h     tallest mast height above the deck, as a fraction of L
+## sheer_*    deck rise at the bow / stern, as a fraction of L
+## tumble     topsides pull-in at the gunwale, as a fraction of the half beam
+## shrouds    shroud lines per mast side (6..12, readable at the 120 m camera)
+## ratlines   ratline rungs per mast side (3..5)
+## stanchions quarterdeck railing posts per side (0 for open-waist craft)
 const CLASSES := {
 	"skiff": {
 		"masts": 1, "sail": "lug", "per_mast": 1, "castle": 0.0, "forecastle": 0.0,
 		"draft": 0.115, "freeboard": 0.090, "rail": 0.020, "mast_h": 0.92,
 		"bow": 0.90, "transom": 0.50, "copper": false,
+		"sheer_bow": 0.048, "sheer_stern": 0.038, "tumble": 0.06, "bowsprit": 0.090,
+		"shrouds": 6, "ratlines": 3, "thwarts": 2, "cabin": 0, "hatch": 0,
+		"capstan": 0, "pins": 0, "stanchions": 0,
 	},
 	"fisher": {
 		"masts": 1, "sail": "lug", "per_mast": 1, "castle": 0.0, "forecastle": 0.0,
 		"draft": 0.125, "freeboard": 0.095, "rail": 0.021, "mast_h": 0.95,
 		"bow": 0.92, "transom": 0.56, "copper": false,
+		"sheer_bow": 0.045, "sheer_stern": 0.036, "tumble": 0.06, "bowsprit": 0.090,
+		"shrouds": 6, "ratlines": 3, "thwarts": 2, "cabin": 0, "hatch": 0,
+		"capstan": 0, "pins": 0, "stanchions": 0,
 	},
 	"sloop": {
 		"masts": 1, "sail": "gaff", "per_mast": 1, "castle": 0.0, "forecastle": 0.0,
 		"draft": 0.130, "freeboard": 0.100, "rail": 0.022, "mast_h": 0.98,
 		"bow": 0.95, "transom": 0.52, "copper": false,
+		"sheer_bow": 0.036, "sheer_stern": 0.028, "tumble": 0.08, "bowsprit": 0.092,
+		"shrouds": 7, "ratlines": 3, "thwarts": 1, "cabin": 1, "hatch": 1,
+		"capstan": 0, "pins": 4, "stanchions": 0,
 	},
 	"brig": {
 		"masts": 2, "sail": "square", "per_mast": 2, "castle": 0.0, "forecastle": 0.0,
 		"draft": 0.140, "freeboard": 0.105, "rail": 0.022, "mast_h": 0.86,
 		"bow": 1.00, "transom": 0.55, "copper": false,
+		"sheer_bow": 0.032, "sheer_stern": 0.026, "tumble": 0.09, "bowsprit": 0.096,
+		"shrouds": 8, "ratlines": 4, "thwarts": 0, "cabin": 0, "hatch": 1,
+		"capstan": 1, "pins": 0, "stanchions": 0,
 	},
 	"galleon": {
 		"masts": 3, "sail": "square", "per_mast": 3, "castle": 0.055, "forecastle": 0.042,
 		"draft": 0.155, "freeboard": 0.115, "rail": 0.022, "mast_h": 0.82,
 		"bow": 1.05, "transom": 0.62, "copper": true,
+		"sheer_bow": 0.028, "sheer_stern": 0.030, "tumble": 0.10, "bowsprit": 0.100,
+		"shrouds": 9, "ratlines": 4, "thwarts": 0, "cabin": 0, "hatch": 1,
+		"capstan": 1, "pins": 0, "stanchions": 8,
 	},
 	"frigate": {
 		"masts": 3, "sail": "square", "per_mast": 3, "castle": 0.036, "forecastle": 0.030,
 		"draft": 0.145, "freeboard": 0.110, "rail": 0.020, "mast_h": 0.88,
 		"bow": 1.00, "transom": 0.58, "copper": true,
+		"sheer_bow": 0.026, "sheer_stern": 0.028, "tumble": 0.11, "bowsprit": 0.102,
+		"shrouds": 9, "ratlines": 4, "thwarts": 0, "cabin": 0, "hatch": 1,
+		"capstan": 1, "pins": 0, "stanchions": 8,
 	},
 	"line": {
 		"masts": 3, "sail": "square", "per_mast": 3, "castle": 0.050, "forecastle": 0.040,
 		"draft": 0.160, "freeboard": 0.118, "rail": 0.024, "mast_h": 0.84,
 		"bow": 1.02, "transom": 0.64, "copper": true,
+		"sheer_bow": 0.025, "sheer_stern": 0.030, "tumble": 0.12, "bowsprit": 0.104,
+		"shrouds": 10, "ratlines": 5, "thwarts": 0, "cabin": 0, "hatch": 1,
+		"capstan": 1, "pins": 0, "stanchions": 10,
 	},
 	"flagship": {
 		"masts": 4, "sail": "square", "per_mast": 3, "castle": 0.060, "forecastle": 0.046,
 		"draft": 0.165, "freeboard": 0.122, "rail": 0.026, "mast_h": 0.80,
 		"bow": 1.00, "transom": 0.66, "copper": true,
+		"sheer_bow": 0.024, "sheer_stern": 0.032, "tumble": 0.12, "bowsprit": 0.105,
+		"shrouds": 9, "ratlines": 4, "thwarts": 0, "cabin": 0, "hatch": 1,
+		"capstan": 1, "pins": 0, "stanchions": 12,
 	},
 }
 
@@ -102,9 +192,6 @@ const CLASS_ALIAS := {
 	"line_a": "line", "line_b": "line",
 	"flagship_b": "flagship",
 }
-
-## Brace angle for fore-and-aft cloth, degrees off the centreline.
-const BRACE_DEG := 26.0
 
 static var _cache: Dictionary = {}
 
@@ -130,14 +217,26 @@ static func build(length: float, beam: float, masts: int, opts: Dictionary = {})
 
 	var deck_y: float = L * float(prof["freeboard"])
 	var draft: float = L * float(prof["draft"])
-	var hw: float = half_beam(B, L, ports, float(prof["transom"]), float(prof["bow"]))
-	var castle_h: float = L * float(prof["castle"])
+	var port_depth: float = clampf(L * PORT_DEPTH, 0.02, 0.30)
+	var over: float = bowsprit_overhang(L, cls)
+	var rt: float = rudder_thick(L)
+	var body_x0: float = -0.5 * L + rt
+	var body_x1: float = 0.5 * L - over
+	var body_len: float = maxf(body_x1 - body_x0, 0.5 * L)
+	var hw: float = half_beam(B, L, ports, float(prof["transom"]), float(prof["bow"]),
+		port_depth, body_x0, body_len)
+	var wall_h: float = L * float(prof["castle"])
+	var castle_h: float = 0.0
+	if wall_h > 0.0:
+		# the poop follows the sheer, so the reported height is wall + the stern rise
+		castle_h = wall_h + L * float(prof["sheer_stern"])
 	var fore_h: float = L * float(prof["forecastle"])
-	var ns: int = clampi(int(round(L / 3.6)), 8, 20)
-	var np: int = 8 if L >= 14.0 else 6
+	var ns: int = clampi(int(round(L / 4.4)), 8, 15)
 	var layout: Array = mast_layout(L, n_masts, prof)
 	var kind: String = String(prof["sail"])
 	var plan: Array = sail_plan(L, B, deck_y, layout, kind, prof)
+	var line_w: float = rig_line_width(L)
+	var fan: float = rig_fan_half(L, int(prof["shrouds"]), line_w)
 
 	var mast_top := Vector3.ZERO
 	for m in layout:
@@ -148,15 +247,21 @@ static func build(length: float, beam: float, masts: int, opts: Dictionary = {})
 	# ---- hull ------------------------------------------------------------
 	var hull_st := SurfaceTool.new()
 	hull_st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	_build_shell(hull_st, L, hw, deck_y, draft, ns, np, prof)
-	_build_deck(hull_st, L, hw, deck_y, ns, prof)
-	_build_rails(hull_st, L, hw, deck_y, ns, prof)
-	_build_gunports(hull_st, L, hw, deck_y, ports, prof)
-	_build_transom(hull_st, L, hw, deck_y, draft, np, prof)
-	if castle_h > 0.0:
-		_build_castle(hull_st, L, hw, deck_y, -0.5 * L, -0.5 * L + 0.34 * L, castle_h, prof, true)
-		_build_castle(hull_st, L, hw, deck_y, 0.30 * L, 0.5 * L, fore_h, prof, false)
-	_build_spars(hull_st, L, deck_y, draft, layout, plan)
+	_build_shell(hull_st, L, hw, deck_y, draft, ns, prof, body_x0, body_len)
+	_build_deck(hull_st, L, hw, deck_y, ns, prof, body_x0, body_len)
+	_build_rails(hull_st, L, hw, deck_y, ns, prof, body_x0, body_len)
+	_build_gunports(hull_st, L, hw, deck_y, ports, prof, body_x0, body_len, port_depth)
+	_build_transom(hull_st, L, hw, deck_y, draft, prof, body_x0, body_len)
+	if wall_h > 0.0:
+		_build_castle(hull_st, L, hw, deck_y, body_x0, body_x0 + 0.34 * L, wall_h, prof,
+			true, body_x0, body_len)
+		_build_castle(hull_st, L, hw, deck_y, 0.30 * L, body_x1, fore_h, prof,
+			false, body_x0, body_len)
+	_build_spars(hull_st, L, deck_y, draft, layout, plan, prof, body_x0, body_x1, over)
+	_build_appendages(hull_st, L, deck_y, draft, rt, prof, body_x0, body_x1, body_len)
+	_build_furniture(hull_st, L, B, hw, deck_y, draft, prof, layout, body_x0, body_x1,
+		body_len)
+	_build_rigging(hull_st, L, hw, deck_y, prof, layout, body_x0, body_len, line_w, fan)
 	hull_st.generate_normals()
 	var hull_mesh: ArrayMesh = hull_st.commit()
 
@@ -167,6 +272,38 @@ static func build(length: float, beam: float, masts: int, opts: Dictionary = {})
 	var hull_stats: Array = mesh_stats(hull_mesh)
 	var sail_stats: Array = mesh_stats(sail_mesh)
 	var flag_stats: Array = mesh_stats(flag_mesh)
+
+	var parts: Dictionary = {
+		"ns": ns,
+		"body_x0": body_x0,
+		"body_x1": body_x1,
+		"body_len": body_len,
+		"sheer_bow": L * float(prof["sheer_bow"]),
+		"sheer_stern": L * float(prof["sheer_stern"]),
+		"tumblehome": float(prof["tumble"]),
+		"wale_y": WALE_H,
+		"bowsprit_over": over,
+		"bowsprit_len": over * 1.02,
+		"rudder_h": deck_y * 0.62 + draft * 0.90,
+		"stem_h": sheer_y(1.0, L, deck_y, prof) + L * 0.015 + draft * 0.85,
+		"port_w": clampf(minf((0.62 * L / float(maxi(ports - 1, 1))) * 0.42, L * 0.028),
+			0.14, 1.70),
+		"port_h": clampf(L * 0.014, 0.14, 0.95),
+		"port_depth": port_depth,
+		"gunports": ports,
+		"shrouds_per_side": int(prof["shrouds"]),
+		"ratlines": int(prof["ratlines"]),
+		"stays": n_masts,
+		"stanchions_per_side": int(prof["stanchions"]),
+		"thwarts": int(prof["thwarts"]),
+		"cabins": int(prof["cabin"]),
+		"hatches": int(prof["hatch"]),
+		"capstans": int(prof["capstan"]),
+		"pins": int(prof["pins"]),
+		"rig_line_w": line_w,
+		"rig_fan": fan,
+		"sheer_bow_t": 1.0,
+	}
 
 	var res: Dictionary = {
 		"hull": hull_mesh,
@@ -192,6 +329,7 @@ static func build(length: float, beam: float, masts: int, opts: Dictionary = {})
 		"flag_tris": int(flag_stats[1]),
 		"verts": int(hull_stats[0]) + int(sail_stats[0]) + int(flag_stats[0]),
 		"tris": int(hull_stats[1]) + int(sail_stats[1]) + int(flag_stats[1]),
+		"parts": parts,
 	}
 	_cache[key] = res
 	return res
@@ -228,21 +366,86 @@ static func port_count(L: float, guns_in: int) -> int:
 	return clampi(int(round(L * 0.62 / 2.6)), MIN_PORTS, MAX_PORTS)
 
 
-## Half of the hull's moulded beam. Gun barrels stick out BARREL_OUT past the port sill, so
-## the moulded beam is pulled in far enough that the widest vertex of the finished mesh
-## (barrel tips included) lands on the def beam: the widest gunport sits at the plan factor
-## `p`, so the moulded half-beam is (B/2 - BARREL_OUT) / (0.98 p). Large hulls keep about
-## 96 % of the beam, small craft about 87 %, so the silhouette still reads as the def beam.
-static func half_beam(B: float, L: float, ports: int, transom: float, bow: float) -> float:
+## Half of the hull's moulded beam. The gun barrels stick out BARREL_OUT past the port
+## rim and the rim stands PORT_DEPTH proud of the planking, so the moulded half-beam is
+## pulled in far enough that the widest vertex of the finished mesh (barrel tips
+## included) lands on the def beam.
+static func half_beam(B: float, L: float, ports: int, transom: float, bow: float,
+		depth: float = 0.0, body_x0: float = 0.0, body_len: float = 0.0) -> float:
 	var span: float = 0.62 * L
 	var step: float = span / float(maxi(ports - 1, 1))
 	var p: float = 0.0
 	for i in ports:
 		var x: float = -span * 0.5 + step * float(i)
 		var t: float = clampf(x / L + 0.5, 0.0, 1.0)
+		if body_len > 0.0:
+			t = clampf((x - body_x0) / body_len, 0.0, 1.0)
 		p = maxf(p, plan_w(t, bow, transom))
 	p = maxf(p, 0.30)
-	return clampf((B * 0.5 - BARREL_OUT) / (0.98 * p), B * 0.40, B * 0.5)
+	return clampf((B * 0.5 - BARREL_OUT - depth) / p, B * 0.38, B * 0.50)
+
+
+## Bowsprit overhang beyond the stem: the forward part of the hull length budget. It
+## scales with the hull (and is a touch longer on the big winged ships), and the hull
+## body is shortened by exactly this much so the mesh AABB length stays on the def.
+static func bowsprit_overhang(L: float, cls: String) -> float:
+	var prof: Dictionary = CLASSES[canon_class(cls)]
+	return clampf(L * float(prof["bowsprit"]), L * 0.06, L * 0.14)
+
+
+## Rudder blade thickness, i.e. how much of the stern length budget the rudder eats.
+static func rudder_thick(L: float) -> float:
+	return clampf(L * 0.006, 0.02, 0.35)
+
+
+## Deck sheer at t (0 = transom, 1 = stem): 0 at midship, rising to both ends.
+static func sheer_y(t: float, L: float, deck_y: float, prof: Dictionary) -> float:
+	var s: float = clampf(t, 0.0, 1.0)
+	var fore: float = pow(clampf((s - 0.5) / 0.5, 0.0, 1.0), 2.0)
+	var aft: float = pow(clampf((0.5 - s) / 0.5, 0.0, 1.0), 2.2)
+	return deck_y + L * (float(prof["sheer_bow"]) * fore + float(prof["sheer_stern"]) * aft)
+
+
+## Moulded half breadth at a height fraction (1 = sheer, 0 = waterline, negative below
+## it), including the tumblehome above the wale.
+static func breadth(hf: float, tth: float) -> float:
+	var n: int = SEC_H.size()
+	var f: float = 0.0
+	if hf >= float(SEC_H[0]):
+		f = float(SEC_B[0])
+	elif hf <= float(SEC_H[n - 1]):
+		f = 0.0
+	else:
+		for i in n - 1:
+			var a: float = float(SEC_H[i])
+			var b: float = float(SEC_H[i + 1])
+			if hf <= a and hf >= b:
+				f = lerpf(float(SEC_B[i]), float(SEC_B[i + 1]),
+					(a - hf) / maxf(a - b, 0.0001))
+				break
+	return f * (1.0 - tth * clampf((hf - WALE_H) / (1.0 - WALE_H), 0.0, 1.0))
+
+
+## Ribbon width for one shroud / ratline / stay. 120 m, 38 deg vertical fov and 800 px
+## give 9.68 px per metre, so 0.16 m is a hair over 1.5 px even for a 7.5 m skiff.
+static func rig_line_width(L: float) -> float:
+	return clampf(L * 0.014, 0.16, 0.46)
+
+
+## Half of the fore-and-aft span of the shroud fan at the channel, wide enough that the
+## shrouds stay separate ribbons instead of fusing into a triangle.
+static func rig_fan_half(L: float, shrouds: int, line_w: float) -> float:
+	var n: int = maxi(shrouds, 2)
+	return maxf(L * 0.030, float(n) * line_w * 0.72)
+
+
+## Pixels per metre at a camera, same model as scripts/render/ocean.gd.
+static func px_per_metre(dist: float = GAMEPLAY_CAM_DIST, fov_deg: float = GAMEPLAY_CAM_FOV,
+		height_px: float = GAMEPLAY_CAM_HEIGHT) -> float:
+	var d: float = clampf(dist, 1.0, 1.0e6)
+	var f: float = clampf(fov_deg, 1.0, 170.0)
+	var hp: float = clampf(height_px, 1.0, 1.0e5)
+	return hp / (2.0 * d * tan(deg_to_rad(f) * 0.5))
 
 
 ## [verts, tris] counted from the committed surfaces, never guessed.
@@ -341,198 +544,266 @@ static func plan_w(t: float, bow: float, transom: float) -> float:
 
 # ------------------------------------------------------------------- hull pieces
 
-static func _station(t: float, L: float, hw_max: float, deck_y: float, draft: float, np: int,
-		prof: Dictionary) -> Array:
-	var x: float = (t - 0.5) * L
+static func _plan_at(x: float, L: float, prof: Dictionary, body_x0: float,
+		body_len: float) -> float:
+	var t: float = clampf((x - body_x0) / maxf(body_len, 0.001), 0.0, 1.0)
+	return plan_w(t, float(prof["bow"]), float(prof["transom"]))
+
+
+static func _sheer_at_x(x: float, L: float, deck_y: float, prof: Dictionary,
+		body_x0: float, body_len: float) -> float:
+	var t: float = clampf((x - body_x0) / maxf(body_len, 0.001), 0.0, 1.0)
+	return sheer_y(t, L, deck_y, prof)
+
+
+## Half-breadth of the planking at a station x and height y (metres).
+static func _hull_half_z(x: float, y: float, L: float, hw: float, deck_y: float,
+		prof: Dictionary, body_x0: float, body_len: float) -> float:
+	var t: float = clampf((x - body_x0) / maxf(body_len, 0.001), 0.0, 1.0)
+	var y_top: float = sheer_y(t, L, deck_y, prof)
+	var hf: float = y / maxf(y_top, 0.001) if y >= 0.0 else y / maxf(float(prof["draft"]) * L, 0.001)
+	return hw * plan_w(t, float(prof["bow"]), float(prof["transom"])) * breadth(hf, float(prof["tumble"]))
+
+
+static func _station(t: float, L: float, hw_max: float, deck_y: float, draft: float,
+		prof: Dictionary, body_x0: float, body_len: float) -> Array:
+	var x: float = body_x0 + body_len * t
 	var hw: float = hw_max * plan_w(t, float(prof["bow"]), float(prof["transom"]))
+	var y_top: float = sheer_y(t, L, deck_y, prof)
+	var tth: float = float(prof["tumble"])
 	var out: Array = []
-	for j in np + 1:
-		var u: float = float(j) / float(np)
-		var th: float = PI * u
-		var z: float = hw * cos(th)
-		var y: float = deck_y - (deck_y + draft) * pow(sin(th), 1.30)
-		out.append(Vector3(x, y, z))
+	var n: int = SEC_H.size()
+	for i in n:
+		var hf: float = float(SEC_H[i])
+		var y: float = y_top * hf if hf >= 0.0 else draft * hf
+		var b: float = breadth(hf, tth)
+		out.append(Vector3(x, y, hw * b))
+	for i in range(n - 2, -1, -1):
+		var hf2: float = float(SEC_H[i])
+		var y2: float = y_top * hf2 if hf2 >= 0.0 else draft * hf2
+		out.append(Vector3(x, y2, -hw * breadth(hf2, tth)))
 	return out
 
 
+## Segment index (0 = sheer strake .. 4 = keel) for a section quad index.
+static func _seg_of(j: int) -> int:
+	return j if j <= 4 else 9 - j
+
+
 static func _build_shell(st: SurfaceTool, L: float, hw: float, deck_y: float, draft: float,
-		ns: int, np: int, prof: Dictionary) -> void:
+		ns: int, prof: Dictionary, body_x0: float, body_len: float) -> void:
 	var copper: bool = bool(prof["copper"])
 	var keel := Vector3(0.0, -draft * 0.25, 0.0)
 	var rings: Array = []
 	for i in ns + 1:
-		rings.append(_station(float(i) / float(ns), L, hw, deck_y, draft, np, prof))
+		rings.append(_station(float(i) / float(ns), L, hw, deck_y, draft, prof, body_x0, body_len))
 	for i in ns:
 		var ra: Array = rings[i]
 		var rb: Array = rings[i + 1]
-		for j in np:
+		for j in 10:
 			var a: Vector3 = ra[j]
 			var b: Vector3 = rb[j]
 			var c: Vector3 = rb[j + 1]
 			var d: Vector3 = ra[j + 1]
-			var ybar: float = (a.y + b.y + c.y + d.y) * 0.25
+			var seg: int = _seg_of(j)
 			var col: Color = C_HULL
-			if j == 0 or j == np - 1:
-				col = C_WALE
-			elif copper and ybar < -draft * 0.45:
-				col = C_COPPER
-			elif j <= 2 or j >= np - 3:
-				col = C_HULL_LIGHT
-			else:
-				col = C_HULL_DARK
+			match seg:
+				0:
+					col = C_HULL_LIGHT
+				1:
+					col = C_WALE
+				2:
+					col = C_HULL
+				3:
+					col = C_HULL_DARK
+				_:
+					col = C_COPPER if copper else C_HULL_DARK
 			var mid: Vector3 = (a + b + c + d) * 0.25
 			_quad_n(st, a, b, c, d, col, mid - keel)
 
 
 static func _build_deck(st: SurfaceTool, L: float, hw: float, deck_y: float, ns: int,
-		prof: Dictionary) -> void:
-	var bow: float = float(prof["bow"])
-	var transom: float = float(prof["transom"])
+		prof: Dictionary, body_x0: float, body_len: float) -> void:
+	var tth: float = float(prof["tumble"])
 	for i in ns:
 		var t0: float = float(i) / float(ns)
 		var t1: float = float(i + 1) / float(ns)
-		var w0: float = hw * plan_w(t0, bow, transom) * 0.90
-		var w1: float = hw * plan_w(t1, bow, transom) * 0.90
-		var x0: float = (t0 - 0.5) * L
-		var x1: float = (t1 - 0.5) * L
-		var a := Vector3(x0, deck_y, -w0)
-		var b := Vector3(x1, deck_y, -w1)
-		var c := Vector3(x1, deck_y, w1)
-		var d := Vector3(x0, deck_y, w0)
+		var w0: float = hw * plan_w(t0, float(prof["bow"]), float(prof["transom"])) \
+			* (1.0 - tth) * 0.97
+		var w1: float = hw * plan_w(t1, float(prof["bow"]), float(prof["transom"])) \
+			* (1.0 - tth) * 0.97
+		var x0: float = body_x0 + body_len * t0
+		var x1: float = body_x0 + body_len * t1
+		var y0: float = sheer_y(t0, L, deck_y, prof)
+		var y1: float = sheer_y(t1, L, deck_y, prof)
+		var a := Vector3(x0, y0, -w0)
+		var b := Vector3(x1, y1, -w1)
+		var c := Vector3(x1, y1, w1)
+		var d := Vector3(x0, y0, w0)
 		var col: Color = C_DECK if i % 3 != 0 else C_DECK_DARK
 		_quad_n(st, a, b, c, d, col, Vector3.UP)
 
 
 static func _build_rails(st: SurfaceTool, L: float, hw: float, deck_y: float, ns: int,
-		prof: Dictionary) -> void:
-	var bow: float = float(prof["bow"])
-	var transom: float = float(prof["transom"])
+		prof: Dictionary, body_x0: float, body_len: float) -> void:
+	var tth: float = float(prof["tumble"])
 	var rh: float = L * float(prof["rail"])
 	var steps: int = maxi(int(round(float(ns) * 0.6)), 6)
 	for side in [-1.0, 1.0]:
 		for i in steps:
 			var t0: float = float(i) / float(steps)
 			var t1: float = float(i + 1) / float(steps)
-			var w0: float = hw * plan_w(t0, bow, transom) * 0.94
-			var w1: float = hw * plan_w(t1, bow, transom) * 0.94
-			var x0: float = (t0 - 0.5) * L
-			var x1: float = (t1 - 0.5) * L
-			var a := Vector3(x0, deck_y, side * w0)
-			var b := Vector3(x1, deck_y, side * w1)
-			var c := Vector3(x1, deck_y + rh, side * w1)
-			var d := Vector3(x0, deck_y + rh, side * w0)
-			var want := Vector3(0.0, 0.25, side).normalized()
-			_quad_n(st, a, b, c, d, C_WALE, want)
+			var w0: float = hw * plan_w(t0, float(prof["bow"]), float(prof["transom"])) \
+				* (1.0 - tth) * 0.985
+			var w1: float = hw * plan_w(t1, float(prof["bow"]), float(prof["transom"])) \
+				* (1.0 - tth) * 0.985
+			var x0: float = body_x0 + body_len * t0
+			var x1: float = body_x0 + body_len * t1
+			var y0: float = sheer_y(t0, L, deck_y, prof)
+			var y1: float = sheer_y(t1, L, deck_y, prof)
+			var a := Vector3(x0, y0, side * w0)
+			var b := Vector3(x1, y1, side * w1)
+			var c := Vector3(x1, y1 + rh, side * w1)
+			var d := Vector3(x0, y0 + rh, side * w0)
+			_quad_n(st, a, b, c, d, C_RAIL, Vector3(0.0, 0.25, side))
 
 
+## A recessed gunport: a dark back wall just proud of the planking, three jambs up to a
+## rim standing PORT_DEPTH out, an open lid on the head, and a barrel through the hole.
 static func _build_gunports(st: SurfaceTool, L: float, hw: float, deck_y: float, ports: int,
-		prof: Dictionary) -> void:
-	var y: float = deck_y * 0.45
+		prof: Dictionary, body_x0: float, body_len: float, depth: float) -> void:
+	var y_c: float = deck_y * 0.45
 	var span: float = 0.62 * L
 	var spacing: float = span / float(maxi(ports - 1, 1))
-	var pw: float = minf(spacing * 0.55, L * 0.05)
-	var ph: float = maxf(deck_y * 0.26, 0.14)
-	var r: float = clampf(L * 0.010, 0.05, 0.30)
-	var bow: float = float(prof["bow"])
-	var transom: float = float(prof["transom"])
+	var pw: float = clampf(minf(spacing * 0.42, L * 0.028), 0.14, 1.70)
+	var ph: float = clampf(L * 0.014, 0.14, 0.95)
+	var yb: float = y_c - ph * 0.5
+	var yt: float = y_c + ph * 0.5
+	var r: float = clampf(L * 0.010, 0.05, 0.26)
+	var lid_a: float = deg_to_rad(LID_DEG)
 	for i in ports:
 		var x: float = -span * 0.5 + spacing * float(i)
-		var t: float = clampf(x / L + 0.5, 0.0, 1.0)
-		var hw_here: float = hw * plan_w(t, bow, transom)
+		var x0: float = x - pw * 0.5
+		var x1: float = x + pw * 0.5
+		# the frame follows the planking: each edge sits just proud of the hull at its
+		# own x, so a port on a narrowing bow does not stand off the hull like a blister
+		var za: float = _hull_half_z(x0, y_c, L, hw, deck_y, prof, body_x0, body_len) + L * 0.0015
+		var zb: float = _hull_half_z(x1, y_c, L, hw, deck_y, prof, body_x0, body_len) + L * 0.0015
+		var z_rim: float = maxf(za, zb) + depth
 		for side in [-1.0, 1.0]:
-			var z: float = side * hw_here * 0.98
-			var u := Vector3(-side, 0.0, 0.0)
-			var v := Vector3(0.0, 1.0, 0.0)
-			_face(st, Vector3(x, y, z), u, v, pw, ph, C_GUNPORT)
-			var a := Vector3(x, y, z)
-			var b := Vector3(x, y, z + side * BARREL_OUT)
-			_cylinder(st, a, b, r, 4, C_IRON)
+			_quad_n(st, Vector3(x0, yb, side * za), Vector3(x1, yb, side * zb),
+				Vector3(x1, yt, side * zb), Vector3(x0, yt, side * za), C_GUNPORT,
+				Vector3(0.0, 0.0, side))
+			# sill jamb
+			_quad_n(st, Vector3(x0, yb, side * za), Vector3(x1, yb, side * zb),
+				Vector3(x1, yb, side * (zb + depth)), Vector3(x0, yb, side * (za + depth)),
+				C_GUNPORT, Vector3(0.0, -side, 0.0))
+			# aft and fore jambs
+			_quad_n(st, Vector3(x0, yb, side * za), Vector3(x0, yt, side * za),
+				Vector3(x0, yt, side * (za + depth)), Vector3(x0, yb, side * (za + depth)),
+				C_GUNPORT, Vector3(-1.0, 0.0, 0.0))
+			_quad_n(st, Vector3(x1, yb, side * zb), Vector3(x1, yt, side * zb),
+				Vector3(x1, yt, side * (zb + depth)), Vector3(x1, yb, side * (zb + depth)),
+				C_GUNPORT, Vector3(1.0, 0.0, 0.0))
+			# lid, hinged on the head edge and propped open
+			var ly: float = yt + ph * cos(lid_a)
+			var la: float = za + depth + ph * sin(lid_a)
+			var lb: float = zb + depth + ph * sin(lid_a)
+			_quad_n(st, Vector3(x0, yt, side * (za + depth)), Vector3(x1, yt, side * (zb + depth)),
+				Vector3(x1, ly, side * lb), Vector3(x0, ly, side * la), C_LID,
+				Vector3(0.0, 0.6, side))
+			# barrel through the hole, seated on the rim so it still pokes BARREL_OUT out
+			_cylinder(st, Vector3(x, y_c, side * z_rim),
+				Vector3(x, y_c, side * (z_rim + BARREL_OUT)), r, 3, C_IRON)
 
 
 static func _build_transom(st: SurfaceTool, L: float, hw: float, deck_y: float, draft: float,
-		np: int, prof: Dictionary) -> void:
-	var ring: Array = _station(0.0, L, hw, deck_y, draft, np, prof)
-	var centre := Vector3(-0.5 * L, deck_y * 0.30, 0.0)
-	for j in np:
+		prof: Dictionary, body_x0: float, body_len: float) -> void:
+	var ring: Array = _station(0.0, L, hw, deck_y, draft, prof, body_x0, body_len)
+	var centre := Vector3(body_x0, deck_y * 0.30, 0.0)
+	for j in 10:
 		var a: Vector3 = ring[j]
 		var b: Vector3 = ring[j + 1]
 		_tri_n(st, centre, a, b, C_CASTLE, Vector3(-1.0, 0.0, 0.0))
 	# stern gallery band, a light strip just under the taffrail
-	var top_y: float = deck_y
 	var gal_h: float = maxf(deck_y * 0.16, 0.08)
-	var w: float = hw * plan_w(0.0, float(prof["bow"]), float(prof["transom"])) * 0.72
-	_face(st, Vector3(-0.5 * L - 0.02, top_y - gal_h, 0.0), Vector3(0.0, 1.0, 0.0),
+	var w: float = hw * float(prof["transom"]) * (1.0 - float(prof["tumble"])) * 0.72
+	var t0: float = 0.0
+	var y_gal: float = sheer_y(t0, L, deck_y, prof) - gal_h
+	_face(st, Vector3(body_x0 + 0.002, y_gal, 0.0), Vector3(0.0, 1.0, 0.0),
 		Vector3(0.0, 0.0, 1.0), gal_h * 1.25, w * 2.0, C_GALLERY)
 
 
+## Poop / forecastle: walls follow the sheer, the roof is the quarterdeck.
 static func _build_castle(st: SurfaceTool, L: float, hw: float, deck_y: float, x0: float,
-		x1: float, h: float, prof: Dictionary, stern: bool) -> void:
-	if h <= 0.0:
+		x1: float, h: float, prof: Dictionary, stern: bool, body_x0: float,
+		body_len: float) -> void:
+	if h <= 0.0 or x1 <= x0 + 0.001:
 		return
-	var bow: float = float(prof["bow"])
-	var transom: float = float(prof["transom"])
+	var tth: float = float(prof["tumble"])
 	var steps: int = 3
-	var y0: float = deck_y
-	var y1: float = deck_y + h
 	for side in [-1.0, 1.0]:
 		var want := Vector3(0.0, 0.2, side).normalized()
 		for i in steps:
 			var ta: float = lerpf(x0, x1, float(i) / float(steps))
 			var tb: float = lerpf(x0, x1, float(i + 1) / float(steps))
-			var wa: float = hw * plan_w(ta / L + 0.5, bow, transom) * 0.93
-			var wb: float = hw * plan_w(tb / L + 0.5, bow, transom) * 0.93
-			var a := Vector3(ta, y0, side * wa)
-			var b := Vector3(tb, y0, side * wb)
-			var c := Vector3(tb, y1, side * wb)
-			var d := Vector3(ta, y1, side * wa)
+			var wa: float = hw * _plan_at(ta, L, prof, body_x0, body_len) * (1.0 - tth) * 0.95
+			var wb: float = hw * _plan_at(tb, L, prof, body_x0, body_len) * (1.0 - tth) * 0.95
+			var ya: float = _sheer_at_x(ta, L, deck_y, prof, body_x0, body_len)
+			var yb: float = _sheer_at_x(tb, L, deck_y, prof, body_x0, body_len)
+			var a := Vector3(ta, ya, side * wa)
+			var b := Vector3(tb, yb, side * wb)
+			var c := Vector3(tb, yb + h, side * wb)
+			var d := Vector3(ta, ya + h, side * wa)
 			_quad_n(st, a, b, c, d, C_CASTLE, want)
-	# roof / raised deck
+	# roof / raised deck: the quarterdeck reads as its own plank colour
+	var roof_col: Color = C_QUARTERDECK if stern else C_DECK
 	for i in steps:
 		var ta: float = lerpf(x0, x1, float(i) / float(steps))
 		var tb: float = lerpf(x0, x1, float(i + 1) / float(steps))
-		var wa: float = hw * plan_w(ta / L + 0.5, bow, transom) * 0.93
-		var wb: float = hw * plan_w(tb / L + 0.5, bow, transom) * 0.93
-		var a := Vector3(ta, y1, -wa)
-		var b := Vector3(tb, y1, -wb)
-		var c := Vector3(tb, y1, wb)
-		var d := Vector3(ta, y1, wa)
-		_quad_n(st, a, b, c, d, C_DECK, Vector3.UP)
+		var wa: float = hw * _plan_at(ta, L, prof, body_x0, body_len) * (1.0 - tth) * 0.95
+		var wb: float = hw * _plan_at(tb, L, prof, body_x0, body_len) * (1.0 - tth) * 0.95
+		var ya: float = _sheer_at_x(ta, L, deck_y, prof, body_x0, body_len) + h
+		var yb: float = _sheer_at_x(tb, L, deck_y, prof, body_x0, body_len) + h
+		_quad_n(st, Vector3(ta, ya, -wa), Vector3(tb, yb, -wb), Vector3(tb, yb, wb),
+			Vector3(ta, ya, wa), roof_col, Vector3.UP)
 	# window / gallery band along the top of the wall
 	for i in steps:
 		var ta: float = lerpf(x0, x1, float(i) / float(steps))
 		var tb: float = lerpf(x0, x1, float(i + 1) / float(steps))
-		var wa: float = hw * plan_w(ta / L + 0.5, bow, transom) * 0.93
-		var wb: float = hw * plan_w(tb / L + 0.5, bow, transom) * 0.93
+		var wa: float = hw * _plan_at(ta, L, prof, body_x0, body_len) * (1.0 - tth) * 0.95
+		var wb: float = hw * _plan_at(tb, L, prof, body_x0, body_len) * (1.0 - tth) * 0.95
+		var ya: float = _sheer_at_x(ta, L, deck_y, prof, body_x0, body_len)
+		var yb: float = _sheer_at_x(tb, L, deck_y, prof, body_x0, body_len)
 		for side in [-1.0, 1.0]:
 			var band_h: float = h * 0.22
-			var ylo: float = y1 - band_h * 1.35
-			var a := Vector3(ta, ylo, side * wa * 1.002)
-			var b := Vector3(tb, ylo, side * wb * 1.002)
-			var c := Vector3(tb, ylo + band_h, side * wb * 1.002)
-			var d := Vector3(ta, ylo + band_h, side * wa * 1.002)
-			_quad_n(st, a, b, c, d, C_GALLERY, Vector3(0.0, 0.2, side).normalized())
-	# front (or aft) bulkhead closes the block
-	var t_edge: float = x1 if stern else x0
-	var w_edge: float = hw * plan_w(t_edge / L + 0.5, bow, transom) * 0.93
-	# the stored normal is -(u x v), so the axes swap to face fore / aft
-	var bu := Vector3(0.0, 0.0, 1.0)
-	var bv := Vector3(0.0, 1.0, 0.0)
-	var bw: float = w_edge * 2.0
-	var bh: float = h
-	if not stern:
-		bu = Vector3(0.0, 1.0, 0.0)
-		bv = Vector3(0.0, 0.0, 1.0)
-		bw = h
-		bh = w_edge * 2.0
-	_face(st, Vector3(t_edge, (y0 + y1) * 0.5, 0.0), bu, bv, bw, bh, C_CASTLE)
+			var ylo_a: float = ya + h - band_h * 1.35
+			var ylo_b: float = yb + h - band_h * 1.35
+			_quad_n(st, Vector3(ta, ylo_a, side * wa * 1.002),
+				Vector3(tb, ylo_b, side * wb * 1.002),
+				Vector3(tb, ylo_b + band_h, side * wb * 1.002),
+				Vector3(ta, ylo_a + band_h, side * wa * 1.002), C_GALLERY,
+				Vector3(0.0, 0.2, side).normalized())
+	# bulkhead closes the block
+	var x_edge: float = x1 if stern else x0
+	var w_edge: float = hw * _plan_at(x_edge, L, prof, body_x0, body_len) * (1.0 - tth) * 0.95
+	var y_edge: float = _sheer_at_x(x_edge, L, deck_y, prof, body_x0, body_len)
+	if stern:
+		_face(st, Vector3(x_edge, y_edge + h * 0.5, 0.0), Vector3(0.0, 0.0, 1.0),
+			Vector3(0.0, 1.0, 0.0), w_edge * 2.0, h, C_CASTLE)
+	else:
+		_face(st, Vector3(x_edge, y_edge + h * 0.5, 0.0), Vector3(0.0, 1.0, 0.0),
+			Vector3(0.0, 0.0, 1.0), h, w_edge * 2.0, C_CASTLE)
 
 
 static func _build_spars(st: SurfaceTool, L: float, deck_y: float, draft: float, layout: Array,
-		plan: Array) -> void:
+		plan: Array, prof: Dictionary, body_x0: float, body_x1: float, over: float) -> void:
+	var body_len: float = body_x1 - body_x0
 	for m in layout:
 		var mx: float = float(m["x"])
 		var top: float = deck_y + float(m["h"])
-		_cylinder(st, Vector3(mx, deck_y - draft * 0.20, 0.0), Vector3(mx, top, 0.0),
+		var base: float = _sheer_at_x(mx, L, deck_y, prof, body_x0, body_len) - draft * 0.20
+		_cylinder(st, Vector3(mx, base, 0.0), Vector3(mx, top, 0.0),
 			clampf(L * 0.011, 0.035, 0.22), 5, C_MAST)
 	# one spar per sail: yard/gaff along the head for a quad, boom along the foot for a lug
 	for item in plan:
@@ -542,11 +813,241 @@ static func _build_spars(st: SurfaceTool, L: float, deck_y: float, draft: float,
 		var b: Vector3 = ends[1]
 		if a.distance_to(b) < 0.01:
 			continue
-		_cylinder(st, a, b, clampf(L * 0.007, 0.028, 0.16), 4, C_MAST)
-	# bowsprit
-	var bs0 := Vector3(0.46 * L, deck_y + L * 0.02, 0.0)
-	var bs1 := Vector3(0.53 * L, deck_y + L * 0.07, 0.0)
-	_cylinder(st, bs0, bs1, clampf(L * 0.010, 0.03, 0.20), 4, C_MAST)
+		_cylinder(st, a, b, clampf(L * 0.007, 0.028, 0.16), 3, C_MAST)
+	# bowsprit: from the stem head out past the bow, rising, tip pinned inside 0.5 L
+	var bs_r: float = clampf(L * 0.012, 0.04, 0.30)
+	var y0: float = sheer_y(1.0, L, deck_y, prof) + L * 0.015
+	var dy: float = over * 0.30
+	var a0 := Vector3(body_x1 - L * 0.012, y0, 0.0)
+	var b0 := Vector3(0.5 * L, y0 + dy, 0.0)
+	var tilt: float = atan2(dy, maxf(0.5 * L - (body_x1 - L * 0.012), 0.001))
+	b0.x -= bs_r * absf(sin(tilt)) + 0.001
+	_cylinder(st, a0, b0, bs_r, 4, C_BOWSPRIT)
+
+
+## Rudder with pintles and the stem post. Both stay inside the hull length budget: the
+## rudder's trailing edge is the aft-most vertex of the whole hull mesh.
+static func _build_appendages(st: SurfaceTool, L: float, deck_y: float, draft: float,
+		rt: float, prof: Dictionary, body_x0: float, body_x1: float, body_len: float) -> void:
+	var y_bot: float = -draft * 0.90
+	var y_top: float = deck_y * 0.62
+	var half_z: float = clampf(L * 0.010, 0.02, 0.30)
+	var x_aft: float = -0.5 * L
+	var x_fwd: float = -0.5 * L + rt
+	# blade: two cheeks, an aft face and a head/tail cap
+	for side in [-1.0, 1.0]:
+		_quad_n(st, Vector3(x_aft, y_bot, side * half_z), Vector3(x_fwd, y_bot, side * half_z),
+			Vector3(x_fwd, y_top, side * half_z), Vector3(x_aft, y_top, side * half_z),
+			C_RUDDER, Vector3(0.0, 0.0, side))
+	_quad_n(st, Vector3(x_aft, y_bot, -half_z), Vector3(x_aft, y_bot, half_z),
+		Vector3(x_aft, y_top, half_z), Vector3(x_aft, y_top, -half_z), C_RUDDER,
+		Vector3(-1.0, 0.0, 0.0))
+	_quad_n(st, Vector3(x_aft, y_top, -half_z), Vector3(x_fwd, y_top, -half_z),
+		Vector3(x_fwd, y_top, half_z), Vector3(x_aft, y_top, half_z), C_RUDDER, Vector3.UP)
+	_quad_n(st, Vector3(x_aft, y_bot, -half_z), Vector3(x_fwd, y_bot, -half_z),
+		Vector3(x_fwd, y_bot, half_z), Vector3(x_aft, y_bot, half_z), C_RUDDER, Vector3.DOWN)
+	# pintles: three straps across the rudder head
+	var strap: float = clampf(L * 0.012, 0.03, 0.30)
+	for i in 3:
+		var y: float = lerpf(y_bot + (y_top - y_bot) * 0.25, y_top - (y_top - y_bot) * 0.10,
+			float(i) / 2.0)
+		_quad_n(st, Vector3(x_aft + 0.002, y - 0.009 * L, -half_z * 1.35),
+			Vector3(x_aft + 0.002, y - 0.009 * L, half_z * 1.35),
+			Vector3(x_aft + 0.002, y + 0.009 * L, half_z * 1.35),
+			Vector3(x_aft + 0.002, y + 0.009 * L, -half_z * 1.35), C_PINTLE,
+			Vector3(-1.0, 0.0, 0.0))
+	# stem post: from the fore foot up past the rail at the stem
+	var stem_w: float = clampf(L * 0.014, 0.03, 0.32)
+	var sx: float = body_x1
+	var sy0: float = -draft * 0.85
+	var sy1: float = sheer_y(1.0, L, deck_y, prof) + L * 0.015
+	for side in [-1.0, 1.0]:
+		_quad_n(st, Vector3(sx - L * 0.010, sy0, side * half_z * 0.6),
+			Vector3(sx + stem_w, sy0, side * half_z * 0.6),
+			Vector3(sx + stem_w, sy1, side * half_z * 0.6),
+			Vector3(sx - L * 0.010, sy1, side * half_z * 0.6), C_STEM,
+			Vector3(0.0, 0.0, side))
+	_quad_n(st, Vector3(sx + stem_w, sy0, -half_z * 0.6), Vector3(sx + stem_w, sy0, half_z * 0.6),
+		Vector3(sx + stem_w, sy1, half_z * 0.6), Vector3(sx + stem_w, sy1, -half_z * 0.6),
+		C_STEM, Vector3(1.0, 0.0, 0.0))
+
+
+# ------------------------------------------------------------- deck furniture
+
+static func _box(st: SurfaceTool, x0: float, x1: float, y0: float, y1: float, z0: float,
+		z1: float, col: Color) -> void:
+	_quad_n(st, Vector3(x0, y1, z0), Vector3(x1, y1, z0), Vector3(x1, y1, z1),
+		Vector3(x0, y1, z1), col, Vector3.UP)
+	for sx in [[x0, -1.0], [x1, 1.0]]:
+		_quad_n(st, Vector3(float(sx[0]), y0, z0), Vector3(float(sx[0]), y0, z1),
+			Vector3(float(sx[0]), y1, z1), Vector3(float(sx[0]), y1, z0), col,
+			Vector3(float(sx[1]), 0.0, 0.0))
+	for sz in [[z0, -1.0], [z1, 1.0]]:
+		_quad_n(st, Vector3(x0, y0, float(sz[0])), Vector3(x1, y0, float(sz[0])),
+			Vector3(x1, y1, float(sz[0])), Vector3(x0, y1, float(sz[0])), col,
+			Vector3(0.0, 0.0, float(sz[1])))
+
+
+static func _deck_y_at(x: float, L: float, deck_y: float, prof: Dictionary,
+		body_x0: float, body_len: float) -> float:
+	return _sheer_at_x(x, L, deck_y, prof, body_x0, body_len)
+
+
+## Half width of the deck planking at x (just inside the bulwark).
+static func _deck_half_at(x: float, L: float, hw: float, prof: Dictionary,
+		body_x0: float, body_len: float) -> float:
+	return hw * _plan_at(x, L, prof, body_x0, body_len) * (1.0 - float(prof["tumble"])) * 0.90
+
+
+static func _build_furniture(st: SurfaceTool, L: float, B: float, hw: float, deck_y: float,
+		draft: float, prof: Dictionary, layout: Array, body_x0: float, body_x1: float,
+		body_len: float) -> void:
+	var tth: float = float(prof["tumble"])
+
+	# thwarts: rowing benches across the waist
+	var thwarts: int = int(prof["thwarts"])
+	for i in thwarts:
+		var f: float = 0.55
+		if thwarts > 1:
+			f = 0.14 + 0.40 * (float(i) / float(thwarts - 1))
+		var x: float = body_x0 + body_len * f
+		var w: float = _deck_half_at(x, L, hw, prof, body_x0, body_len) * 0.68
+		var y: float = _deck_y_at(x, L, deck_y, prof, body_x0, body_len) + L * 0.016
+		_box(st, x - L * 0.026, x + L * 0.026, y - L * 0.010, y, -w, w, C_THWART)
+
+	# cabin / deckhouse
+	if int(prof["cabin"]) > 0:
+		var cx0: float = body_x0 + body_len * 0.10
+		var cx1: float = body_x0 + body_len * 0.34
+		var w: float = _deck_half_at((cx0 + cx1) * 0.5, L, hw, prof, body_x0, body_len) * 0.55
+		var y: float = maxf(_deck_y_at(cx0, L, deck_y, prof, body_x0, body_len),
+			_deck_y_at(cx1, L, deck_y, prof, body_x0, body_len))
+		_box(st, cx0, cx1, y, y + L * 0.055, -w, w, C_CABIN)
+		# a low roof lip so the house reads from above
+		_quad_n(st, Vector3(cx0 - L * 0.006, y + L * 0.055, -w - L * 0.006),
+			Vector3(cx1 + L * 0.006, y + L * 0.055, -w - L * 0.006),
+			Vector3(cx1 + L * 0.006, y + L * 0.055, w + L * 0.006),
+			Vector3(cx0 - L * 0.006, y + L * 0.055, w + L * 0.006), C_HATCH, Vector3.UP)
+
+	# hatches: coaming boxes with a grating top
+	if int(prof["hatch"]) > 0:
+		var hx: float = body_x0 + body_len * 0.68
+		var hw_h: float = minf(_deck_half_at(hx, L, hw, prof, body_x0, body_len) * 0.42, B * 0.20)
+		var hy: float = _deck_y_at(hx, L, deck_y, prof, body_x0, body_len)
+		_box(st, hx - L * 0.055, hx + L * 0.055, hy, hy + L * 0.018, -hw_h, hw_h, C_HATCH)
+		_quad_n(st, Vector3(hx - L * 0.042, hy + L * 0.019, -hw_h * 0.8),
+			Vector3(hx + L * 0.042, hy + L * 0.019, -hw_h * 0.8),
+			Vector3(hx + L * 0.042, hy + L * 0.019, hw_h * 0.8),
+			Vector3(hx - L * 0.042, hy + L * 0.019, hw_h * 0.8), C_DECK_DARK, Vector3.UP)
+
+	# capstan: a barrel on the deck with four bars
+	if int(prof["capstan"]) > 0:
+		var cx: float = body_x0 + body_len * 0.46
+		var cy: float = _deck_y_at(cx, L, deck_y, prof, body_x0, body_len)
+		var r: float = clampf(L * 0.018, 0.05, 0.45)
+		_cylinder(st, Vector3(cx, cy, 0.0), Vector3(cx, cy + L * 0.036, 0.0), r, 8, C_CAPSTAN)
+		for k in 4:
+			var ang: float = TAU * float(k) / 4.0 + 0.3
+			var ex: float = cx + cos(ang) * r * 2.1
+			var ez: float = sin(ang) * r * 2.1
+			_quad_n(st, Vector3(cx, cy + L * 0.032, 0.0), Vector3(ex, cy + L * 0.032, ez),
+				Vector3(ex, cy + L * 0.040, ez), Vector3(cx, cy + L * 0.040, 0.0),
+				C_CAPSTAN, Vector3(0.0, 1.0, 0.0))
+
+	# belaying pins along the rail
+	var pins: int = int(prof["pins"])
+	for i in pins:
+		var f: float = 0.60
+		if pins > 1:
+			f = 0.52 + 0.30 * (float(i) / float(pins - 1))
+		var x: float = body_x0 + body_len * f
+		var side: float = 1.0 if i % 2 == 0 else -1.0
+		var z: float = side * _deck_half_at(x, L, hw, prof, body_x0, body_len) * 0.96
+		var y: float = _deck_y_at(x, L, deck_y, prof, body_x0, body_len) + L * float(prof["rail"])
+		_cylinder(st, Vector3(x, y, z), Vector3(x, y + L * 0.030, z),
+			clampf(L * 0.006, 0.015, 0.10), 3, C_PIN)
+
+	# quarterdeck railing: stanchions plus a cap rail along both sides of the poop
+	var stanchions: int = int(prof["stanchions"])
+	if stanchions > 0:
+		var qx0: float = body_x0 + L * 0.020
+		var qx1: float = body_x0 + L * 0.315
+		var rail_h: float = L * 0.028
+		var poop: float = L * float(prof["castle"])
+		for side in [-1.0, 1.0]:
+			for i in stanchions:
+				var x: float = lerpf(qx0, qx1, float(i) / float(maxi(stanchions - 1, 1)))
+				var z: float = side * _deck_half_at(x, L, hw, prof, body_x0, body_len) * 1.04
+				var y: float = _deck_y_at(x, L, deck_y, prof, body_x0, body_len) + poop
+				var w: float = clampf(L * 0.010, 0.02, 0.22)
+				_quad_n(st, Vector3(x - w, y, z), Vector3(x + w, y, z),
+					Vector3(x + w, y + rail_h, z), Vector3(x - w, y + rail_h, z), C_STANCHION,
+					Vector3(0.0, 0.2, side).normalized())
+			for i in 3:
+				var ta: float = lerpf(qx0, qx1, float(i) / 3.0)
+				var tb: float = lerpf(qx0, qx1, float(i + 1) / 3.0)
+				var za: float = side * _deck_half_at(ta, L, hw, prof, body_x0, body_len) * 1.04
+				var zb: float = side * _deck_half_at(tb, L, hw, prof, body_x0, body_len) * 1.04
+				var ya: float = _deck_y_at(ta, L, deck_y, prof, body_x0, body_len) + poop + rail_h
+				var yb: float = _deck_y_at(tb, L, deck_y, prof, body_x0, body_len) + poop + rail_h
+				_quad_n(st, Vector3(ta, ya, za - side * L * 0.008),
+					Vector3(tb, yb, zb - side * L * 0.008),
+					Vector3(tb, yb, zb + side * L * 0.008),
+					Vector3(ta, ya, za + side * L * 0.008), C_STANCHION, Vector3.UP)
+
+
+# ------------------------------------------------------------------- rigging
+
+## Standing rig per mast: a fan of shrouds down to the channel, ratlines lacing them,
+## and a stay leading forward to the bowsprit head.
+static func _build_rigging(st: SurfaceTool, L: float, hw: float, deck_y: float,
+		prof: Dictionary, layout: Array, body_x0: float, body_len: float, line_w: float,
+		fan: float) -> void:
+	var shrouds: int = int(prof["shrouds"])
+	var ratlines: int = int(prof["ratlines"])
+	var tth: float = float(prof["tumble"])
+	var bs_y: float = sheer_y(1.0, L, deck_y, prof) + L * 0.045
+	var bs_x: float = body_x0 + body_len + L * 0.02
+	for m in layout:
+		var mx: float = float(m["x"])
+		var top_y: float = deck_y + float(m["h"]) * 0.86
+		var rail_y: float = _sheer_at_x(mx, L, deck_y, prof, body_x0, body_len) + L * 0.022
+		var base_z: float = hw * _plan_at(mx, L, prof, body_x0, body_len) * (1.0 - tth) * 0.86
+		var top_z: float = maxf(hw * 0.06, line_w)
+		var span: float = maxf(top_y - rail_y, L * 0.10)
+		for side in [-1.0, 1.0]:
+			for i in shrouds:
+				var u: float = 0.5 if shrouds <= 1 else float(i) / float(shrouds - 1)
+				var off: float = lerpf(-fan, fan, u)
+				var bx: float = mx + off
+				var tx: float = mx + off * 0.35
+				_quad_n(st, Vector3(bx - line_w * 0.5, rail_y, side * base_z),
+					Vector3(bx + line_w * 0.5, rail_y, side * base_z),
+					Vector3(tx + line_w * 0.5, top_y, side * top_z),
+					Vector3(tx - line_w * 0.5, top_y, side * top_z), C_SHROUD,
+					Vector3(0.0, 0.15, side).normalized())
+			# ratlines: rungs across the fan, getting shorter as the shrouds close up
+			for j in ratlines:
+				var v: float = 0.12 + 0.76 * (float(j) / float(maxi(ratlines - 1, 1))) \
+					if ratlines > 1 else 0.4
+				var ry: float = lerpf(rail_y, top_y, v)
+				var f: float = lerpf(fan, fan * 0.35, v)
+				var rz: float = side * lerpf(base_z, top_z, v)
+				var wr: float = line_w * 1.5
+				_quad_n(st, Vector3(mx - f, ry - wr * 0.5, rz),
+					Vector3(mx + f, ry - wr * 0.5, rz),
+					Vector3(mx + f, ry + wr * 0.5, rz),
+					Vector3(mx - f, ry + wr * 0.5, rz), C_RATLINE,
+					Vector3(0.0, 0.0, side))
+		# stay: bowsprit head up to this masthead. The ribbon is a thin fin in the
+		# fore-and-aft plane: the camera looks along -z at a 56 deg pitch, so a z-width
+		# stay would project as a sliver, while the in-plane width stays a clear line.
+		var sw: float = line_w * 1.2
+		var d: Vector2 = Vector2(mx - bs_x, top_y + L * 0.01 - bs_y).normalized()
+		var perp := Vector3(-d.y, d.x, 0.0) * (sw * 0.5)
+		_quad_n(st, Vector3(bs_x, bs_y, 0.0) - perp, Vector3(bs_x, bs_y, 0.0) + perp,
+			Vector3(mx, top_y + L * 0.01, 0.0) + perp, Vector3(mx, top_y + L * 0.01, 0.0) - perp,
+			C_STAY, Vector3(0.0, 0.0, 1.0))
 
 
 # ---------------------------------------------------------------------- sails
@@ -572,7 +1073,7 @@ static func sail_plan(L: float, B: float, deck_y: float, layout: Array, kind: St
 					"kind": "quad",
 					"pts": [Vector3(x, yb, -hb), Vector3(x, yb, hb),
 						Vector3(x, yt, ht), Vector3(x, yt, -ht)],
-					"nx": 2, "ny": 2, "billow": L * 0.030,
+					"nx": 3, "ny": 2, "billow": L * 0.034, "foot": L * 0.020,
 					"billow_dir": Vector3(1.0, 0.0, 0.0),
 					"spar": [Vector3(mx, yt, -ht), Vector3(mx, yt, ht)],
 					"si": out.size(), "tier": k + mi,
@@ -588,7 +1089,7 @@ static func sail_plan(L: float, B: float, deck_y: float, layout: Array, kind: St
 					"kind": "quad",
 					"pts": [fwd, aft, Vector3(mx - 0.34 * L, deck_y + h * 0.74, 0.0),
 						Vector3(mx + 0.01 * L, deck_y + h * 0.30, 0.0)],
-					"nx": 2, "ny": 2, "billow": L * 0.026,
+					"nx": 3, "ny": 2, "billow": L * 0.030, "foot": L * 0.012,
 					"billow_dir": Vector3(0.0, 0.0, 1.0),
 					"spar": [Vector3(mx - 0.34 * L, deck_y + h * 0.74, 0.0),
 						Vector3(mx + 0.01 * L, deck_y + h * 0.30, 0.0)],
@@ -598,21 +1099,21 @@ static func sail_plan(L: float, B: float, deck_y: float, layout: Array, kind: St
 				out.append({
 					"kind": "tri",
 					"pts": [aft, apex, fwd],
-					"nx": 1, "ny": 3, "billow": L * 0.030,
+					"ny": 3, "billow": L * 0.034, "luff": L * 0.018,
 					"billow_dir": Vector3(0.0, 0.0, 1.0),
 					"spar": [aft, fwd],
 					"si": out.size(), "tier": mi, "mx": mx,
 				})
-	# jib: a small triangle from the bowsprit head up to the foremast
+	# jib: a triangle from the bowsprit head up to the foremast, luff bowed to leeward
 	if n > 0:
 		var fore_top: float = deck_y + float(layout[n - 1]["h"]) * (0.60 if kind == "square" else 0.80)
-		var tack := Vector3(0.50 * L, deck_y + L * 0.055, 0.0)
+		var tack := Vector3(0.50 * L - L * 0.025, deck_y + L * 0.055, 0.0)
 		var jib_apex := Vector3(float(layout[n - 1]["x"]), fore_top, 0.0)
 		var clew := Vector3(float(layout[n - 1]["x"]) + 0.10 * L, deck_y + L * 0.01, 0.0)
 		out.append({
 			"kind": "tri",
 			"pts": [tack, jib_apex, clew],
-			"nx": 1, "ny": 2, "billow": L * 0.016,
+			"ny": 3, "billow": L * 0.018, "luff": L * 0.022,
 			"billow_dir": Vector3(0.0, 0.0, 1.0),
 			"spar": [tack, jib_apex],
 			"si": out.size(), "tier": n + 1,
@@ -659,13 +1160,15 @@ static func _build_cloth(plan: Array, hp_q: int) -> ArrayMesh:
 		var col_b: Color = C_SAIL_TORN if hp_q < 11 else C_SAIL_DARK
 		var dir: Vector3 = sp["billow_dir"]
 		var amt: float = float(sp["billow"])
+		var foot: float = float(sp.get("foot", 0.0))
+		var luff: float = float(sp.get("luff", 0.0))
 		var si: int = int(sp["si"])
 		if String(sp["kind"]) == "quad":
 			_cloth_quad(st, pts[0], pts[1], pts[2], pts[3], int(sp["nx"]), int(sp["ny"]),
-				dir * amt, si, hp_q, col_a, col_b)
+				dir * amt, foot, si, hp_q, col_a, col_b)
 		else:
-			_cloth_tri(st, pts[0], pts[1], pts[2], int(sp["ny"]), dir * amt, si, hp_q,
-				col_a, col_b)
+			_cloth_tri(st, pts[0], pts[1], pts[2], int(sp["ny"]), dir * amt, dir * luff,
+				si, hp_q, col_a, col_b)
 	st.generate_normals()
 	return st.commit()
 
@@ -681,8 +1184,11 @@ static func _bilerp(bl: Vector3, br: Vector3, tr: Vector3, tl: Vector3, u: float
 	return bot.lerp(top, v)
 
 
+## A square sail: a 4x3 vertex grid, bellied out along `billow` and with the foot
+## dipping `foot_dip` metres at the middle of the bottom ring.
 static func _cloth_quad(st: SurfaceTool, bl: Vector3, br: Vector3, tr: Vector3, tl: Vector3,
-		nx: int, ny: int, billow: Vector3, si: int, hp_q: int, col_a: Color, col_b: Color) -> void:
+		nx: int, ny: int, billow: Vector3, foot_dip: float, si: int, hp_q: int,
+		col_a: Color, col_b: Color) -> void:
 	var nc: int = maxi(nx * ny, 1)
 	var keep: Array = []
 	var dropped: int = 0
@@ -709,12 +1215,18 @@ static func _cloth_quad(st: SurfaceTool, bl: Vector3, br: Vector3, tr: Vector3, 
 		var p10: Vector3 = _bilerp(bl, br, tr, tl, u1, v0) + billow * _belly(u1, v0)
 		var p11: Vector3 = _bilerp(bl, br, tr, tl, u1, v1) + billow * _belly(u1, v1)
 		var p01: Vector3 = _bilerp(bl, br, tr, tl, u0, v1) + billow * _belly(u0, v1)
+		p00.y -= foot_dip * sin(PI * u0) * pow(1.0 - v0, 2.0)
+		p10.y -= foot_dip * sin(PI * u1) * pow(1.0 - v0, 2.0)
+		p11.y -= foot_dip * sin(PI * u1) * pow(1.0 - v1, 2.0)
+		p01.y -= foot_dip * sin(PI * u0) * pow(1.0 - v1, 2.0)
 		var col: Color = col_a.lerp(col_b, clampf(v0 * 0.8 + 0.1, 0.0, 1.0))
 		_quad_n(st, p00, p10, p11, p01, col, billow)
 
 
+## A triangular sail (lug, jib): rows from the foot to the head, the leading edge bowed
+## out by `luff` so the cloth has a curve instead of a ruled line.
 static func _cloth_tri(st: SurfaceTool, aft: Vector3, apex: Vector3, fwd: Vector3, ny: int,
-		billow: Vector3, si: int, hp_q: int, col_a: Color, col_b: Color) -> void:
+		billow: Vector3, luff: Vector3, si: int, hp_q: int, col_a: Color, col_b: Color) -> void:
 	var rows: int = maxi(ny, 1)
 	var keep: Array = []
 	var dropped: int = 0
@@ -732,9 +1244,9 @@ static func _cloth_tri(st: SurfaceTool, aft: Vector3, apex: Vector3, fwd: Vector
 			continue
 		var t0: float = float(j) / float(rows)
 		var t1: float = float(j + 1) / float(rows)
-		var l0: Vector3 = aft.lerp(apex, t0)
+		var l0: Vector3 = aft.lerp(apex, t0) + luff * sin(PI * t0)
 		var r0: Vector3 = fwd.lerp(apex, t0)
-		var l1: Vector3 = aft.lerp(apex, t1)
+		var l1: Vector3 = aft.lerp(apex, t1) + luff * sin(PI * t1)
 		var r1: Vector3 = fwd.lerp(apex, t1)
 		var col: Color = col_a.lerp(col_b, clampf(t0 * 0.8 + 0.1, 0.0, 1.0))
 		if j == rows - 1:
