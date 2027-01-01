@@ -80,6 +80,24 @@ func build_duel(seed_v: int = 4711, me_hull: float = 4000.0, them_hull: float = 
 	return {"duel": d, "me_def": me_def, "them_def": them_def}
 
 
+## The ship the measured log-plate defect was taken with: the live skiff
+## (length 7.5 m, beam 2.6 m, one mast) draws a 211.9 x 109.5 hull rect at
+## 1280x800 — the rect the wave-9 contract quotes.
+func build_skiff_duel(seed_v: int = 5150) -> Dictionary:
+	var guns: Array = []
+	for i in range(4):
+		guns.append(gun(9.0, 260.0, 4.0))
+	var me_def: Dictionary = ship_def("skiff", 160.0, guns, 8, 7.5, 2.6, 1)
+	var them_def: Dictionary = ship_def("brig", 200.0, guns, 14, 22.0, 6.2, 3)
+	var me_sim = ShipSim.new(31)
+	me_sim.setup(me_def, "Black Wake", crew(8))
+	var them_sim = ShipSim.new(32)
+	them_sim.setup(them_def, "Red Wake", crew(14))
+	var d = Duel.new(seed_v)
+	d.setup(me_def, me_sim, them_def, them_sim)
+	return {"duel": d, "me_def": me_def, "them_def": them_def}
+
+
 func find_btn(s, id: String) -> Button:
 	var node = s.get_node_or_null("%s_btn" % id.capitalize())
 	if node is Button:
@@ -987,6 +1005,554 @@ func _run() -> void:
 			"%.0f..%.0f x %.0f..%.0f" % [lrs.position.x, lrs.end.x, lrs.position.y, lrs.end.y])
 		ok(Rect2(Vector2.ZERO, szS).encloses(lrs),
 			"S21 the plate stays inside a %dx%d viewport" % [int(szS.x), int(szS.y)])
+	s.close()
+
+	# ============ T. wave 9 §1 — hull and sail volume ============
+	# Three vertical light zones per hull, sail craft that scallops when the
+	# cloth is gone, masts with a light edge and elliptical tops, and the warm
+	# bounce a burning ship throws back onto its own hull.
+	var w1b: Dictionary = build_duel(20260101)
+	var w1d = w1b["duel"]
+	s.open(w1d)
+	await process_frame
+	s.root.size = Vector2(1280.0, 800.0)
+	s._relayout()
+	var w1st: Dictionary = s.state()
+	ok(w1st.has("lighting") and (w1st["lighting"] is Dictionary), "T1 state() publishes the lighting block")
+	var w1lig: Dictionary = w1st["lighting"]
+	var w1hz: Dictionary = (w1lig["me"] as Dictionary)["hull"]
+	var w1cols: Array = w1hz["colors"]
+	ok(int(w1hz["zones"]) == 3 and w1cols.size() == 3, "T2 a hull is filled from three zone colours",
+		str(w1cols.size()))
+	var w1up: Color = w1cols[0]
+	var w1mid: Color = w1cols[1]
+	var w1lo: Color = w1cols[2]
+	ok(w1up.r > w1mid.r and w1mid.r > w1lo.r,
+		"T3 the sunlit strake is lightest, the underside darkest",
+		"%.3f / %.3f / %.3f" % [w1up.r, w1mid.r, w1lo.r])
+	ok(absf((w1up.r - w1mid.r) - 0.12 * (1.0 - w1mid.r)) < 0.002,
+		"T4 the upper strake is exactly 12 % lighter", "%.4f" % (w1up.r - w1mid.r))
+	ok(absf((w1mid.r - w1lo.r) - 0.22 * w1mid.r) < 0.002,
+		"T5 the underside is exactly 22 % darker toward the water", "%.4f" % (w1mid.r - w1lo.r))
+	ok(w1up.is_equal_approx(s._zone_color(Screen.C_HULL_ME.lightened(0.12), "me")),
+		"T6 the published upper fill is the draw code's own function")
+	var w1thz: Dictionary = (w1lig["them"] as Dictionary)["hull"]
+	var w1tcols: Array = w1thz["colors"]
+	ok(w1tcols.size() == 3 and w1tcols[0].r > w1tcols[2].r, "T7 the enemy hull has the same three zones")
+	ok(w1tcols[1].r > w1mid.r, "T8 her zones sit back in the haze", "%.3f vs %.3f" % [w1tcols[1].r, w1mid.r])
+	var w1zp: Array = s.hull_zone_polys(300.0, 60.0, 1)
+	ok(w1zp.size() == 3, "T9 the hull is cut into three zone polygons", str(w1zp.size()))
+	var w1ok: bool = true
+	for w1p in w1zp:
+		var w1pp: PackedVector2Array = w1p
+		var w1miny: float = 1e9
+		var w1maxy: float = -1e9
+		var w1minx: float = 1e9
+		var w1maxx: float = -1e9
+		for w1q in w1pp:
+			w1miny = minf(w1miny, w1q.y)
+			w1maxy = maxf(w1maxy, w1q.y)
+			w1minx = minf(w1minx, w1q.x)
+			w1maxx = maxf(w1maxx, w1q.x)
+		if w1pp.size() < 20 or (w1maxy - w1miny) < 1.0:
+			w1ok = false
+		# the hull spans -0.44..0.50 L and -0.35 B..0.56 B: nothing may leave it
+		if w1minx < -133.0 or w1maxx > 151.0 or w1miny < -22.0 or w1maxy > 34.0:
+			w1ok = false
+	ok(w1ok, "T10 each zone is a real strip inside the hull outline")
+	# every sample of the silhouette is cut sheer -> boundary -> boundary -> keel
+	var w1stack: bool = true
+	var w1zu: PackedVector2Array = w1zp[0]
+	var w1zm: PackedVector2Array = w1zp[1]
+	var w1zl: PackedVector2Array = w1zp[2]
+	for w1j in range(11):
+		if w1zu[w1j].y > w1zm[w1j].y + 0.01 or w1zm[21 - w1j].y > w1zl[21 - w1j].y + 0.01:
+			w1stack = false
+	ok(w1stack, "T11 upper sits on mid, mid sits on the underside",
+		"%.1f / %.1f / %.1f" % [w1zu[10].y, w1zm[10].y, w1zl[10].y])
+	var w1fire: Dictionary = s.hull_zone_spec("me")
+	ok(not bool(w1fire["bounce_on"]) and float(w1fire["bounce_alpha"]) == 0.0,
+		"T12 a hull at rest throws no bounce light")
+	w1d.me_sim.ship["fire"] = 12.0
+	var w1hot: Dictionary = s.hull_zone_spec("me")
+	ok(bool(w1hot["bounce_on"]), "T13 a burning hull lights itself")
+	ok(absf(float(w1hot["bounce_alpha"]) - 0.35) < 0.001, "T14 the bounce tops out at 0.35 alpha",
+		"%.3f" % float(w1hot["bounce_alpha"]))
+	w1d.me_sim.ship["fire"] = 3.0
+	var w1warm: Dictionary = s.hull_zone_spec("me")
+	ok(float(w1warm["bounce_alpha"]) >= 0.10 and float(w1warm["bounce_alpha"]) < 0.35,
+		"T15 the bounce runs 0.10..0.35 with fire", "%.3f" % float(w1warm["bounce_alpha"]))
+	w1d.me_sim.ship["fire"] = 1.0
+	ok(float(s.hull_zone_spec("me")["bounce_alpha"]) < float(w1warm["bounce_alpha"]),
+		"T16 less fire, less bounce")
+	w1d.me_sim.ship["fire"] = 0.0
+	var w1sail: Dictionary = s.sail_spec("me", Screen.C_SAIL)
+	ok(bool(w1sail["highlight"]) and not bool(w1sail["scallop"]),
+		"T17 a full sail carries the belly highlight")
+	var w1base: Color = w1sail["base"]
+	var w1hi: Color = w1sail["highlight_color"]
+	ok(absf((w1hi.r - w1base.r) - 0.18 * (1.0 - w1base.r)) < 0.002,
+		"T18 the belly is 18 % lighter than the cloth", "%.4f" % (w1hi.r - w1base.r))
+	var w1lobe: Color = w1sail["lobe_color"]
+	ok(bool(w1sail["reef"]) and absf(float(w1sail["edge_px"]) - 1.0) < 0.001,
+		"T19 the sail carries a reef band and a 1 px sunward edge")
+	ok(w1lobe.r < w1base.r, "T20 and a trailing shadow lobe on the lee edge")
+	var w1f5: PackedVector2Array = s.sail_fill_points(Vector2.ZERO, 100.0, 40.0, 1, 1.0, false)
+	var w1f2: PackedVector2Array = s.sail_fill_points(Vector2.ZERO, 100.0, 40.0, 1, 0.2, false)
+	ok(w1f5.size() == 5 and w1f5[3].y > w1f2[3].y,
+		"T21 a full sail bellies out past a half-set one",
+		"%.2f vs %.2f" % [w1f5[3].y, w1f2[3].y])
+	var w1sc: PackedVector2Array = s.sail_fill_points(Vector2.ZERO, 100.0, 40.0, 1, 0.2, true)
+	ok(w1sc.size() >= 9 and w1sc[w1sc.size() - 1].y < 40.0,
+		"T22 a spent sail is cut into scallops, not a belly", str(w1sc.size()))
+	w1d.them_sim.ship["sail_hp"] = 0.2
+	var w1low: Dictionary = s.sail_spec("them", Screen.C_SAIL)
+	ok(not bool(w1low["highlight"]) and bool(w1low["scallop"]),
+		"T23 below 0.35 the sail scallops and loses the highlight")
+	ok(float(w1low["billow"]) < 0.4, "T24 and hangs limp", "%.3f" % float(w1low["billow"]))
+	w1d.them_sim.ship["sail_hp"] = 0.35
+	ok(bool(s.sail_spec("them", Screen.C_SAIL)["highlight"]), "T25 at 0.35 the highlight is back")
+	w1d.them_sim.ship["sail_hp"] = 0.34
+	ok(not bool(s.sail_spec("them", Screen.C_SAIL)["highlight"]), "T26 at 0.34 it is gone again")
+	w1d.them_sim.ship["sail_hp"] = 1.0
+	ok(float(s.sail_spec("them", Screen.C_SAIL)["sail_fill"]) == 1.0,
+		"T27 the cloth is read from ship.sail")
+	var w1ms: Dictionary = w1lig["mast"]
+	ok(absf(float(w1ms["dark_px"]) - 2.0) < 0.001 and absf(float(w1ms["light_px"]) - 1.0) < 0.001,
+		"T28 a mast is a 2 px dark line with a 1 px light edge")
+	ok(String(w1ms["top"]) == "ellipse", "T29 the fighting tops are ellipses")
+	var w1el: PackedVector2Array = s._ellipse_points(Vector2.ZERO, 10.0, 4.0, 12)
+	ok(w1el.size() == 12 and absf(w1el[0].x - 10.0) < 0.01, "T30 an ellipse is a real perimeter",
+		str(w1el.size()))
+	var w1src: String = FileAccess.get_file_as_string("res://scripts/ui/combat_screen.gd")
+	ok(w1src.contains("hull_zone_spec(side)") and w1src.contains("hull_zone_polys(l_px, b_px, facing)"),
+		"T31 the hull draw code builds the three zone fills")
+	ok(w1src.contains("sail_spec(side") and w1src.contains("_ellipse_points(")
+		and w1src.contains("MAST_LIGHT_PX"), "T32 and the sail / mast / fighting-top craft is drawn")
+
+	# ============ T. wave 9 §2 — the smoke bank and the muzzle star =========
+	var w2b: Dictionary = build_duel(909)
+	var w2d = w2b["duel"]
+	s.open(w2d)
+	await process_frame
+	s.root.size = Vector2(1280.0, 800.0)
+	s._relayout()
+	s._shoot("round")
+	var w2st: Dictionary = s.state()
+	ok(int(w2st["smoke_count"]) == 4 and int(w2st["smoke_circles"]) >= 12,
+		"T33 a four-gun salvo spawns at least twelve smoke circles",
+		"%d circles / %d puffs" % [int(w2st["smoke_circles"]), int(w2st["smoke_count"])])
+	ok(int(Screen.SMOKE_CIRCLES) == 3 and is_equal_approx(float(Screen.SMOKE_R0), 6.0)
+		and is_equal_approx(float(Screen.SMOKE_R1), 26.0), "T34 a puff is three circles, 6 -> 26 px")
+	var w2puff: Dictionary = s._smoke[0]
+	ok(s.smoke_circles(w2puff).size() == 3, "T35 one puff is three overlapping circles")
+	var w2cc: Array = s.smoke_circles(w2puff)
+	var w2kinds: Array = []
+	for w2c in w2cc:
+		w2kinds.append(String((w2c as Dictionary)["kind"]))
+	ok(w2kinds == ["core", "mid", "outer"], "T36 core, mid, thin outer", str(w2kinds))
+	ok(float((w2cc[2] as Dictionary)["r"]) > float((w2cc[1] as Dictionary)["r"])
+		and float((w2cc[1] as Dictionary)["r"]) > float((w2cc[0] as Dictionary)["r"]),
+		"T37 the three circles are nested core, mid and wide outer")
+	ok(absf(float(w2puff["life"]) - 1.1) < 0.001, "T38 a puff lives 1.1 s", "%.3f" % float(w2puff["life"]))
+	ok((w2puff["drift"] as Vector2).is_equal_approx(Vector2(-13.0, -34.0)),
+		"T39 every puff drifts on the wind (-13, -34)", str(w2puff["drift"]))
+	ok(is_equal_approx(s.smoke_puff_radius(0.0), 6.0) and is_equal_approx(s.smoke_puff_radius(1.0), 26.0),
+		"T40 a puff expands from 6 to 26 px")
+	ok(s.smoke_puff_radius(0.2) < s.smoke_puff_radius(0.5)
+		and s.smoke_puff_radius(0.5) < s.smoke_puff_radius(0.9), "T41 and its radius grows monotonically")
+	var w2r0: float = float((s.smoke_circles(w2puff)[2] as Dictionary)["r"])
+	var w2a0: float = float((s.smoke_circles(w2puff)[2] as Dictionary)["alpha"])
+	s._step_fx(0.2)
+	var w2r1: float = float((s.smoke_circles(w2puff)[2] as Dictionary)["r"])
+	var w2a1: float = float((s.smoke_circles(w2puff)[2] as Dictionary)["alpha"])
+	ok(w2r1 > w2r0 and w2a1 < w2a0, "T42 the live puff grows and thins",
+		"r %.1f -> %.1f, a %.2f -> %.2f" % [w2r0, w2r1, w2a0, w2a1])
+	var w2d2: Vector2 = (s.smoke_circles(w2puff)[0] as Dictionary)["pos"] - (w2puff["pos"] as Vector2)
+	ok(w2d2.x < 0.0 and w2d2.y < 0.0 and absf(w2d2.x / w2d2.y - 13.0 / 34.0) < 0.02,
+		"T43 the drift is exactly on the wind vector", str(w2d2))
+	ok(is_equal_approx(s.smoke_puff_alpha(0.0), 0.55) and is_equal_approx(s.smoke_puff_alpha(1.0), 0.0),
+		"T44 a puff fades 0.55 -> 0.0")
+	ok(s.smoke_puff_alpha(0.25) > s.smoke_puff_alpha(0.5)
+		and s.smoke_puff_alpha(0.5) > s.smoke_puff_alpha(0.8), "T45 the fade is monotonic")
+	s._step_fx(0.1)
+	ok(s.smoke_total_alpha() >= 1.2
+		and absf(float(s.state()["smoke_alpha"]) - s.smoke_total_alpha()) < 0.001,
+		"T46 the salvo's cloud alpha is at least 1.2", "%.2f" % s.smoke_total_alpha())
+	var w2spec: Dictionary = s.muzzle_star_spec(12.0)
+	var w2lay: Array = w2spec["layers"]
+	ok(int(w2spec["frames"]) == 3 and w2lay.size() == 3,
+		"T47 the muzzle flash is a three-frame, three-layer star")
+	var w2c_core: Color = (w2lay[2] as Dictionary)["color"]
+	var w2c_mid: Color = (w2lay[1] as Dictionary)["color"]
+	var w2c_out: Color = (w2lay[0] as Dictionary)["color"]
+	ok(String((w2lay[2] as Dictionary)["name"]) == "core" and w2c_core.b > w2c_mid.b and w2c_mid.b > w2c_out.b,
+		"T48 white core, yellow mid, orange outer",
+		"%.2f / %.2f / %.2f" % [w2c_core.b, w2c_mid.b, w2c_out.b])
+	ok(s.muzzle_star_frame({"t": 0.0}) == 0 and s.muzzle_star_frame({"t": 0.05}) == 1
+		and s.muzzle_star_frame({"t": 0.09}) == 2 and s.muzzle_star_frame({"t": 0.13}) == -1,
+		"T49 the star burns frames 0, 1, 2 and then stops")
+	var w2spec24: Dictionary = s.muzzle_star_spec(24.0)
+	ok(float(w2spec24["scale"]) > float(w2spec["scale"])
+		and float(((w2spec24["layers"] as Array)[0] as Dictionary)["radius"])
+			> float((w2lay[0] as Dictionary)["radius"]),
+		"T50 the star is scaled by the gun's caliber")
+	ok(int(Screen.STAR_FRAMES) == 3 and is_equal_approx(float(Screen.STAR_STAGE_S) * 3.0, 0.12),
+		"T51 three star frames at 0.04 s each", "%.3f" % (float(Screen.STAR_STAGE_S) * 3.0))
+	ok(s.star_points(Vector2.ZERO, 10.0, 3.4, 4, 0.0).size() == 8,
+		"T52 a muzzle star is an eight point polygon")
+	ok(absf(float(s._smoke[0].get("caliber", 0.0)) - 12.0) < 0.001,
+		"T53 the puff carries its gun's caliber", "%.1f" % float(s._smoke[0].get("caliber", 0.0)))
+	for w2i in range(40):
+		s._step_fx(0.1)
+	ok(s._smoke.is_empty() and is_equal_approx(s.smoke_total_alpha(), 0.0),
+		"T54 the smoke clears itself and its alpha reaches zero")
+
+	# ============ T. wave 9 §2 — screen shake and the hit flash ============
+	var w3b: Dictionary = build_duel(1618)
+	var w3d = w3b["duel"]
+	s.open(w3d)
+	await process_frame
+	s.root.size = Vector2(1280.0, 800.0)
+	s._relayout()
+	ok(is_equal_approx(s.shake_for(0.0), 6.0) and is_equal_approx(s.shake_for(13.0), 6.0),
+		"T55 a light hit shakes at least 6 px")
+	ok(is_equal_approx(s.shake_for(100.0), 14.0) and is_equal_approx(s.shake_for(1000.0), 14.0),
+		"T56 a heavy hit tops out at 14 px")
+	ok(is_equal_approx(s.shake_for(20.0), 9.0) and is_equal_approx(s.shake_for(30.0), 13.5),
+		"T57 shake_px = damage * 0.45 inside the clamp",
+		"%.2f / %.2f" % [s.shake_for(20.0), s.shake_for(30.0)])
+	ok(s.shake_for(14.0) < s.shake_for(20.0) and s.shake_for(20.0) < s.shake_for(30.0)
+		and s.shake_for(30.0) < s.shake_for(40.0), "T58 and grows with damage until the clamp")
+	var w3range: bool = true
+	for w3dmg in [1.0, 5.0, 20.0, 50.0, 200.0]:
+		var w3sv: float = s.shake_for(w3dmg)
+		if w3sv < 6.0 or w3sv > 14.0:
+			w3range = false
+	ok(w3range, "T59 every shake sits in 6..14 px")
+	s._spawn_fx({"side": "me", "gun": 0, "hits": 1, "damage": 20.0, "kind": "round",
+		"range": 100.0, "ball": {"to": Vector2(0.0, 3.0)}})
+	var w3f: Dictionary = s._fx[s._fx.size() - 1]
+	var w3guard: int = 0
+	while w3guard < 200 and not bool(w3f["done"]):
+		s._step_fx(0.05)
+		w3guard += 1
+	var w3hit: Dictionary = s.state()
+	ok(bool(w3f["done"]), "T60 the crafted hit lands", str(w3guard))
+	ok(absf(float(w3hit["shake"]) - 9.0) < 0.01, "T61 the hit shakes the screen by clamp(dmg*0.45, 6, 14)",
+		"%.2f" % float(w3hit["shake"]))
+	ok(absf(float(w3hit["flash"]) - 0.35) < 0.001 and String(w3hit["flash_side"]) == "them",
+		"T62 the struck hull flashes 0.35 white for this frame", str(w3hit["flash"]))
+	ok(s.shake_offset().length() <= float(w3hit["shake"]) + 0.001 and s.shake_offset() != Vector2.ZERO,
+		"T63 the world offset is inside the shake amplitude", str(s.shake_offset()))
+	s._step_fx(0.05)
+	ok(is_equal_approx(float(s.state()["flash"]), 0.0), "T64 the flash lasts exactly one frame")
+	ok(float(s.state()["shake"]) < 9.0 and float(s.state()["shake"]) > 0.0,
+		"T65 and the shake is already decaying", "%.2f" % float(s.state()["shake"]))
+	for w3i in range(8):
+		s._step_fx(0.05)
+	ok(is_equal_approx(s.shake_value(), 0.0) and s.shake_offset() == Vector2.ZERO,
+		"T66 the shake decays to zero inside 0.4 s")
+	s._step_fx(0.05)
+	s._spawn_fx({"side": "them", "gun": 1, "hits": 1, "damage": 40.0, "kind": "round",
+		"range": 100.0, "ball": {"to": Vector2(0.0, 3.0)}})
+	var w3f2: Dictionary = s._fx[s._fx.size() - 1]
+	var w3g2: int = 0
+	while w3g2 < 200 and not bool(w3f2["done"]):
+		s._step_fx(0.05)
+		w3g2 += 1
+	var w3hit2: Dictionary = s.state()
+	ok(is_equal_approx(float(w3hit2["shake"]), 14.0) and String(w3hit2["flash_side"]) == "me",
+		"T67 a 40 damage hit on us shakes 14 and flashes our hull",
+		"%.2f on %s" % [float(w3hit2["shake"]), String(w3hit2["flash_side"])])
+
+	# ============ T. wave 9 §2 — the wreck: planks, foam, submersion ========
+	var w4b: Dictionary = build_duel(2718)
+	var w4d = w4b["duel"]
+	w4d.them_sim.ship["hull"] = 0.0
+	s.open(w4d)
+	await process_frame
+	s.root.size = Vector2(1280.0, 800.0)
+	s._relayout()
+	s.tick(0.05)
+	var w4st: Dictionary = s.state()
+	ok(bool(w4st["sinking_them"]), "T68 the sink has started")
+	var w4pc: int = int(w4st["plank_count"])
+	ok(w4pc >= 12 and w4pc <= 18, "T69 a sinking throws 12..18 planks", str(w4pc))
+	ok(w4pc == s._planks.size() and w4pc == s.plank_count_for(s._ship_geom("them")),
+		"T70 the plank count is the published one", str(w4pc))
+	ok((w4st["foam_bursts"] as Array).size() == 1, "T71 a foam burst goes up at the waterline")
+	ok(is_equal_approx(float(Screen.SINK_TIME_S), 3.5)
+		and is_equal_approx(float(Screen.SINK_SUBMERGE_BEAMS), 1.4),
+		"T72 the hull submerges 1.4 x her beam over 3.5 s")
+	var w4g: Dictionary = s._ship_geom("them")
+	var w4target: float = 1.4 * float(w4g["B"])
+	ok(float(w4st["submerge_px"]["them"]) < w4target * 0.05,
+		"T73 she has barely gone down on the first frame", "%.2f" % float(w4st["submerge_px"]["them"]))
+	var w4vy0: float = float((s._planks[0] as Dictionary)["vel"].y)
+	var w4y0: float = float((s._planks[0] as Dictionary)["pos"].y)
+	var w4pull: bool = true
+	for w4pl in s._planks:
+		if float(((w4pl as Dictionary)["vel"] as Vector2).y) > 0.0:
+			w4pull = false
+	ok(w4pull, "T74 the planks are thrown up off the deck")
+	s._step_fx(0.2)
+	ok(float((s._planks[0] as Dictionary)["vel"].y) > w4vy0, "T75 gravity pulls every plank down")
+	var w4peak: float = -1e9
+	for w4i in range(25):
+		s._step_fx(0.05)
+		for w4pl2 in s._planks:
+			w4peak = maxf(w4peak, float(((w4pl2 as Dictionary)["pos"] as Vector2).y))
+	ok(w4peak > w4y0 and s._planks.size() <= w4pc, "T76 the planks fall back past the deck",
+		"%.0f -> %.0f" % [w4y0, w4peak])
+	ok((s.state()["foam_bursts"] as Array).size() <= 1, "T77 the foam burst is emitted once")
+	for w4i2 in range(70):
+		s._step_fx(0.05)
+	var w4end: Dictionary = s.state()
+	ok(is_equal_approx(float(w4end["submerge_px"]["them"]), w4target),
+		"T78 at 3.5 s she is down 1.4 x her beam",
+		"%.2f vs %.2f" % [float(w4end["submerge_px"]["them"]), w4target])
+	ok(is_equal_approx(float(s._sink["them"]), 3.5), "T79 the sinking clock stops at 3.5 s",
+		"%.3f" % float(s._sink["them"]))
+	ok(s._planks.is_empty() and s._foam_bursts.is_empty(), "T80 the wreck debris clears itself")
+	ok(w4end.has("planks") and w4end.has("foam_bursts") and w4end.has("submerge_px"),
+		"T81 the wreck is published in state()")
+
+	# ============ T. wave 9 §3 — the log plate out of the near hull ========
+	var w5b: Dictionary = build_duel(3141)
+	var w5d = w5b["duel"]
+	s.open(w5d)
+	await process_frame
+	s.root.size = Vector2(1280.0, 800.0)
+	s._relayout()
+	s._log_lines = ["Oldest: the plate lifts the log off the water.",
+		"Middle: sixteen pixels clear of the button row.",
+		"Newest: three lines, alpha one point oh."]
+	var w5st: Dictionary = s.state()
+	var w5lr: Array = w5st["log_rect"]
+	var w5r := Rect2(float(w5lr[0]), float(w5lr[1]), float(w5lr[2]), float(w5lr[3]))
+	var w5hull: Rect2 = s._ship_rect(s._geom_for(Vector2(1280.0, 800.0), "me"))
+	ok(not w5r.intersects(w5hull), "T82 the plate does not touch our hull at 1280x800",
+		"%s vs hull %s" % [s._rect4(w5r), s._rect4(w5hull)])
+	ok(w5hull.end.x < w5r.position.x, "T83 the plate moved right of the hull",
+		"plate x %.1f, hull ends %.1f" % [w5r.position.x, w5hull.end.x])
+	var w5old := Rect2(22.0, 621.0, 279.0, 71.0)
+	var w5old_hull := Rect2(245.7, 545.6, 211.9, 109.5)
+	ok(w5old.intersects(w5old_hull), "T84 the measured 34 px overlap was real",
+		"%.1f px" % w5old.intersection(w5old_hull).size.y)
+	ok(not w5r.intersects(w5old_hull), "T85 the new plate misses the measured hull rect too")
+	var w5fire: Array = (w5st["buttons"] as Dictionary)["FIRE"]
+	ok(absf(w5r.end.y - (float(w5fire[1]) - 16.0)) < 0.01,
+		"T86 the plate keeps its 16 px gap to the button row",
+		"%.1f -> %.1f" % [w5r.end.y, float(w5fire[1])])
+	ok(Rect2(Vector2.ZERO, Vector2(1280.0, 800.0)).encloses(w5r), "T87 the plate is inside the viewport")
+	ok(s.log_rows().size() == 3, "T88 the plate still draws three rows", str(s.log_rows().size()))
+	var w5clr: Dictionary = w5st["log_clear"]
+	ok(bool(w5clr["hull_clear"]) and bool(w5clr["controls_clear"]) and bool(w5clr["inside"]),
+		"T89 and state() publishes the clearance report")
+	ok(is_equal_approx(float(w5clr["gap"]), 16.0), "T90 the reported gap is 16 px",
+		"%.2f" % float(w5clr["gap"]))
+	for w5sz in [Vector2(1280.0, 800.0), Vector2(700.0, 500.0), Vector2(1920.0, 1080.0),
+			Vector2(1024.0, 768.0)]:
+		var w5s: Vector2 = w5sz
+		var w5rr: Rect2 = s.log_rect_at(w5s)
+		var w5hh: Rect2 = s._ship_rect(s._geom_for(w5s, "me"))
+		var w5et: Rect2 = s._ship_rect(s._geom_for(w5s, "them"))
+		var w5tag: String = "%dx%d" % [int(w5s.x), int(w5s.y)]
+		ok(not w5rr.intersects(w5hh), "T91 the plate misses our hull at " + w5tag,
+			"%s vs %s" % [s._rect4(w5rr), s._rect4(w5hh)])
+		ok(not w5rr.intersects(w5et), "T92 and misses her hull at " + w5tag)
+		ok(Rect2(Vector2.ZERO, w5s).encloses(w5rr), "T93 and stays inside a " + w5tag + " viewport")
+		var w5band: Dictionary = s._layout(w5s)
+		var w5ex: Dictionary = s._extra_layout(w5s)
+		var w5hitc: String = ""
+		for w5id in w5band:
+			if w5rr.intersects(w5band[w5id]):
+				w5hitc += String(w5id) + " "
+		for w5id2 in w5ex:
+			if w5rr.intersects(w5ex[w5id2]):
+				w5hitc += String(w5id2) + " "
+		ok(w5hitc == "", "T94 the plate clears every control at " + w5tag, w5hitc)
+		ok(float((w5band["fire"] as Rect2).position.y) - w5rr.end.y >= 16.0 - 0.01,
+			"T95 the gap to the button row is at least 16 px at " + w5tag,
+			"%.1f" % (float((w5band["fire"] as Rect2).position.y) - w5rr.end.y))
+	s._log_lines = ["one line"]
+	var w5one: Rect2 = s.log_rect_at(Vector2(1280.0, 800.0))
+	ok(not w5one.intersects(s._ship_rect(s._geom_for(Vector2(1280.0, 800.0), "me")))
+		and Rect2(Vector2.ZERO, Vector2(1280.0, 800.0)).encloses(w5one),
+		"T96 a one-row plate is clear too")
+	ok(s.log_rect_at(Vector2(1280.0, 800.0)) == w5one, "T97 the plate is deterministic")
+	# the measured defect itself: the live skiff's hull rect at 1280x800
+	var w5sb: Dictionary = build_skiff_duel()
+	s.open(w5sb["duel"])
+	await process_frame
+	s.root.size = Vector2(1280.0, 800.0)
+	s._relayout()
+	s._log_lines = ["Oldest: the plate lifts the log off the water.",
+		"Middle: sixteen pixels clear of the button row.",
+		"Newest: three lines, alpha one point oh."]
+	var w5sk: Dictionary = s.state()
+	var w5skl: Array = w5sk["log_rect"]
+	var w5skr := Rect2(float(w5skl[0]), float(w5skl[1]), float(w5skl[2]), float(w5skl[3]))
+	var w5skh: Rect2 = s._ship_rect(s._geom_for(Vector2(1280.0, 800.0), "me"))
+	ok(absf(w5skh.size.x - 211.9) < 2.0 and absf(w5skh.size.y - 109.5) < 2.0,
+		"T97b the measured hull rect is the live skiff's", str(s._rect4(w5skh)))
+	ok(w5old.intersects(w5skh) and absf(w5old.intersection(w5skh).size.y - 34.0) < 2.0,
+		"T97c the old [22, 621, 279, 71] plate overlapped it by 34 px",
+		"%.1f px" % w5old.intersection(w5skh).size.y)
+	ok(not w5skr.intersects(w5skh), "T97d the new plate clears the measured hull rect",
+		"%s vs %s" % [s._rect4(w5skr), s._rect4(w5skh)])
+	ok(w5skh.end.x + 16.0 <= w5skr.position.x + 0.01
+		or w5skh.end.y + 16.0 <= w5skr.position.y + 0.01,
+		"T97e and keeps 16 px of air off it",
+		"hull ends %.1f, plate starts %.1f" % [w5skh.end.x, w5skr.position.x])
+	ok(bool((w5sk["log_clear"] as Dictionary)["hull_clear"])
+		and not w5skr.intersects(s._ship_rect(s._geom_for(Vector2(1280.0, 800.0), "them"))),
+		"T97f the report agrees, and she is clear of it too")
+	s._log_lines = ["Oldest: the plate lifts the log off the water.",
+		"Middle: sixteen pixels clear of the button row.",
+		"Newest: three lines, alpha one point oh."]
+
+	# ============ T. wave 9 §4 — ghost bar, pips, range marker, columns ====
+	ok(absf(s._hull_frac("them") - 1.0) < 0.001, "T98 the ghost starts level with the hull")
+	s.duel.them_sim.ship["hull"] = float(s.duel.them_sim.ship["hull_max"]) - 50.0
+	s.tick(0.05)
+	var w6g0: float = s.ghost_frac("them")
+	var w6hf: float = s._hull_frac("them")
+	ok(w6g0 > w6hf + 0.1 and w6g0 <= 1.0, "T99 a hit leaves a ghost chunk on the bar",
+		"%.3f over %.3f" % [w6g0, w6hf])
+	ok(absf(float(s.state()["last_hit_frac"]["them"]) - 1.0) < 0.001,
+		"T100 the tick marks where the hull was")
+	ok(bool(s.state()["ghost_animating"]["them"]), "T101 the ghost is draining")
+	s.tick(0.3)
+	var w6g1: float = s.ghost_frac("them")
+	ok(w6g1 < w6g0 and w6g1 > w6hf and absf(w6g1 - (1.0 - 0.25 * (0.35 / 0.6))) < 0.02,
+		"T102 the chunk drains toward the hull", "%.3f" % w6g1)
+	s.tick(0.4)
+	ok(absf(s.ghost_frac("them") - s._hull_frac("them")) < 0.001,
+		"T103 and has caught the hull after 0.6 s", "%.3f" % s.ghost_frac("them"))
+	ok(not bool(s.state()["ghost_animating"]["them"]), "T104 the ghost settles")
+	ok(is_equal_approx(float(s.state()["ghost_drain_s"]), 0.6), "T105 the drain is published as 0.6 s")
+	ok(s.hull_label("them") == "75%" and s.hull_value("them") == "150/200",
+		"T106 the bar carries numeric labels", "%s %s" % [s.hull_label("them"), s.hull_value("them")])
+	var w6p0: Array = s.pips_from(4, 0.0, 4.0)
+	var w6p75: Array = s.pips_from(4, 1.0, 4.0)
+	var w6p80: Array = s.pips_from(4, 0.8, 4.0)
+	var w6p100: Array = s.pips_from(4, 4.0, 4.0)
+	var w6r0: int = 0
+	for w6p in w6p0:
+		if bool((w6p as Dictionary)["ready"]):
+			w6r0 += 1
+	var w6r75: int = 0
+	for w6p in w6p75:
+		if bool((w6p as Dictionary)["ready"]):
+			w6r75 += 1
+	var w6r100: int = 0
+	for w6p in w6p100:
+		if bool((w6p as Dictionary)["ready"]):
+			w6r100 += 1
+	ok(w6p0.size() == 4 and w6r0 == 4, "T107 four guns, four pips, all loaded")
+	ok(w6r75 == 3 and not bool((w6p75[3] as Dictionary)["ready"]),
+		"T108 at 75 % of the cycle three of four guns are ready", str(w6r75))
+	ok(float((w6p80[3] as Dictionary)["sweep"]) > 0.0
+		and float((w6p80[3] as Dictionary)["sweep"]) < 1.0, "T109 the gun still loading sweeps",
+		"%.2f" % float((w6p80[3] as Dictionary)["sweep"]))
+	ok(w6r100 == 0 and float((w6p100[0] as Dictionary)["sweep"]) == 0.0,
+		"T110 nothing is ready on a full reload")
+	ok((s.state()["pips"]["me"] as Array).size() == int(s.duel.state()["me"]["guns"]),
+		"T111 state() publishes one pip per gun", str((s.state()["pips"]["me"] as Array).size()))
+	var w6mk: Dictionary = s.range_marker(180.0)
+	ok(String(w6mk["text"]) == "180 m" and bool(w6mk["marker"]), "T112 the marker carries the number",
+		String(w6mk["text"]))
+	ok(absf(float(w6mk["frac"]) - (180.0 - 25.0) / 375.0) < 0.0001,
+		"T113 the marker sits at its range on the band")
+	ok(is_equal_approx(s.range_frac(25.0), 0.0) and is_equal_approx(s.range_frac(400.0), 1.0),
+		"T114 the band runs 25..400 m")
+	ok(s.range_frac(60.0) < s.range_frac(120.0) and s.range_frac(120.0) < s.range_frac(240.0),
+		"T115 the marker grows with the range")
+	ok(int(w6mk["hatch_lines"]) >= 4 and bool(w6mk["hatched"])
+		and float(w6mk["zone_from"]) == 25.0 and float(w6mk["zone_to"]) == 40.0,
+		"T116 the boarding zone is hatched 25..40 m", str(w6mk["hatch_lines"]))
+	ok(is_equal_approx(float(w6mk["zone_frac1"]) - float(w6mk["zone_frac0"]), 15.0 / 375.0),
+		"T117 the hatched band is 15 m wide")
+	ok(String((s.state()["range_marker"] as Dictionary)["text"])
+		.contains("%d" % int(round(float(s.duel.state()["range"])))),
+		"T118 state() publishes the marker for the live range")
+	ok(w1src.contains("hatch_lines") and w1src.contains("RANGE %s"),
+		"T119 the ribbon draws the hatch and the number")
+	ok(s.state()["smoke_columns"] == 0, "T120 no column while the ship is not burning")
+	s.duel.them_sim.ship["fire"] = 6.0
+	s.tick(0.05)
+	ok(s.state()["smoke_columns"] == 0, "T121 fire at 0.5 of full still draws no column")
+	s.duel.them_sim.ship["fire"] = 7.5
+	s.tick(0.05)
+	ok(s.state()["smoke_columns"] == 1, "T122 fire above 0.6 lights the smoke column")
+	ok(is_equal_approx(float((s._columns[0] as Dictionary)["life"]), 3.0)
+		and is_equal_approx(float(s.state()["column_life"]), 3.0), "T123 the column lives 3 s")
+	ok(int((s._columns[0] as Dictionary)["n"]) == 10, "T124 the column is ten rolling puffs")
+	var w6col: Dictionary = (s._columns[0] as Dictionary).duplicate()
+	w6col["t"] = 2.0
+	var w6gp: Dictionary = s._ship_geom("them")
+	var w6puffs: Array = s.column_puffs(w6col, w6gp)
+	var w6ctr: Vector2 = w6gp["center"]
+	ok(w6puffs.size() == 10
+		and float(((w6puffs[0] as Dictionary)["pos"] as Vector2).y) < float(w6ctr.y) - float(w6gp["B"]),
+		"T125 the column climbs off the hull")
+	ok(float(((w6puffs[0] as Dictionary)["pos"] as Vector2).y)
+		< float(((w6puffs[9] as Dictionary)["pos"] as Vector2).y),
+		"T126 the young puffs lead, the old ones trail below")
+	s.duel.them_sim.ship["fire"] = 12.0
+	for w6i in range(57):
+		s.duel.them_sim.ship["fire"] = 12.0
+		s.tick(0.05)
+	ok(int(s.state()["smoke_columns"]) == 1, "T127 the column is still up at 2.9 s")
+	s.duel.them_sim.ship["fire"] = 0.0
+	for w6i2 in range(4):
+		s.tick(0.05)
+	ok(int(s.state()["smoke_columns"]) == 0, "T128 and gone three seconds after it was lit")
+
+	# ============ T. state surface and determinism =========================
+	var w7st: Dictionary = s.state()
+	var w7need: Array = ["shake", "flash", "flash_side", "smoke_circles", "smoke_alpha",
+		"planks", "plank_count", "foam_bursts", "submerge_px", "lighting", "ghost",
+		"ghost_drain_s", "ghost_animating", "last_hit_frac", "hull_label", "hull_value",
+		"pips", "range_marker", "smoke_columns", "column_life", "log_clear"]
+	var w7missing: String = ""
+	for w7k in w7need:
+		if not w7st.has(w7k):
+			w7missing += String(w7k) + " "
+	ok(w7missing == "", "T129 state() publishes every wave-9 key", w7missing)
+	var w7b2: Dictionary = build_duel(4242)
+	var w7s2 = Screen.new()
+	root.add_child(w7s2)
+	await process_frame
+	w7s2.open(w7b2["duel"])
+	await process_frame
+	w7s2.root.size = Vector2(1280.0, 800.0)
+	w7s2._relayout()
+	w7s2._log_lines = ["Oldest: the plate lifts the log off the water.",
+		"Middle: sixteen pixels clear of the button row.",
+		"Newest: three lines, alpha one point oh."]
+	var w7sa: Dictionary = w7s2.state()
+	var w7sb: Dictionary = w7s2.state()
+	ok(w7sa["shake"] == w7sb["shake"] and w7sa["flash"] == w7sb["flash"],
+		"T130 two reads of one state agree")
+	ok(w7sa["log_rect"] == w7sb["log_rect"] and w7sa["layout"] == w7sb["layout"],
+		"T131 the plate and the layout are deterministic")
+	ok(w7sa["lighting"] == w7sb["lighting"] and w7sa["pips"] == w7sb["pips"],
+		"T132 the lighting and the pips are deterministic")
+	ok(w7s2.log_rows() == w7s2.log_rows() and w7s2.log_rows().size() == 3,
+		"T133 the three log rows repeat for equal state")
+	ok(w7s2.hull_zone_polys(300.0, 60.0, 1) == w7s2.hull_zone_polys(300.0, 60.0, 1),
+		"T134 the zone polygons are deterministic")
+	ok(w7s2.log_rect_at(Vector2(700.0, 500.0)) == w7s2.log_rect_at(Vector2(700.0, 500.0)),
+		"T135 and so is the plate at 700x500")
+	ok(w7s2.column_puffs({"t": 0.5, "life": 3.0, "n": 10}, w7s2._ship_geom("them"))
+		== w7s2.column_puffs({"t": 0.5, "life": 3.0, "n": 10}, w7s2._ship_geom("them")),
+		"T136 the column puffs are deterministic")
+	w7s2.close()
+	root.remove_child(w7s2)
+	w7s2.queue_free()
 	s.close()
 
 	print("RESULT passes=%d fails=%d" % [passes, fails])

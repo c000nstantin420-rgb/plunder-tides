@@ -29,6 +29,32 @@ extends CanvasLayer
 ## Boarding draws three grapple lines, crew figures crossing the gap and a
 ## clashing melee marker with a strength bar.
 ##
+## WAVE 9 — craft. §1 lighting and volume: every hull is three vertical zones
+## (sunlit upper strake +12 %, mid body, shadowed underside -22 % toward the
+## water) cut at a fixed fraction of the local depth, so no fill can leave the
+## silhouette; every square sail carries an elliptical belly highlight (+18 %),
+## a trailing shadow lobe, a reef band at the foot and a 1 px sunward edge, and
+## below `ship.sail` 0.35 it scallops and loses the highlight; masts and yards
+## are a 2 px dark line with a 1 px light edge and the fighting tops are small
+## ellipses; a burning ship throws a warm bounce light back onto its own hull
+## (alpha 0.10..0.35 with fire). §2 a broadside: each gun's puff is a bank of
+## three overlapping circles expanding 6 -> 26 px over 1.1 s on the wind
+## (-13, -34) and fading 0.55 -> 0.0, the muzzle flash is a three-frame star
+## (white core, yellow mid, orange outer) scaled by the gun's caliber, every
+## hit shakes the world 6..14 px for 0.35 s and puts one frame of 0.35 white
+## on the hull that was struck, and a sinking throws 12..18 planks under
+## gravity while the hull submerges 1.4 x her beam over 3.5 s behind a foam
+## burst. §3 the log plate keeps its 14 px text and three rows; it is the X
+## that moves out of the near hull (the measured 34 px defect) into the open
+## water and, on a narrow viewport, above the hull. §4 readability: a ghost
+## damage chunk that drains over 0.6 s with a tick at the last hit and a
+## numeric label, one reload pip per gun with a sweep on the gun still
+## loading, a hatched boarding band with the range number riding the marker,
+## and a rising smoke column for 3 s once fire passes 0.6.
+## state() publishes "shake", "flash", "lighting", "smoke_circles", "planks",
+## "ghost", "pips", "range_marker", "smoke_columns" and "log_clear" so none of
+## this needs a renderer to be checked.
+##
 ## Public surface (frozen by the wave-7 contract, section A):
 ##   open(p_duel) / close() / is_open() / tick(dt) / state()
 ##   press(id) for tests and the web bridge.
@@ -139,6 +165,51 @@ const LOG_SHADOW_PX: float = 2.0
 const LOG_GAP_ABOVE_BTNS: float = 16.0
 const LOG_MIN_W: float = 260.0
 const LOG_X: float = 22.0
+const LOG_CLEAR_MARGIN: float = 10.0   # wave 9: air around hull and controls
+
+# --- wave 9 §1: lighting and volume ----------------------------------------
+const HULL_ZONES: int = 3
+const STRAKE_FRAC: float = 0.30        # sunlit upper strake: top 30 % of local depth
+const UNDERSIDE_FRAC: float = 0.24     # shadowed underside: bottom 24 %
+const STRAKE_LIGHTEN: float = 0.12     # +12 %
+const UNDERSIDE_DARKEN: float = 0.22   # -22 % toward the water
+const SAIL_BELLY_LIGHTEN: float = 0.18 # belly highlight: +18 %
+const SAIL_LOW: float = 0.35           # below this a sail scallops, no highlight
+const SAIL_EDGE_PX: float = 1.0
+const MAST_DARK_PX: float = 2.0
+const MAST_LIGHT_PX: float = 1.0
+const BOUNCE_MIN: float = 0.10
+const BOUNCE_MAX: float = 0.35
+const BOUNCE_COLOR := Color(0.92, 0.46, 0.16)
+
+# --- wave 9 §2: broadside feel ---------------------------------------------
+const SMOKE_CIRCLES: int = 3           # core, mid, thin outer per puff
+const SMOKE_R0: float = 6.0
+const SMOKE_R1: float = 26.0
+const SMOKE_LIFE: float = 1.1
+const SMOKE_ALPHA0: float = 0.55
+const STAR_FRAMES: int = 3             # the muzzle star burns three frames
+const STAR_STAGE_S: float = 0.04       # 0.04 s per frame -> 0.12 s of flash
+const SHAKE_MIN: float = 6.0
+const SHAKE_MAX: float = 14.0
+const SHAKE_PER_DMG: float = 0.45
+const SHAKE_DECAY_S: float = 0.35
+const FLASH_ALPHA: float = 0.35
+const PLANKS_MIN: int = 12
+const PLANKS_MAX: int = 18
+const SINK_TIME_S: float = 3.5
+const SINK_SUBMERGE_BEAMS: float = 1.4
+const PLANK_LIFE: float = 1.9
+const PLANK_GRAVITY: float = 520.0
+
+# --- wave 9 §4: readability -------------------------------------------------
+const GHOST_DRAIN_S: float = 0.6
+const FIRE_COLUMN_AT: float = 0.6
+const COLUMN_LIFE_S: float = 3.0
+const COLUMN_PUFFS: int = 10
+const BOARD_ZONE_FROM: float = 25.0
+const BOARD_ZONE_TO: float = 40.0
+const RANGE_MAX: float = 400.0
 
 var main = null
 var duel = null
@@ -178,6 +249,23 @@ var _ocean_horizon: float = -1.0
 ## > 0 while the enemy ship is being drawn: every colour went through _col()
 ## is mixed this far toward C_HAZE, so she sits back in the weather.
 var _haze: float = 0.0
+# --- wave 9 §2: broadside feel ---------------------------------------------
+var _planks: Array = []                 # wreck planks under gravity
+var _foam_bursts: Array = []            # one foam burst per sinking
+var _wreck_once: Dictionary = {"me": false, "them": false}
+var _shake_amp: float = 0.0             # px at the moment of the hit
+var _shake_t: float = 0.0               # seconds since the hit
+var _flash: float = 0.0                 # one frame of white on the struck hull
+var _flash_side: String = ""
+var _shake_off: Vector2 = Vector2.ZERO  # the current frame's world offset
+# --- wave 9 §4: readability -------------------------------------------------
+var _ghost: Dictionary = {"me": 1.0, "them": 1.0}
+var _ghost_start: Dictionary = {"me": 1.0, "them": 1.0}
+var _ghost_target: Dictionary = {"me": 1.0, "them": 1.0}
+var _ghost_t: Dictionary = {"me": GHOST_DRAIN_S, "them": GHOST_DRAIN_S}
+var _last_hit_frac: Dictionary = {"me": -1.0, "them": -1.0}
+var _last_hull: Dictionary = {"me": -1.0, "them": -1.0}
+var _columns: Array = []                # fire smoke columns
 
 
 func _ready() -> void:
@@ -251,6 +339,21 @@ func open(p_duel) -> void:
 	_hint_t = 0.0
 	_log_lines = []
 	_result = ""
+	_planks.clear()
+	_foam_bursts.clear()
+	_wreck_once = {"me": false, "them": false}
+	_shake_amp = 0.0
+	_shake_t = 0.0
+	_flash = 0.0
+	_flash_side = ""
+	_shake_off = Vector2.ZERO
+	_ghost = {"me": 1.0, "them": 1.0}
+	_ghost_start = {"me": 1.0, "them": 1.0}
+	_ghost_target = {"me": 1.0, "them": 1.0}
+	_ghost_t = {"me": GHOST_DRAIN_S, "them": GHOST_DRAIN_S}
+	_last_hit_frac = {"me": -1.0, "them": -1.0}
+	_last_hull = {"me": -1.0, "them": -1.0}
+	_columns.clear()
 	_refresh_log()
 	_relayout()
 	set_process(true)
@@ -281,6 +384,8 @@ func tick(dt: float) -> Dictionary:
 	for s in (res.get("shots", []) as Array):
 		if s is Dictionary:
 			_spawn_fx(s)
+	_update_ghost(dt)
+	_update_columns(dt)
 	_grapple_tick(dt)
 	_refresh_log()
 	_result = String(_dst().get("ended", ""))
@@ -340,7 +445,41 @@ func state() -> Dictionary:
 		"layout": layout(),
 		# Painter's order of the two hulls: the far ship first, we over her.
 		"draw_order": _draw_order(),
-		"layers": _layers()
+		"layers": _layers(),
+		# wave 9 §2 — the broadside feel: current screen-shake amplitude in px,
+		# the one-frame white hit flash and the hull it lands on, the count of
+		# smoke-bank circles and the smoke alpha still on screen, the number of
+		# the muzzle star's frames, the wreck planks and the foam bursts, and
+		# how far each hull has sunk in px.
+		"shake": shake_value(),
+		"flash": _flash,
+		"flash_side": _flash_side,
+		"smoke_circles": _smoke.size() * SMOKE_CIRCLES,
+		"smoke_alpha": smoke_total_alpha(),
+		"star_frames": STAR_FRAMES,
+		"planks": _planks.duplicate(true),
+		"plank_count": _planks.size(),
+		"foam_bursts": _foam_bursts.duplicate(true),
+		"submerge_px": {"me": submerge_px("me"), "them": submerge_px("them")},
+		# wave 9 §1 — the lighting the draw code builds: three hull zones with
+		# their colours and the warm bounce, the sail craft and the mast spec.
+		"lighting": lighting_spec(),
+		# wave 9 §4 — readability: ghost hull chunks and their 0.6 s drain, the
+		# tick at the last hit, per-gun reload pips, the range marker, the
+		# burning smoke columns and the hull's numeric labels.
+		"ghost": {"me": ghost_frac("me"), "them": ghost_frac("them")},
+		"ghost_drain_s": GHOST_DRAIN_S,
+		"ghost_animating": {"me": ghost_animating("me"), "them": ghost_animating("them")},
+		"last_hit_frac": {"me": float(_last_hit_frac["me"]), "them": float(_last_hit_frac["them"])},
+		"hull_label": {"me": hull_label("me"), "them": hull_label("them")},
+		"hull_value": {"me": hull_value("me"), "them": hull_value("them")},
+		"pips": {"me": pips_for("me"), "them": pips_for("them")},
+		"range_marker": range_marker(float(st.get("range", 0.0))),
+		"smoke_columns": _columns.size(),
+		"column_life": COLUMN_LIFE_S,
+		# wave 9 §3 — the log plate's clearance report, so the measured hull
+		# overlap can be checked without a renderer.
+		"log_clear": log_clear_report()
 	}
 
 
@@ -357,7 +496,8 @@ func _draw_order() -> Array:
 func _layers() -> Array:
 	var out: Array = ["sky", "sea"]
 	out.append_array(_draw_order())
-	out.append_array(["grapple", "smoke", "shots", "splashes", "splinters", "pops", "hud"])
+	out.append_array(["grapple", "debris", "columns", "smoke", "shots", "splashes",
+		"splinters", "flash", "pops", "hud"])
 	return out
 
 
@@ -674,19 +814,25 @@ func _spawn_fx(shot: Dictionary) -> void:
 		"to": to
 	}
 	_recoil[side] = 1.0
-	# Every gunport flashes; the first gun of a salvo gets the bigger blast.
+	# wave 9 §2: every gunport fires a muzzle star scaled by its gun's caliber,
+	# then leaves a smoke BANK — three overlapping circles that expand 6 -> 26
+	# px over 1.1 s, drift on the wind (-13, -34) and fade 0.55 -> 0.0.
 	var flare: bool = _clock - float(_salvo_t.get(side, -9.0)) > 0.22
 	if flare:
 		_salvo_t[side] = _clock
 	_smoke.append({
 		"pos": from + Vector2(_jit(gun, 3) * 5.0, 1.0),
 		"t": -delay,
-		"life": 1.15 + 0.14 * float(posmod(gun, 4)),
-		"r0": 3.0,
-		"r1": 22.0 + 5.0 * float(posmod(gun, 3)),
+		"life": SMOKE_LIFE,
+		"r0": SMOKE_R0,
+		"r1": SMOKE_R1,
+		"alpha0": SMOKE_ALPHA0,
+		"circles": SMOKE_CIRCLES,
+		"caliber": _muzzle_caliber(side, gun),
+		"gun": gun,
 		"flash": true,
 		"lead": flare,
-		"drift": _smoke_drift() + Vector2(facing_px * 6.0, 0.0)
+		"drift": _smoke_drift()
 	})
 	# Chain shot that connects leaves a hole in the target's sails.
 	if kind == "chain" and int(shot.get("hits", 0)) > 0:
@@ -723,6 +869,10 @@ func _spawn_splash(at: Vector2, scale: float) -> void:
 
 
 func _step_fx(dt: float) -> void:
+	# wave 9 §2: the white hit flash lives for exactly ONE frame — this call
+	# consumes the previous frame's before any landing in this one can raise it.
+	_flash = 0.0
+	_shake_t = minf(_shake_t + dt, SHAKE_DECAY_S)
 	for i in range(_fx.size() - 1, -1, -1):
 		var f: Dictionary = _fx[i]
 		if float(f["wait"]) > 0.0:
@@ -763,14 +913,37 @@ func _step_fx(dt: float) -> void:
 		h["t"] = float(h["t"]) + dt
 		if float(h["t"]) >= float(h["life"]):
 			_holes.remove_at(i)
+	# wave 9 §2: wreck debris — planks fall under gravity, the foam burst at
+	# the waterline spreads and fades
+	for i in range(_planks.size() - 1, -1, -1):
+		var pl: Dictionary = _planks[i]
+		pl["t"] = float(pl["t"]) + dt
+		var v: Vector2 = pl["vel"]
+		v.y += PLANK_GRAVITY * dt
+		pl["vel"] = v
+		pl["pos"] = (pl["pos"] as Vector2) + v * dt
+		pl["rot"] = float(pl["rot"]) + float(pl["spin"]) * dt
+		if float(pl["t"]) >= float(pl["life"]):
+			_planks.remove_at(i)
+	for i in range(_foam_bursts.size() - 1, -1, -1):
+		var fb: Dictionary = _foam_bursts[i]
+		fb["t"] = float(fb["t"]) + dt
+		if float(fb["t"]) >= float(fb["life"]):
+			_foam_bursts.remove_at(i)
 	_recoil["me"] = maxf(0.0, float(_recoil["me"]) - dt * 3.2)
 	_recoil["them"] = maxf(0.0, float(_recoil["them"]) - dt * 3.2)
 	var st: Dictionary = _dst()
 	for side in ["me", "them"]:
 		if _is_sinking(side, st):
-			_sink[side] = minf(float(_sink[side]) + dt, 4.0)
+			_sink[side] = minf(float(_sink[side]) + dt, SINK_TIME_S)
+			# the wreck goes over the side once per sinking, not every frame
+			if _open and not bool(_wreck_once[side]):
+				_wreck_once[side] = true
+				_spawn_wreck(side, st)
 		elif float(_sink[side]) > 0.0:
 			_sink[side] = maxf(0.0, float(_sink[side]) - dt * 2.0)
+			if float(_sink[side]) <= 0.0:
+				_wreck_once[side] = false
 
 
 func _land(f: Dictionary) -> void:
@@ -799,6 +972,8 @@ func _land(f: Dictionary) -> void:
 			"flash": true
 		})
 		_spawn_splinter(to, "them" if side == "me" else "me", gun)
+		# wave 9 §2: the impact lands as screen shake and one frame of white
+		_register_hit(side, float(f["damage"]))
 	else:
 		# A miss lands at the parabola's far end: the water plane of the
 		# TARGET's waterline (her line for a far miss, ours for a short one),
@@ -905,7 +1080,7 @@ func _is_sinking(side: String, st: Dictionary) -> bool:
 
 func _sink_frac(side: String, st: Dictionary) -> float:
 	if _is_sinking(side, st):
-		return clampf(float(_sink.get(side, 0.0)) / 4.0, 0.0, 1.0)
+		return clampf(float(_sink.get(side, 0.0)) / SINK_TIME_S, 0.0, 1.0)
 	return 0.0
 
 
@@ -1046,10 +1221,16 @@ func log_rect() -> Rect2:
 	return log_rect_at(_view_size())
 
 
-## The combat log's own dark plate. Bottom-left, a full LOG_GAP_ABOVE_BTNS
-## above the button row so it never touches FIRE, as wide as the longest line
-## and never so wide that it reaches the extra action column (GRAPPLE/TAKE).
-## If a control ever does overlap it, the plate is lifted clear of it.
+## The combat log's own dark plate (wave 9 §3). Wave 8 had it bottom-left at
+## [22, 621, 279, 71], which sat 34 px into the near hull's
+## [245.7, 545.6, 211.9, 109.5] rect at 1280x800. The plate keeps its three rows
+## and 14 px text; it is the X that moves. It is placed on the row a full
+## LOG_GAP_ABOVE_BTNS above the FIRE band, right-aligned against the CEASE
+## button when the row is free, otherwise at the nearest free slot clear of the
+## near hull (grown by LOG_CLEAR_MARGIN) and of every laid-out control. When no
+## slot exists at all — a 700x500 canvas is too narrow between the hull and the
+## extra action column — the plate is lifted above the blockers it would hit and
+## the slot is searched again.
 func log_rect_at(sz: Vector2) -> Rect2:
 	var n: int = maxi(1, mini(_log_lines.size(), LOG_MAX_LINES))
 	var longest: float = 0.0
@@ -1065,25 +1246,86 @@ func log_rect_at(sz: Vector2) -> Rect2:
 	var w: float = clampf(longest + LOG_PAD_X * 2.0, LOG_MIN_W,
 		maxf(LOG_MIN_W, right_max - LOG_X))
 	var h: float = LOG_PAD_Y * 2.0 + LOG_LINE_H * float(n)
-	var bottom: float = sz.y - 28.0 - BTN_H - LOG_GAP_ABOVE_BTNS
-	var r := Rect2(LOG_X, bottom - h, w, h)
-	# Belt and braces: never intersect a visible control, even on a weird size.
-	for _i in range(6):
-		var moved: bool = false
-		for id2 in _btns:
-			var b2: Button = _btns[id2]
-			if b2 == null or not is_instance_valid(b2) or not b2.visible:
-				continue
-			var br: Rect2 = _rects.get(id2, Rect2())
-			if br.size.x < 1.0:
-				continue
-			if r.intersects(br):
-				r.position.y = br.position.y - LOG_GAP_ABOVE_BTNS - r.size.y
-				moved = true
-		if not moved:
+	var band: Dictionary = _layout(sz)
+	var fire_r: Rect2 = band.get("fire", Rect2(0.0, sz.y - 28.0 - BTN_H, 1.0, BTN_H))
+	var y: float = fire_r.position.y - LOG_GAP_ABOVE_BTNS - h
+	# blockers: BOTH hulls (the near one is the measured defect) and every
+	# laid-out control, so the plate never sits on a ship or a button
+	var blockers: Array = [_ship_rect(_geom_for(sz, "me")), _ship_rect(_geom_for(sz, "them"))]
+	for id2 in band:
+		blockers.append(band[id2])
+	for id3 in extras:
+		blockers.append(extras[id3])
+	var cease: Rect2 = band.get("cease", Rect2())
+	var x_pref: float = (cease.position.x + cease.size.x - w) if cease.size.x > 1.0 else LOG_X
+	var x: float = _log_slot(blockers, sz, w, h, y, x_pref)
+	for _try in range(5):
+		if x >= 0.0:
 			break
-	r.position.y = maxf(8.0, r.position.y)
-	return r
+		# no slot on this row: lift above the topmost blocker the plate would hit
+		var lift_to: float = y
+		var hit: bool = false
+		for b in blockers:
+			var br: Rect2 = (b as Rect2).grow(LOG_CLEAR_MARGIN)
+			if br.intersects(Rect2(x_pref, y, w, h)):
+				lift_to = minf(lift_to, br.position.y - LOG_GAP_ABOVE_BTNS - h)
+				hit = true
+		if not hit:
+			break
+		y = maxf(8.0, lift_to)
+		x = _log_slot(blockers, sz, w, h, y, x_pref)
+	if x < 0.0:
+		x = x_pref
+	x = clampf(x, LOG_X, maxf(LOG_X, sz.x - 8.0 - w))
+	return Rect2(x, maxf(8.0, y), w, h)
+
+
+## The free x for a w-wide plate on row [y, y + h], closest to x_pref, clearing
+## every blocker (grown by LOG_CLEAR_MARGIN) inside the viewport margins.
+## -1 when the row cannot hold the plate at all.
+func _log_slot(blockers: Array, sz: Vector2, w: float, h: float, y: float, x_pref: float) -> float:
+	var lo: float = LOG_X
+	var hi: float = sz.x - LOG_X - w
+	if hi < lo:
+		return -1.0
+	var band_y0: float = y
+	var band_y1: float = y + h
+	var free: Array = [[lo, hi]]
+	for b in blockers:
+		var br: Rect2 = (b as Rect2).grow(LOG_CLEAR_MARGIN)
+		if br.end.y <= band_y0 or br.position.y >= band_y1:
+			continue
+		# a plate at x spans [x, x + w]; it meets this blocker when
+		# x + w > br.position.x and x < br.end.x
+		var cut_lo: float = br.position.x - w
+		var cut_hi: float = br.end.x
+		var next: Array = []
+		for iv in free:
+			var a: float = float(iv[0])
+			var c: float = float(iv[1])
+			if c <= cut_lo or a >= cut_hi:
+				next.append([a, c])
+				continue
+			if a < cut_lo:
+				next.append([a, minf(c, cut_lo)])
+			if c > cut_hi:
+				next.append([maxf(a, cut_hi), c])
+		free = next
+	if free.is_empty():
+		return -1.0
+	var best: float = -1.0
+	var best_d: float = 1e12
+	for iv2 in free:
+		var a2: float = float(iv2[0])
+		var c2: float = float(iv2[1])
+		if c2 < a2 - 0.001:
+			continue
+		var cand: float = clampf(x_pref, a2, c2)
+		var d: float = absf(cand - x_pref)
+		if d < best_d - 0.0001:
+			best_d = d
+			best = cand
+	return best
 
 
 ## The rows the plate actually draws: three lines max, NEWEST ON TOP, oldest
@@ -1399,6 +1641,538 @@ func sail_points(top: Vector2, width: float, height: float, facing: int) -> Pack
 	return PackedVector2Array([tl, tr, br, mid, bl])
 
 
+# ============================================================ wave 9 craft ====
+# Everything below is pure data the draw code builds AND the tests read, so the
+# lighting, the broadside, the wreck and the HUD can be checked without pixels.
+
+
+## Every hull colour goes through the same haze mix the weather gives the far
+## ship, whether it is asked for on a live frame or from a test.
+func _zone_color(base: Color, side: String, a: float = 1.0) -> Color:
+	var c: Color = _lit(base)
+	c = c.lerp(C_HAZE, HAZE_MIX_THEM if side == "them" else HAZE_MIX_ME)
+	return Color(c.r, c.g, c.b, c.a * clampf(a, 0.0, 1.0))
+
+
+## §1 — the three hull zone fills: sunlit upper strake (+12 %), mid body and
+## shadowed underside (-22 % toward the water), plus the warm bounce the flames
+## throw back onto the hull.
+## { "zones", "colors": [upper, mid, lower], "upper", "mid", "lower",
+##   "strake_frac", "underside_frac", "bounce", "bounce_alpha", "bounce_on" }
+func hull_zone_spec(side: String) -> Dictionary:
+	var tint: Color = C_HULL_ME if side == "me" else C_HULL_THEM
+	var upper: Color = _zone_color(tint.lightened(STRAKE_LIGHTEN), side, 1.0)
+	var mid: Color = _zone_color(tint, side, 1.0)
+	var lower: Color = _zone_color(tint.darkened(UNDERSIDE_DARKEN), side, 1.0)
+	var lvl: float = _fire_level(side)
+	return {
+		"zones": HULL_ZONES,
+		"colors": [upper, mid, lower],
+		"upper": upper,
+		"mid": mid,
+		"lower": lower,
+		"strake_frac": STRAKE_FRAC,
+		"underside_frac": UNDERSIDE_FRAC,
+		"bounce": _zone_color(BOUNCE_COLOR, side, 1.0),
+		"bounce_alpha": (clampf(BOUNCE_MIN + (BOUNCE_MAX - BOUNCE_MIN) * lvl, BOUNCE_MIN, BOUNCE_MAX)
+			if lvl > 0.0 else 0.0),
+		"bounce_on": lvl > 0.0
+	}
+
+
+## §1 — the hull silhouette cut into three vertical bands at STRAKE_FRAC and
+## UNDERSIDE_FRAC of the LOCAL depth. Each band is a strip between two curves
+## sampled at the same local x, so no fill can ever spill off the hull. Returns
+## [upper, mid, lower] in hull-local space, +x toward the bow.
+func hull_zone_polys(l_px: float, b_px: float, facing: int) -> Array:
+	var n: int = 10
+	var upper := PackedVector2Array()
+	var mid := PackedVector2Array()
+	var lower := PackedVector2Array()
+	for i in range(n + 1):
+		var t: float = float(i) / float(n)
+		var x: float = lerpf(-0.44, 0.50, t) * l_px * float(facing)
+		var sh: float = _sheer(t, b_px)
+		var kl: float = _keel(t, b_px)
+		upper.append(Vector2(x, sh))
+		lower.append(Vector2(x, kl - (kl - sh) * UNDERSIDE_FRAC))
+		mid.append(Vector2(x, sh + (kl - sh) * STRAKE_FRAC))
+	for i in range(n, -1, -1):
+		var t2: float = float(i) / float(n)
+		var x2: float = lerpf(-0.44, 0.50, t2) * l_px * float(facing)
+		var sh2: float = _sheer(t2, b_px)
+		var kl2: float = _keel(t2, b_px)
+		upper.append(Vector2(x2, sh2 + (kl2 - sh2) * STRAKE_FRAC))
+		mid.append(Vector2(x2, kl2 - (kl2 - sh2) * UNDERSIDE_FRAC))
+		lower.append(Vector2(x2, kl2))
+	return [upper, mid, lower]
+
+
+## The square sail's belly: five points, deepening with the cloth that is set.
+## Below SAIL_LOW the foot is cut into scallops instead of a belly.
+func sail_fill_points(top: Vector2, width: float, height: float, facing: int,
+		billow: float, scallop: bool = false) -> PackedVector2Array:
+	var fwd: float = width * 0.5 * float(facing)
+	var aft: float = -width * 0.5 * float(facing)
+	var tl: Vector2 = top + Vector2(aft, 0.0)
+	var tr: Vector2 = top + Vector2(fwd, 0.0)
+	if scallop:
+		var pts := PackedVector2Array([tl, tr])
+		var steps: int = 8
+		for k in range(steps + 1):
+			var u: float = float(k) / float(steps)
+			var x: float = top.x + lerpf(fwd, aft, u) * 0.92
+			var dip: float = 0.86 + 0.10 * absf(sin(float(k) * PI / 2.0))
+			pts.append(Vector2(x, top.y + height * dip))
+		return pts
+	var br: Vector2 = top + Vector2(fwd * 0.92, height * 0.96)
+	var mid: Vector2 = top + Vector2(0.0, height * (0.98 + 0.14 * clampf(billow, 0.0, 1.0)))
+	var bl: Vector2 = top + Vector2(aft * 0.92, height * 0.96)
+	return PackedVector2Array([tl, tr, br, mid, bl])
+
+
+## The cloth set on a ship: `ship.sail` (or sail_hp in the sim), 0..1.
+func _sail_level(side: String) -> float:
+	var ship: Dictionary = _ship_dict(side)
+	if ship.is_empty():
+		return 1.0
+	return clampf(float(ship.get("sail", ship.get("sail_hp", 1.0))), 0.0, 1.0)
+
+
+## §1 — one square sail's craft as data: a belly highlight 18 % lighter than
+## the cloth, a trailing shadow lobe on the lee edge, a reef band at the foot
+## and a 1 px light edge on the sunward side. Below SAIL_LOW (0.35) the sail
+## scallops and loses the highlight.
+## { "sail_fill", "billow", "highlight", "scallop", "reef", "edge_px",
+##   "highlight_color", "lobe_color", "reef_color", "edge_color", "base" }
+func sail_spec(side: String, base: Color = C_SAIL) -> Dictionary:
+	var fill: float = _sail_level(side)
+	var low: bool = fill < SAIL_LOW
+	return {
+		"sail_fill": fill,
+		"billow": (0.55 + 0.45 * fill) if not low else clampf(fill / SAIL_LOW, 0.0, 1.0) * 0.35,
+		"highlight": not low,
+		"scallop": low,
+		"reef": true,
+		"edge_px": SAIL_EDGE_PX,
+		"highlight_color": _zone_color(base.lightened(SAIL_BELLY_LIGHTEN), side, 0.85),
+		"lobe_color": _zone_color(base.darkened(0.24), side, 0.55),
+		"reef_color": _zone_color(base.darkened(0.16), side, 0.82),
+		"edge_color": _zone_color(C_RIM.lightened(0.25), side, 0.85),
+		"base": _zone_color(base, side, 1.0)
+	}
+
+
+## §1 — masts and yards: a 2 px dark line with a 1 px light edge on the sunward
+## side, fighting tops drawn as small ellipses.
+func mast_spec() -> Dictionary:
+	return {
+		"dark_px": MAST_DARK_PX,
+		"light_px": MAST_LIGHT_PX,
+		"top": "ellipse",
+		"tops_per_mast": 1,
+		"dark_color": C_MAST.darkened(0.25),
+		"light_color": C_MAST.lightened(0.28)
+	}
+
+
+## The whole lighting block, published in state()["lighting"].
+func lighting_spec() -> Dictionary:
+	return {
+		"zones": HULL_ZONES,
+		"me": {"hull": hull_zone_spec("me"), "sail": sail_spec("me", C_SAIL)},
+		"them": {"hull": hull_zone_spec("them"), "sail": sail_spec("them", C_SAIL)},
+		"sail_level": {"me": _sail_level("me"), "them": _sail_level("them")},
+		"mast": mast_spec()
+	}
+
+
+## Ellipse perimeter (Godot has no draw_ellipse): n points around a centre.
+func _ellipse_points(center: Vector2, rx: float, ry: float, n: int = 14) -> PackedVector2Array:
+	var pts := PackedVector2Array()
+	for i in range(n):
+		var ang: float = TAU * float(i) / float(n)
+		pts.append(center + Vector2(cos(ang) * rx, sin(ang) * ry))
+	return pts
+
+
+## A four-point star for the muzzle flash: 8 vertices, outer/inner radius.
+func star_points(center: Vector2, r_out: float, r_in: float, points: int = 4,
+		rot: float = 0.0) -> PackedVector2Array:
+	var pts := PackedVector2Array()
+	for i in range(points * 2):
+		var ang: float = rot + TAU * float(i) / float(points * 2)
+		var rr: float = r_out if i % 2 == 0 else r_in
+		pts.append(center + Vector2(cos(ang), sin(ang)) * rr)
+	return pts
+
+
+# --------------------------------------------------------- §2 broadside feel --
+
+## The gun's caliber for the muzzle star: the ship def's cannon list, falling
+## back to a 12-pdr when a duel does not expose one.
+func _muzzle_caliber(side: String, gun: int) -> float:
+	if duel != null and duel.has_method("def_for"):
+		var d = duel.def_for(side)
+		if d is Dictionary:
+			var guns = (d as Dictionary).get("cannons", [])
+			if guns is Array and (guns as Array).size() > 0:
+				var idx: int = clampi(gun, 0, (guns as Array).size() - 1)
+				var g0 = (guns as Array)[idx]
+				if g0 is Dictionary:
+					return clampf(float((g0 as Dictionary).get("caliber", 12.0)), 3.0, 64.0)
+	return 12.0
+
+
+## §2 — the three-frame muzzle star, scaled by caliber.
+## { "frames", "stage_s", "caliber", "scale", "layers": [{name, color, scale, radius}] }
+func muzzle_star_spec(caliber: float = 12.0) -> Dictionary:
+	var scale: float = clampf(caliber / 12.0, 0.7, 1.6)
+	return {
+		"frames": STAR_FRAMES,
+		"stage_s": STAR_STAGE_S,
+		"caliber": caliber,
+		"scale": scale,
+		"layers": [
+			{"name": "outer", "color": Color(0.92, 0.52, 0.18), "scale": 1.0, "radius": 22.0 * scale},
+			{"name": "mid", "color": Color(0.94, 0.84, 0.42), "scale": 0.66, "radius": 15.0 * scale},
+			{"name": "core", "color": Color(0.94, 0.94, 0.86), "scale": 0.36, "radius": 8.0 * scale}
+		]
+	}
+
+
+## Which of the three star frames a puff is burning: 0, 1, 2, then -1.
+func muzzle_star_frame(sm: Dictionary) -> int:
+	var age: float = float(sm.get("t", -1.0))
+	if age < 0.0 or age >= STAR_STAGE_S * float(STAR_FRAMES):
+		return -1
+	return clampi(int(age / STAR_STAGE_S), 0, STAR_FRAMES - 1)
+
+
+## A smoke puff's radius at age t in 0..1: 6 px -> 26 px, monotonic.
+func smoke_puff_radius(t: float) -> float:
+	return lerpf(SMOKE_R0, SMOKE_R1, pow(clampf(t, 0.0, 1.0), 0.55))
+
+
+## A smoke puff's peak alpha at age t: 0.55 -> 0.0.
+func smoke_puff_alpha(t: float) -> float:
+	return SMOKE_ALPHA0 * clampf(1.0 - t, 0.0, 1.0)
+
+
+## §2 — a puff is three overlapping circles: core, mid, thin outer. Each circle
+## carries its own radius and alpha, so the bank can be counted and faded
+## without a renderer.
+func smoke_circles(sm: Dictionary) -> Array:
+	var u: float = clampf(float(sm.get("t", 0.0)) / maxf(float(sm.get("life", SMOKE_LIFE)), 0.001), 0.0, 1.0)
+	var drift: Vector2 = sm.get("drift", WIND_DRIFT)
+	var pos: Vector2 = (sm["pos"] as Vector2) + drift * u
+	var r: float = smoke_puff_radius(u)
+	var a: float = smoke_puff_alpha(u)
+	return [
+		{"kind": "core", "pos": pos, "r": r * 0.62, "alpha": a},
+		{"kind": "mid", "pos": pos + Vector2(r * 0.26, -r * 0.18), "r": r * 0.84, "alpha": a * 0.78},
+		{"kind": "outer", "pos": pos + Vector2(-r * 0.24, r * 0.14), "r": r, "alpha": a * 0.58}
+	]
+
+
+## The smoke alpha still on screen: the salvo's cloud density, summed.
+func smoke_total_alpha() -> float:
+	var total: float = 0.0
+	for sm in _smoke:
+		if float(sm.get("t", -1.0)) < 0.0:
+			continue
+		for circ in smoke_circles(sm):
+			total += float((circ as Dictionary)["alpha"])
+	return total
+
+
+## §2 — the screen shake a hit of `damage` throws: clamp(damage * 0.45, 6, 14).
+func shake_for(damage: float) -> float:
+	return clampf(damage * SHAKE_PER_DMG, SHAKE_MIN, SHAKE_MAX)
+
+
+## The shake still running: full at the hit, zero once SHAKE_DECAY_S has passed.
+func shake_value() -> float:
+	if _shake_t >= SHAKE_DECAY_S:
+		return 0.0
+	return _shake_amp * (1.0 - _shake_t / SHAKE_DECAY_S)
+
+
+## The world-space offset of this frame, in px, at most the shake amplitude.
+func shake_offset() -> Vector2:
+	var s: float = shake_value()
+	if s <= 0.001:
+		return Vector2.ZERO
+	var ph: float = _clock * 61.0
+	return Vector2(sin(ph) * s * 0.62, cos(ph * 1.63) * s * 0.42)
+
+
+## One hit = one shake of clamp(damage * 0.45, 6, 14) px decaying over 0.35 s
+## and a one-frame white flash at 0.35 on the hull that was struck.
+func _register_hit(from_side: String, damage: float) -> void:
+	_shake_amp = shake_for(damage)
+	_shake_t = 0.0
+	_flash = FLASH_ALPHA
+	_flash_side = "them" if from_side == "me" else "me"
+
+
+## How far a hull has sunk: 1.4 x her beam over SINK_TIME_S (3.5 s).
+func submerge_px(side: String) -> float:
+	var g: Dictionary = _ship_geom(side)
+	return SINK_SUBMERGE_BEAMS * float(g["B"]) * pow(_sink_frac(side, _dst()), 1.3)
+
+
+## The ship's screen transform: centre (with the sink offset), rotation and
+## alpha. Shared by the hull, the hit flash and the label so they cannot drift.
+func _ship_xform(side: String, g: Dictionary, st: Dictionary) -> Dictionary:
+	var b_px: float = float(g["B"])
+	var l_px: float = float(g["L"])
+	var facing: float = 1.0 if side == "me" else -1.0
+	var sink_f: float = _sink_frac(side, st)
+	var alpha: float = 1.0
+	var off := Vector2.ZERO
+	var extra_ang: float = 0.0
+	if sink_f > 0.0:
+		off.y += SINK_SUBMERGE_BEAMS * b_px * pow(sink_f, 1.3)
+		off.x -= facing * sink_f * l_px * 0.08
+		extra_ang = -facing * sink_f * 0.20
+		alpha = clampf(1.0 - maxf(0.0, sink_f - 0.5) / 0.5, 0.0, 1.0)
+	return {"center": (g["center"] as Vector2) + off, "ang": float(g["ang"]) + extra_ang,
+		"alpha": alpha, "off": off, "sink_f": sink_f}
+
+
+## §2 — how many planks a wreck throws: 12..18, derived from the hull's size so
+## the same ship always breaks the same way.
+func plank_count_for(g: Dictionary) -> int:
+	var span: int = PLANKS_MAX - PLANKS_MIN + 1
+	var k: int = int(round(float(g["L"]) + float(g["B"]) * 3.0)) % span
+	return PLANKS_MIN + k
+
+
+## §2 — the wreck goes over the side once: planks under gravity plus one foam
+## burst at the waterline.
+func _spawn_wreck(side: String, st: Dictionary) -> void:
+	var g: Dictionary = _ship_geom(side, st)
+	var n: int = plank_count_for(g)
+	var ctr: Vector2 = g["center"]
+	var l_px: float = float(g["L"])
+	var b_px: float = float(g["B"])
+	var facing: float = 1.0 if side == "me" else -1.0
+	for i in range(n):
+		var t: float = float(i) / float(maxi(n - 1, 1))
+		var px: float = ctr.x + (t - 0.5) * l_px * 0.80
+		var py: float = ctr.y - b_px * (0.10 + 0.35 * absf(_jit(i, 61)))
+		var vx: float = facing * (30.0 + 90.0 * absf(_jit(i, 62))) + _jit(i, 63) * 30.0
+		var vy: float = -(120.0 + 180.0 * absf(_jit(i, 64)))
+		_planks.append({
+			"side": side,
+			"pos": Vector2(px, py),
+			"vel": Vector2(vx, vy),
+			"t": 0.0,
+			"life": PLANK_LIFE + 0.35 * absf(_jit(i, 65)),
+			"len": 8.0 + 7.0 * absf(_jit(i, 66)),
+			"wid": 2.4 + 1.6 * absf(_jit(i, 67)),
+			"rot": _jit(i, 68) * 3.0,
+			"spin": _jit(i, 69) * 6.0,
+			"seed": i
+		})
+	var wl: Vector2 = g["waterline"]
+	_foam_bursts.append({
+		"side": side,
+		"pos": Vector2(wl.x, wl.y + b_px * 0.16),
+		"t": 0.0,
+		"life": 1.6,
+		"r0": 8.0,
+		"r1": l_px * 0.42,
+		"seed": 0 if side == "me" else 17
+	})
+
+
+# ---------------------------------------------------------- §4 readability ----
+
+## The hull fraction of a side, 0..1.
+func _hull_frac(side: String) -> float:
+	var s: Dictionary = _side(_dst(), side)
+	if s.is_empty():
+		return 0.0
+	return clampf(float(s.get("hull", 0.0)) / maxf(float(s.get("hull_max", 1.0)), 0.001), 0.0, 1.0)
+
+
+## The ghost hull chunk: when a hit lands the lost chunk is held at the old
+## fraction and drains to the new one over GHOST_DRAIN_S (0.6 s).
+func _update_ghost(dt: float) -> void:
+	var st: Dictionary = _dst()
+	for side in ["me", "them"]:
+		var s: Dictionary = _side(st, side)
+		if s.is_empty():
+			continue
+		var hf: float = _hull_frac(side)
+		var prev: float = float(_last_hull[side])
+		if prev < 0.0:
+			_last_hull[side] = hf
+			_ghost[side] = hf
+			_ghost_start[side] = hf
+			_ghost_target[side] = hf
+			_ghost_t[side] = GHOST_DRAIN_S
+			continue
+		if hf < prev - 0.0005:
+			# a hit landed: the drain starts from wherever the ghost is now
+			_ghost_start[side] = maxf(float(_ghost[side]), prev)
+			_ghost_target[side] = hf
+			_ghost_t[side] = 0.0
+			_last_hit_frac[side] = prev
+		elif hf > prev + 0.0005:
+			_last_hull[side] = hf
+			_ghost[side] = hf
+			_ghost_start[side] = hf
+			_ghost_target[side] = hf
+			_ghost_t[side] = GHOST_DRAIN_S
+			_last_hit_frac[side] = -1.0
+		_last_hull[side] = hf
+		var t: float = float(_ghost_t[side])
+		if t < GHOST_DRAIN_S:
+			t = minf(t + dt, GHOST_DRAIN_S)
+			_ghost_t[side] = t
+			_ghost[side] = lerpf(float(_ghost_start[side]), float(_ghost_target[side]), t / GHOST_DRAIN_S)
+			if t >= GHOST_DRAIN_S:
+				_ghost[side] = hf
+		else:
+			_ghost[side] = hf
+
+
+func ghost_frac(side: String) -> float:
+	return clampf(float(_ghost.get(side, 0.0)), 0.0, 1.0)
+
+
+func ghost_animating(side: String) -> bool:
+	return float(_ghost_t.get(side, GHOST_DRAIN_S)) < GHOST_DRAIN_S - 0.0001 \
+		and ghost_frac(side) > _hull_frac(side) + 0.0005
+
+
+## The hull bar's numeric labels: the percent and the raw count.
+func hull_label(side: String) -> String:
+	return "%d%%" % int(round(_hull_frac(side) * 100.0))
+
+
+func hull_value(side: String) -> String:
+	var s: Dictionary = _side(_dst(), side)
+	if s.is_empty():
+		return "0/0"
+	return "%d/%d" % [int(round(float(s.get("hull", 0.0)))), int(round(float(s.get("hull_max", 0.0))))]
+
+
+## §4 — one reload pip per gun: ready when the gun's share of the cycle has run
+## out, sweeping while its share sits between 0 and 1. At 75 % of a 4-gun
+## cycle that is three ready and one still loading.
+## [{ "index", "gun", "ready": bool, "sweep": float }]
+func pips_from(guns: int, reload: float, reload_max: float) -> Array:
+	var n: int = clampi(guns, 0, 12)
+	var frac: float = 1.0 if reload <= 0.0 else clampf(1.0 - reload / maxf(reload_max, 0.01), 0.0, 1.0)
+	var out: Array = []
+	for i in range(n):
+		var sweep: float = clampf(frac * float(n) - float(i), 0.0, 1.0)
+		out.append({"index": i, "gun": i, "ready": sweep >= 0.999, "sweep": sweep})
+	return out
+
+
+func pips_for(side: String) -> Array:
+	var s: Dictionary = _side(_dst(), side)
+	if s.is_empty():
+		return []
+	return pips_from(int(s.get("guns", 0)), float(s.get("reload", 0.0)),
+		float(s.get("reload_max", 1.0)))
+
+
+## §4 — the range marker as data: where the current range sits on the 25..400 m
+## band, the boarding zone and the number that rides with the marker.
+func range_frac(range_m: float) -> float:
+	return clampf((clampf(range_m, BOARD_ZONE_FROM, RANGE_MAX) - BOARD_ZONE_FROM)
+		/ (RANGE_MAX - BOARD_ZONE_FROM), 0.0, 1.0)
+
+
+func range_marker(range_m: float) -> Dictionary:
+	return {
+		"value_m": range_m,
+		"text": "%d m" % int(round(range_m)),
+		"frac": range_frac(range_m),
+		"zone_from": BOARD_ZONE_FROM,
+		"zone_to": BOARD_ZONE_TO,
+		"zone_frac0": range_frac(BOARD_ZONE_FROM),
+		"zone_frac1": range_frac(BOARD_ZONE_TO),
+		"hatched": true,
+		"hatch_lines": 5,
+		"marker": true
+	}
+
+
+## §4 — the fire smoke column: when fire passes 0.6 one column of rolling puffs
+## climbs off the hull for COLUMN_LIFE_S (3 s).
+func _update_columns(dt: float) -> void:
+	var st: Dictionary = _dst()
+	for side in ["me", "them"]:
+		for col in _columns:
+			if String((col as Dictionary)["side"]) == side:
+				(col as Dictionary)["t"] = float((col as Dictionary)["t"]) + dt
+		var live: bool = false
+		for i in range(_columns.size() - 1, -1, -1):
+			var c: Dictionary = _columns[i]
+			if float(c["t"]) >= float(c["life"]):
+				_columns.remove_at(i)
+		for c2 in _columns:
+			if String((c2 as Dictionary)["side"]) == side:
+				live = true
+		if _fire_level(side) > FIRE_COLUMN_AT and not live:
+			_columns.append({"side": side, "t": 0.0, "life": COLUMN_LIFE_S,
+				"n": COLUMN_PUFFS, "seed": 0 if side == "me" else 23})
+
+
+## The column's puffs at the column's current age: born low on the hull, each
+## one climbing and thinning as it goes. [{ "pos", "r", "alpha", "u" }]
+func column_puffs(col: Dictionary, g: Dictionary) -> Array:
+	var t: float = clampf(float(col.get("t", 0.0)) / maxf(float(col.get("life", COLUMN_LIFE_S)), 0.001), 0.0, 1.0)
+	var ctr: Vector2 = g["center"]
+	var b_px: float = float(g["B"])
+	var n: int = int(col.get("n", COLUMN_PUFFS))
+	var out: Array = []
+	for i in range(n):
+		var u: float = float(i) / float(maxi(n - 1, 1))
+		var age: float = clampf(t * 1.4 - u * 0.45, 0.0, 1.0)
+		var y: float = ctr.y - b_px * (0.20 + (1.55 + 0.45 * absf(_jit(i, 71))) * age)
+		var x: float = ctr.x + (u - 0.5) * float(g["L"]) * 0.42 \
+			+ sin(age * 4.0 + float(i)) * b_px * 0.10 + WIND_DRIFT.x * age * 0.08
+		var r: float = b_px * (0.10 + 0.34 * age) * (0.8 + 0.3 * absf(_jit(i, 72)))
+		out.append({"pos": Vector2(x, y), "r": r,
+			"alpha": (1.0 - age) * 0.55 * minf(1.0, 3.0 * t), "u": u})
+	return out
+
+
+## §3 — the clearance report for the log plate: hull, controls, viewport and
+## the gap to the button row, so the measured overlap can be tested.
+func log_clear_report() -> Dictionary:
+	var sz: Vector2 = _view_size()
+	var r: Rect2 = log_rect_at(sz)
+	var hull_r: Rect2 = _ship_rect(_geom_for(sz, "me"))
+	var band: Dictionary = _layout(sz)
+	var controls: Array = []
+	for id in band:
+		controls.append(band[id])
+	for id2 in _extra_layout(sz):
+		controls.append(_extra_layout(sz)[id2])
+	var hit_ctl: bool = false
+	for ctl in controls:
+		if r.intersects(ctl):
+			hit_ctl = true
+	var fire_r: Rect2 = band.get("fire", Rect2(0.0, sz.y - 28.0 - BTN_H, 1.0, BTN_H))
+	return {
+		"hull_clear": not r.intersects(hull_r),
+		"controls_clear": not hit_ctl,
+		"inside": Rect2(Vector2.ZERO, sz).encloses(r),
+		"gap": fire_r.position.y - r.end.y,
+		"hull_rect": _rect4(hull_r),
+		"rect": _rect4(r)
+	}
+
+
 ## Every ship colour goes through here: clamped to the 6..94 % lightness band
 ## and, while the enemy is being drawn, mixed toward the horizon haze.
 func _col(base: Color, a: float) -> Color:
@@ -1422,14 +2196,20 @@ func _draw_screen() -> void:
 		_draw_no_enemy(c, sz)
 		return
 	var st: Dictionary = _dst()
+	# wave 9 §2: the world shakes on every hit; the HUD is drawn unshaken
+	_shake_off = shake_offset()
+	c.draw_set_transform(_shake_off, 0.0, Vector2.ONE)
 	_draw_ship(c, "them", st)
 	_draw_ship(c, "me", st)
 	if _grapple_active():
 		_draw_grapple(c, st)
+	_draw_wreck(c, st)
+	_draw_columns(c, st)
 	_draw_smoke(c)
 	_draw_shots(c)
 	_draw_splashes(c)
 	_draw_splinters(c)
+	_draw_hit_flash(c, st)
 	_draw_pops(c)
 	_draw_hud(c, sz, st)
 
@@ -1561,36 +2341,29 @@ func _draw_sea(c: Control, sz: Vector2) -> void:
 ## drawn with _haze set, so every colour she uses is mixed toward the horizon.
 func _draw_ship(c: Control, side: String, st: Dictionary) -> void:
 	var g: Dictionary = _ship_geom(side, st)
-	var ctr: Vector2 = g["center"]
-	var l_px: float = g["L"]
+	var xf: Dictionary = _ship_xform(side, g, st)
+	var ctr: Vector2 = xf["center"]
+	var off: Vector2 = xf["off"]
 	var b_px: float = g["B"]
 	var facing: int = 1 if side == "me" else -1
 	var tint: Color = C_HULL_ME if side == "me" else C_HULL_THEM
-	var sink_f: float = _sink_frac(side, st)
-	var alpha: float = 1.0
-	var off := Vector2.ZERO
-	var extra_ang: float = 0.0
-	if sink_f > 0.0:
-		off.y += pow(sink_f, 1.3) * b_px * 2.7
-		off.x -= float(facing) * sink_f * l_px * 0.08
-		extra_ang = -float(facing) * sink_f * 0.20
-		alpha = clampf(1.0 - maxf(0.0, sink_f - 0.5) / 0.5, 0.0, 1.0)
+	var alpha: float = float(xf["alpha"])
 	_draw_shadow(c, side, g, alpha)
 	_draw_reflection(c, side, g, tint, alpha)
 	_haze = float(g["haze"])
-	c.draw_set_transform(ctr + off, float(g["ang"]) + extra_ang)
-	_draw_hull_local(c, g, facing, tint, alpha)
+	c.draw_set_transform(ctr + _shake_off, float(xf["ang"]))
+	_draw_hull_local(c, g, facing, tint, alpha, side)
 	_draw_bowsprit_local(c, g, facing, alpha)
 	_draw_masts_local(c, g, facing, alpha, side, st)
 	_draw_deck_crew(c, g, facing, side, alpha)
 	_draw_fire_local(c, g, facing, alpha, side)
 	_draw_holes_local(c, g, facing, alpha, side)
-	c.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	c.draw_set_transform(_shake_off, 0.0, Vector2.ONE)
 	_haze = 0.0
 	# foam collar on our waterline; hers is 0.7x, the wake of a further ship
 	_draw_foam(c, side, g, alpha)
 	var label: String = String((_side(st, side)).get("name", side)).to_upper()
-	var label_y: float = ctr.y + off.y - b_px * 2.45
+	var label_y: float = ctr.y - b_px * 2.45
 	c.draw_string(_font, Vector2(ctr.x - 120.0, label_y), label, HORIZONTAL_ALIGNMENT_CENTER, 240, 12,
 		Color(0.92, 0.90, 0.82, 0.85 * alpha))
 
@@ -1673,13 +2446,24 @@ func _draw_foam(c: Control, side: String, g: Dictionary, a: float) -> void:
 
 
 ## Hull, deck, wales, wale stripe, gunports and stern castle, in ship-local
-## space (origin on the waterline amidships, +x toward the enemy).
-func _draw_hull_local(c: Control, g: Dictionary, facing: int, tint: Color, a: float) -> void:
+## space (origin on the waterline amidships, +x toward the enemy). Wave 9 §1:
+## the hull is filled with THREE vertical zones — sunlit upper strake (+12 %),
+## mid body, shadowed underside (-22 % toward the water) — cut at a fixed
+## fraction of the local depth, then washed with the warm bounce of its own
+## flames when it is burning.
+func _draw_hull_local(c: Control, g: Dictionary, facing: int, tint: Color, a: float,
+		side: String = "me") -> void:
 	var l_px: float = g["L"]
 	var b_px: float = g["B"]
 	var tier: int = int(g["tier"])
 	var hull: PackedVector2Array = hull_points(Vector2.ZERO, l_px, b_px, facing)
-	c.draw_colored_polygon(hull, _col(tint, a))
+	# the three light zones: the colour list the tests read from hull_zone_spec
+	var zs: Dictionary = hull_zone_spec(side)
+	var zones: Array = hull_zone_polys(l_px, b_px, facing)
+	var fills: Array = zs["colors"]
+	for k in range(HULL_ZONES):
+		var fill: Color = fills[k]
+		c.draw_colored_polygon(zones[k], Color(fill.r, fill.g, fill.b, a))
 	var outline := hull.duplicate()
 	outline.append(hull[0])
 	c.draw_polyline(outline, _col(tint.lightened(0.50), a), 2.0)
@@ -1688,16 +2472,6 @@ func _draw_hull_local(c: Control, g: Dictionary, facing: int, tint: Color, a: fl
 	for i in range(11):
 		rim.append(hull[i])
 	c.draw_polyline(rim, _col(C_RIM.lerp(tint, 0.18), a * 0.92), RIM_PX)
-	# the underside takes the light out of it: a darker wedge under the waterline
-	var under := PackedVector2Array()
-	for iu in range(7):
-		var tu: float = lerpf(0.10, 0.90, float(iu) / 6.0)
-		under.append(Vector2(lerpf(-0.44, 0.50, tu) * l_px * float(facing),
-			b_px * 0.14 + sin(PI * tu) * b_px * 0.02))
-	for ik in range(7):
-		var tk: float = lerpf(0.90, 0.10, float(ik) / 6.0)
-		under.append(Vector2(lerpf(-0.44, 0.50, tk) * l_px * float(facing), _keel(tk, b_px)))
-	c.draw_colored_polygon(under, _col(tint.darkened(0.45), a * 0.55))
 	# deck: a lighter strip under the sheer, with plank seams
 	var deck := PackedVector2Array()
 	var n: int = 8
@@ -1768,6 +2542,10 @@ func _draw_hull_local(c: Control, g: Dictionary, facing: int, tint: Color, a: fl
 		Vector2(-0.50 * l_px * float(facing), b_px * 0.10),
 		Vector2(-0.44 * l_px * float(facing), b_px * 0.22)
 	]), _col(tint.darkened(0.15), a))
+	# wave 9 §1: a burning ship lights itself — a warm bounce wash over the hull
+	if bool(zs["bounce_on"]):
+		var bl: Color = zs["bounce"]
+		c.draw_colored_polygon(hull, Color(bl.r, bl.g, bl.b, float(zs["bounce_alpha"]) * a))
 
 
 ## Bowsprit plus the jib that sets between it and the foremast.
@@ -1791,6 +2569,7 @@ func _draw_masts_local(c: Control, g: Dictionary, facing: int, a: float, side: S
 	var b_px: float = g["B"]
 	var masts: int = int(g["masts"])
 	var struck: bool = _struck(side, st)
+	var ms: Dictionary = mast_spec()
 	var tops: Array = []
 	for i in range(masts):
 		var t2: float = (float(i) + 1.0) / (float(masts) + 1.0)
@@ -1798,38 +2577,78 @@ func _draw_masts_local(c: Control, g: Dictionary, facing: int, a: float, side: S
 		var by: float = _sheer(t2, b_px)
 		var mast_h: float = maxf(b_px * (1.35 + 0.45 * (1.0 - absf(t2 - 0.55) * 1.5)), b_px * 1.15)
 		var top := Vector2(bx, by - mast_h)
-		c.draw_line(Vector2(bx, by + b_px * 0.06), top, _col(C_MAST, a), maxf(2.0, b_px * 0.055))
+		# wave 9 §1: 2 px dark mast with a 1 px light edge on the sunward side
+		c.draw_line(Vector2(bx, by + b_px * 0.06), top,
+			_col(C_MAST.darkened(0.25), a), float(ms["dark_px"]))
+		c.draw_line(Vector2(bx + float(facing) * float(ms["light_px"]), by + b_px * 0.06),
+			top + Vector2(float(facing) * float(ms["light_px"]), 0.0),
+			_col(C_MAST.lightened(0.28), a * 0.85), float(ms["light_px"]))
 		c.draw_line(top + Vector2(0, mast_h * 0.06), top + Vector2(0, -mast_h * 0.20),
-			_col(C_MAST.darkened(0.12), a), maxf(1.5, b_px * 0.030))
-		# fighting top
-		c.draw_rect(Rect2(bx - b_px * 0.075, top.y + mast_h * 0.34, b_px * 0.15, b_px * 0.045),
-			_col(C_MAST.lightened(0.14), a))
-		tops.append({"x": bx, "y": top.y, "base": by})
+			_col(C_MAST.darkened(0.25), a), 2.0)
+		# fighting top: a small ellipse, lit on its sunward rim
+		var top_pos := Vector2(bx, top.y + mast_h * 0.36)
+		var top_e: PackedVector2Array = _ellipse_points(top_pos, b_px * 0.085, b_px * 0.030, 14)
+		c.draw_colored_polygon(top_e, _col(C_MAST.lightened(0.14), a))
+		c.draw_polyline(top_e, _col(C_RIM.lerp(C_MAST, 0.35), a * 0.70), 1.0)
+		tops.append({"x": bx, "y": top.y, "base": by, "top": top_pos})
 		# shrouds to both rails
 		for s in range(-1, 2):
 			var anchor := Vector2(bx + float(s) * l_px * 0.062 * float(facing), by + b_px * 0.03)
 			c.draw_line(top + Vector2(0, mast_h * 0.10), anchor, _col(C_RIG, a * 0.55), 1.0)
-		# three square sails on yards, belly shading and reef bands
+		# three square sails on yards: belly highlight, trailing shadow lobe,
+		# reef band at the foot, 1 px sunward edge. Below SAIL_LOW the cloth is
+		# gone: it scallops and loses the highlight.
+		var ss: Dictionary = sail_spec(side, C_SAIL)
+		var low: bool = bool(ss["scallop"])
+		var billow: float = float(ss["billow"])
 		for s2 in range(3):
 			var sy: float = by - mast_h * (0.30 + 0.235 * float(s2))
 			if sy < top.y + mast_h * 0.07:
 				continue
 			var yard_w: float = l_px * (0.32 - 0.055 * float(s2))
-			c.draw_line(Vector2(bx - yard_w * 0.5, sy), Vector2(bx + yard_w * 0.5, sy), _col(C_MAST, a), 2.0)
+			# yard: 2 px dark, 1 px light edge above it
+			c.draw_line(Vector2(bx - yard_w * 0.5, sy), Vector2(bx + yard_w * 0.5, sy),
+				_col(C_MAST.darkened(0.25), a), float(ms["dark_px"]))
+			c.draw_line(Vector2(bx - yard_w * 0.5, sy - float(ms["light_px"])),
+				Vector2(bx + yard_w * 0.5, sy - float(ms["light_px"])),
+				_col(C_MAST.lightened(0.28), a * 0.85), float(ms["light_px"]))
 			var sh: float = mast_h * 0.155
-			var sp: PackedVector2Array = sail_points(Vector2(bx, sy + 1.5), yard_w * 0.94, sh, facing)
 			var sail_col: Color = C_SAIL if s2 < 2 else C_SAIL_SHADE
+			var sp: PackedVector2Array = sail_fill_points(Vector2(bx, sy + 1.5),
+				yard_w * 0.94, sh, facing, billow, low)
 			c.draw_colored_polygon(sp, _col(sail_col, a))
-			var hi: PackedVector2Array = sail_points(Vector2(bx - 2.0 * float(facing), sy + 3.5),
-				yard_w * 0.52, sh * 0.70, facing)
-			c.draw_colored_polygon(hi, _col(sail_col.lightened(0.13), a * 0.85))
-			var lo := PackedVector2Array([sp[3], sp[4], sp[4] + Vector2(0, -sh * 0.16)])
-			c.draw_colored_polygon(lo, _col(sail_col.darkened(0.20), a * 0.75))
+			# the belly, 18 % lighter: an ellipse set toward the sunward side
+			var hc: Color = ss["highlight_color"]
+			if not low:
+				c.draw_colored_polygon(_ellipse_points(
+					Vector2(bx + yard_w * 0.10 * float(facing), sy + sh * (0.50 + 0.06 * billow)),
+					yard_w * 0.27 * (0.70 + 0.30 * billow), sh * 0.30 * (0.70 + 0.30 * billow), 16),
+					Color(hc.r, hc.g, hc.b, a * 0.85))
+			# trailing shadow lobe: the lee edge of the cloth turns away from the light
+			var lc: Color = ss["lobe_color"]
+			var lee: float = -float(facing)
+			c.draw_colored_polygon(PackedVector2Array([
+				Vector2(bx + lee * yard_w * 0.47, sy + sh * 0.06),
+				Vector2(bx + lee * yard_w * 0.44, sy + sh * 0.86),
+				Vector2(bx + lee * yard_w * 0.16, sy + sh * 0.92),
+				Vector2(bx + lee * yard_w * 0.10, sy + sh * 0.34)
+			]), Color(lc.r, lc.g, lc.b, a * 0.55))
+			# reef band at the foot
+			var rc: Color = ss["reef_color"]
+			c.draw_colored_polygon(PackedVector2Array([
+				Vector2(bx - yard_w * 0.45, sy + sh * 0.80),
+				Vector2(bx + yard_w * 0.45, sy + sh * 0.80),
+				Vector2(bx + yard_w * 0.45, sy + sh * 0.94),
+				Vector2(bx - yard_w * 0.45, sy + sh * 0.94)
+			]), Color(rc.r, rc.g, rc.b, a * 0.82))
 			var loop := sp.duplicate()
 			loop.append(sp[0])
 			c.draw_polyline(loop, _col(Color(0.45, 0.43, 0.38, 0.70), a), 1.0)
-			c.draw_line(Vector2(bx - yard_w * 0.40, sy + sh * 0.52),
-				Vector2(bx + yard_w * 0.40, sy + sh * 0.52), _col(sail_col.darkened(0.12), a * 0.65), 1.0)
+			# 1 px light edge down the sunward edge of the cloth
+			var ec: Color = ss["edge_color"]
+			c.draw_line(Vector2(bx + yard_w * 0.47, sy + 1.5),
+				Vector2(bx + yard_w * 0.43, sy + sh * (0.90 + 0.06 * billow)),
+				Color(ec.r, ec.g, ec.b, a * 0.90), float(ss["edge_px"]))
 		# the colours fly from the main mast
 		if i == clampi(masts / 2, 0, masts - 1):
 			_draw_colours(c, top + Vector2(0, -mast_h * 0.19), side, struck, a, facing)
@@ -1940,26 +2759,106 @@ func _draw_holes_local(c: Control, g: Dictionary, facing: int, a: float, side: S
 		c.draw_polyline(pts, _col(Color(0.55, 0.52, 0.45, 0.6), a), 1.0)
 
 
-## Muzzle smoke: bright flash for the first 0.12 s of a puff, then an expanding
-## grey cloud that drifts with the wind, rises and thins. It waits out the
-## volley stagger before it appears.
+## Muzzle smoke (wave 9 §2): each puff is a BANK of three overlapping circles
+## (core, mid, thin outer) that expand from SMOKE_R0 to SMOKE_R1 over SMOKE_LIFE,
+## drift on the wind (-13, -34) and fade 0.55 -> 0.0, so a four-gun salvo reads
+## as one rolling cloud. The first STAR_FRAMES frames of the flash draw a
+## three-layer muzzle star (white core, yellow mid, orange outer) scaled by the
+## gun's caliber. A puff waits out its gun's stagger before it appears.
 func _draw_smoke(c: Control) -> void:
 	for sm in _smoke:
 		if float(sm["t"]) < 0.0:
 			continue
-		var t: float = clampf(float(sm["t"]) / maxf(float(sm["life"]), 0.001), 0.0, 1.0)
-		var a: float = (1.0 - t) * (1.0 - t)
-		var drift: Vector2 = sm.get("drift", Vector2(10.0, -26.0))
-		var pos: Vector2 = sm["pos"] + drift * (t * 1.6) + Vector2(0, -6.0 * t)
-		if bool(sm["flash"]) and t < 0.30:
-			var ft: float = 1.0 - t / 0.30
-			var lead: float = 1.25 if bool(sm.get("lead", false)) else 0.75
-			c.draw_circle(pos, (5.0 + 30.0 * (1.0 - ft)) * lead, Color(0.94, 0.86, 0.52, 0.85 * ft))
-			c.draw_circle(pos, (3.0 + 14.0 * (1.0 - ft)) * lead, Color(0.94, 0.94, 0.80, 0.9 * ft))
-		var r: float = lerpf(float(sm["r0"]), float(sm["r1"]), pow(t, 0.55))
-		c.draw_circle(pos, r, Color(0.88, 0.88, 0.84, 0.32 * a))
-		c.draw_circle(pos + Vector2(r * 0.35, -r * 0.20), r * 0.62, Color(0.94, 0.94, 0.92, 0.36 * a))
-		c.draw_circle(pos + Vector2(-r * 0.30, r * 0.18), r * 0.46, Color(0.82, 0.82, 0.80, 0.24 * a))
+		for circ in smoke_circles(sm):
+			var cd: Dictionary = circ
+			var kind: String = String(cd["kind"])
+			var col := Color(0.90, 0.90, 0.86)
+			if kind == "mid":
+				col = Color(0.86, 0.86, 0.83)
+			elif kind == "outer":
+				col = Color(0.80, 0.80, 0.78)
+			c.draw_circle(cd["pos"], float(cd["r"]), Color(col.r, col.g, col.b, float(cd["alpha"])))
+		# the muzzle star burns IN FRONT of its own bank, for three frames
+		var frame: int = muzzle_star_frame(sm)
+		if frame >= 0:
+			var spec: Dictionary = muzzle_star_spec(float(sm.get("caliber", 12.0)))
+			var pos0: Vector2 = sm["pos"]
+			var fade: float = 1.0 - 0.26 * float(frame)
+			var rot: float = float(frame) * 0.42 + float(int(sm.get("gun", 0))) * 0.61
+			for layer in (spec["layers"] as Array):
+				var ld: Dictionary = layer
+				var lc: Color = ld["color"]
+				var rr: float = float(ld["radius"]) * fade
+				c.draw_colored_polygon(star_points(pos0, rr, rr * 0.34, 4, rot),
+					Color(lc.r, lc.g, lc.b, 0.92))
+
+
+## Wreck debris (wave 9 §2): the foam burst at the waterline when she goes down,
+## then the planks — 12..18 shards thrown off the hull, spinning as they fall
+## under gravity, each one leaving a small ripple where it hits the water.
+func _draw_wreck(c: Control, _st: Dictionary) -> void:
+	for fb in _foam_bursts:
+		var t: float = clampf(float(fb["t"]) / maxf(float(fb["life"]), 0.001), 0.0, 1.0)
+		var p: Vector2 = fb["pos"]
+		var r: float = lerpf(float(fb["r0"]), float(fb["r1"]), pow(t, 0.45))
+		var fade: float = 1.0 - t
+		c.draw_arc(p, r, PI + 0.08, TAU - 0.08, 22, Color(C_FOAM.r, C_FOAM.g, C_FOAM.b, 0.78 * fade), 3.2)
+		c.draw_arc(p, r * 0.66, PI + 0.20, TAU - 0.20, 18, Color(C_FOAM.r, C_FOAM.g, C_FOAM.b, 0.55 * fade), 2.0)
+		c.draw_line(p + Vector2(-r, 2.0), p + Vector2(r, 2.0), Color(C_FOAM.r, C_FOAM.g, C_FOAM.b, 0.60 * fade), 2.4)
+		for k in range(8):
+			var ang: float = PI + PI * (float(k) + 0.5) / 8.0
+			var rr: float = r * (0.55 + 0.55 * absf(_jit(k, 81)))
+			c.draw_circle(p + Vector2(cos(ang) * rr, sin(ang) * rr * 0.55 - 10.0 * t), 2.2,
+				Color(C_FOAM.r, C_FOAM.g, C_FOAM.b, 0.65 * fade))
+	for pl in _planks:
+		var t2: float = clampf(float(pl["t"]) / maxf(float(pl["life"]), 0.001), 0.0, 1.0)
+		var pa: float = 1.0 - t2 * t2
+		var p2: Vector2 = pl["pos"]
+		var wl_y: float = _waterline(String(pl["side"]), _view_size()) + 6.0
+		if p2.y > wl_y:
+			c.draw_arc(Vector2(p2.x, wl_y), 5.0 + 16.0 * t2, PI + 0.2, TAU - 0.2, 10,
+				Color(C_FOAM.r, C_FOAM.g, C_FOAM.b, 0.55 * pa), 1.6)
+		c.draw_set_transform(p2 + _shake_off, float(pl["rot"]), Vector2.ONE)
+		c.draw_rect(Rect2(-float(pl["len"]) * 0.5, -float(pl["wid"]) * 0.5,
+			float(pl["len"]), float(pl["wid"])), Color(0.48, 0.34, 0.19, pa))
+		c.draw_line(Vector2(-float(pl["len"]) * 0.5, -float(pl["wid"]) * 0.5),
+			Vector2(float(pl["len"]) * 0.5, -float(pl["wid"]) * 0.5),
+			Color(0.62, 0.47, 0.28, pa), 1.0)
+		c.draw_set_transform(_shake_off, 0.0, Vector2.ONE)
+
+
+## Fire smoke columns (wave 9 §4): once fire passes 0.6 a column of rolling
+## puffs climbs off the hull for COLUMN_LIFE_S (3 s).
+func _draw_columns(c: Control, st: Dictionary) -> void:
+	for col in _columns:
+		var side: String = String((col as Dictionary)["side"])
+		var g: Dictionary = _ship_geom(side, st)
+		var fade: float = 1.0 - clampf(float((col as Dictionary)["t"])
+			/ maxf(float((col as Dictionary)["life"]), 0.001), 0.0, 1.0)
+		for puff in column_puffs(col, g):
+			var pd: Dictionary = puff
+			var al: float = float(pd["alpha"]) * fade
+			if al <= 0.01:
+				continue
+			var pr: float = float(pd["r"])
+			c.draw_circle(pd["pos"], pr, Color(0.42, 0.42, 0.43, al))
+			c.draw_circle((pd["pos"] as Vector2) + Vector2(-pr * 0.25, -pr * 0.20),
+				pr * 0.62, Color(0.56, 0.56, 0.56, al * 0.8))
+
+
+## One frame of white on the hull that took the hit (wave 9 §2): the flash is
+## published as state()["flash"] and drawn over the struck hull at 0.35 alpha.
+func _draw_hit_flash(c: Control, st: Dictionary) -> void:
+	if _flash <= 0.0 or _flash_side == "":
+		return
+	var g: Dictionary = _ship_geom(_flash_side, st)
+	var xf: Dictionary = _ship_xform(_flash_side, g, st)
+	c.draw_set_transform((xf["center"] as Vector2) + _shake_off, float(xf["ang"]), Vector2.ONE)
+	var hull: PackedVector2Array = hull_points(Vector2.ZERO, float(g["L"]), float(g["B"]), int(g["facing"]))
+	c.draw_colored_polygon(hull, Color(0.94, 0.94, 0.92, _flash * float(xf["alpha"])))
+	c.draw_polyline(PackedVector2Array([hull[0], hull[5], hull[10]]),
+		Color(0.94, 0.94, 0.92, _flash * 1.2 * float(xf["alpha"])), 2.0)
+	c.draw_set_transform(_shake_off, 0.0, Vector2.ONE)
 
 
 func _draw_shots(c: Control) -> void:
@@ -2139,11 +3038,13 @@ func _draw_grapple(c: Control, st: Dictionary) -> void:
 
 
 func _draw_hud(c: Control, sz: Vector2, st: Dictionary) -> void:
+	# the HUD never shakes: the world shake was reset here
+	c.draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 	var me: Dictionary = _side(st, "me")
 	var them: Dictionary = _side(st, "them")
-	_draw_side_panel(c, Rect2(20.0, 16.0, 330.0, 84.0), me, true)
+	_draw_side_panel(c, Rect2(20.0, 16.0, 330.0, 84.0), me, true, "me")
 	# the enemy panel stops short of the X button in the top-right corner
-	_draw_side_panel(c, Rect2(sz.x - 430.0, 16.0, 330.0, 84.0), them, false)
+	_draw_side_panel(c, Rect2(sz.x - 430.0, 16.0, 330.0, 84.0), them, false, "them")
 	_draw_range_ribbon(c, sz, float(st.get("range", 0.0)))
 	# result banner
 	var ended: String = String(st.get("ended", ""))
@@ -2170,7 +3071,7 @@ func _draw_hud(c: Control, sz: Vector2, st: Dictionary) -> void:
 			HORIZONTAL_ALIGNMENT_CENTER, sz.x, 16, Color(0.94, 0.72, 0.35, minf(1.0, _hint_t)))
 
 
-func _draw_side_panel(c: Control, r: Rect2, s: Dictionary, mine: bool) -> void:
+func _draw_side_panel(c: Control, r: Rect2, s: Dictionary, mine: bool, side: String = "me") -> void:
 	c.draw_rect(r, C_BG)
 	c.draw_rect(Rect2(r.position, Vector2(4.0, r.size.y)), C_GOLD if mine else C_RED)
 	var name: String = String(s.get("name", "?")).to_upper()
@@ -2182,8 +3083,11 @@ func _draw_side_panel(c: Control, r: Rect2, s: Dictionary, mine: bool) -> void:
 			HORIZONTAL_ALIGNMENT_RIGHT, 96, 12, C_MUTED)
 	var bar_w: float = r.size.x - 28.0
 	var hull_f: float = clampf(float(s.get("hull", 0.0)) / maxf(float(s.get("hull_max", 1.0)), 0.001), 0.0, 1.0)
-	_bar(c, Rect2(r.position + Vector2(14.0, 26.0), Vector2(bar_w, 16.0)), hull_f,
-		C_GREEN if mine else C_RED, "HULL", "%d" % int(s.get("hull", 0)))
+	# wave 9 §4: the hull bar is current + ghost chunk + a tick at the last hit,
+	# with the numeric label on it. The ghost chunk drains over GHOST_DRAIN_S.
+	_hull_bar(c, Rect2(r.position + Vector2(14.0, 26.0), Vector2(bar_w, 16.0)), hull_f,
+		ghost_frac(side), float(_last_hit_frac.get(side, -1.0)),
+		C_GREEN if mine else C_RED, "HULL", hull_label(side), hull_value(side))
 	_bar(c, Rect2(r.position + Vector2(14.0, 46.0), Vector2(bar_w, 12.0)),
 		clampf(float(s.get("sail", 0.0)), 0.0, 1.0), Color(0.82, 0.80, 0.72), "SAIL",
 		"%d%%" % int(float(s.get("sail", 0.0)) * 100.0))
@@ -2194,18 +3098,64 @@ func _draw_side_panel(c: Control, r: Rect2, s: Dictionary, mine: bool) -> void:
 		C_GOLD if morale_f > 0.35 else C_RED)
 	c.draw_string(_font, r.position + Vector2(90.0, 71.0), "CREW %d" % int(s.get("crew", 0)),
 		HORIZONTAL_ALIGNMENT_LEFT, -1, 10, C_MUTED)
-	# reload pips: one per gun, filling from the left as the cycle runs down
-	var guns: int = mini(int(s.get("guns", 0)), 10)
-	var reload_max: float = maxf(float(s.get("reload_max", 1.0)), 0.01)
-	var frac: float = 1.0 if reload <= 0.0 else clampf(1.0 - reload / reload_max, 0.0, 1.0)
+	# wave 9 §4: one reload pip per gun under the bars — filled when the gun is
+	# loaded, a sweep on the one still loading — plus the ready count
+	var pips: Array = pips_from(int(s.get("guns", 0)), reload, float(s.get("reload_max", 1.0)))
 	var pip_w: float = 12.0
 	var pip_h: float = 10.0
-	for i in range(guns):
-		var ready: bool = float(i) < float(guns) * frac - 0.01
-		var col: Color = C_GOLD if ready else Color(0.30, 0.34, 0.36)
-		var px: float = r.position.x + r.size.x - 14.0 - float(guns - i) * (pip_w + 3.0)
-		c.draw_rect(Rect2(px, r.position.y + 60.0, pip_w, pip_h), Color(0.08, 0.11, 0.14, 0.95))
-		c.draw_rect(Rect2(px + 1.0, r.position.y + 61.0, pip_w - 2.0, pip_h - 2.0), col)
+	var ready_n: int = 0
+	for pip in pips:
+		var pd: Dictionary = pip
+		var i: int = int(pd["index"])
+		var sw: float = float(pd["sweep"])
+		if bool(pd["ready"]):
+			ready_n += 1
+		var px: float = r.position.x + r.size.x - 14.0 - float(pips.size() - i) * (pip_w + 3.0)
+		var py: float = r.position.y + 60.0
+		c.draw_rect(Rect2(px, py, pip_w, pip_h), Color(0.08, 0.11, 0.14, 0.95))
+		if sw > 0.01:
+			if bool(pd["ready"]):
+				c.draw_rect(Rect2(px + 1.0, py + 1.0, pip_w - 2.0, pip_h - 2.0), C_GOLD)
+			else:
+				# the gun still loading: the fill sweeps in from the left
+				var fw: float = (pip_w - 2.0) * sw
+				c.draw_rect(Rect2(px + 1.0, py + 1.0, fw, pip_h - 2.0), Color(0.80, 0.62, 0.28))
+				c.draw_line(Vector2(px + 1.0 + fw, py + 1.0), Vector2(px + 1.0 + fw, py + pip_h - 1.0),
+					Color(0.94, 0.90, 0.76, 0.95), 1.0)
+		else:
+			c.draw_rect(Rect2(px + 1.0, py + 1.0, pip_w - 2.0, pip_h - 2.0), Color(0.30, 0.34, 0.36))
+	var pips_w: float = float(pips.size()) * (pip_w + 3.0)
+	c.draw_string(_font, Vector2(r.position.x + r.size.x - 14.0 - pips_w - 4.0 - 92.0, r.position.y + 69.0),
+		"GUNS %d/%d" % [ready_n, pips.size()], HORIZONTAL_ALIGNMENT_RIGHT, 92, 9, C_MUTED)
+
+
+## The hull bar: current fill, the ghost chunk still draining to it, a tick at
+## the fraction the hull had before the last hit, and two numeric labels.
+func _hull_bar(c: Control, rect: Rect2, frac: float, ghost_f: float, tick_f: float,
+		color: Color, label: String, value: String, raw: String = "") -> void:
+	c.draw_rect(rect, Color(0.10, 0.13, 0.16, 0.92))
+	var inner: float = rect.size.x - 4.0
+	var w: float = clampf(frac, 0.0, 1.0) * inner
+	var gw: float = clampf(ghost_f, 0.0, 1.0) * inner
+	# the lost chunk, held at the old hull fraction while it drains
+	if gw > w + 0.5:
+		c.draw_rect(Rect2(rect.position + Vector2(2.0 + w, 2.0), Vector2(gw - w, rect.size.y - 4.0)),
+			Color(0.94, 0.72, 0.42, 0.62))
+	if w > 1.0:
+		c.draw_rect(Rect2(rect.position + Vector2(2, 2), Vector2(w, rect.size.y - 4.0)), color)
+	# the tick at the last hit: where the hull was before the shot landed
+	if tick_f >= 0.0:
+		var tx: float = rect.position.x + 2.0 + clampf(tick_f, 0.0, 1.0) * inner
+		c.draw_line(Vector2(tx, rect.position.y + 1.0), Vector2(tx, rect.end.y - 1.0),
+			Color(0.94, 0.90, 0.76, 0.95), 2.0)
+	c.draw_rect(rect, Color(0.45, 0.55, 0.58, 0.5), false, 1.0)
+	c.draw_string(_font, rect.position + Vector2(6.0, rect.size.y - 4.0), label,
+		HORIZONTAL_ALIGNMENT_LEFT, -1, 9, C_TEXT)
+	if raw != "":
+		c.draw_string(_font, rect.position + Vector2(32.0, rect.size.y - 4.0), raw,
+			HORIZONTAL_ALIGNMENT_LEFT, -1, 9, C_MUTED)
+	c.draw_string(_font, rect.position + Vector2(rect.size.x - 62.0, rect.size.y - 4.0), value,
+		HORIZONTAL_ALIGNMENT_RIGHT, 56, 10, C_TEXT)
 
 
 func _bar(c: Control, rect: Rect2, frac: float, color: Color, label: String, value: String) -> void:
@@ -2225,25 +3175,40 @@ func _draw_range_ribbon(c: Control, sz: Vector2, range_m: float) -> void:
 	var r := Rect2(sz.x * 0.5 - w * 0.5, 106.0, w, 34.0)
 	c.draw_rect(r, Color(0.06, 0.08, 0.11, 0.80))
 	c.draw_rect(r, Color(0.85, 0.69, 0.29, 0.35), false, 1.0)
+	var mk: Dictionary = range_marker(range_m)
 	var x0: float = r.position.x + 12.0
 	var x1: float = r.position.x + r.size.x - 12.0
 	var y: float = r.position.y + 18.0
 	c.draw_line(Vector2(x0, y), Vector2(x1, y), Color(0.55, 0.68, 0.72, 0.55), 2.0)
-	# boarding zone
-	var bx: float = _range_x(25.0, x0, x1)
-	var gx: float = _range_x(40.0, x0, x1)
-	c.draw_line(Vector2(bx, y - 5.0), Vector2(gx, y - 5.0), Color(0.85, 0.35, 0.25, 0.75), 4.0)
+	# boarding zone (wave 9 §4): a hatched red band, not a red tick
+	var zx0: float = x0 + float(mk["zone_frac0"]) * (x1 - x0)
+	var zx1: float = x0 + float(mk["zone_frac1"]) * (x1 - x0)
+	var zr := Rect2(zx0, y - 7.0, maxf(zx1 - zx0, 3.0), 14.0)
+	c.draw_rect(zr, Color(0.78, 0.29, 0.24, 0.30))
+	c.draw_rect(zr, Color(0.78, 0.29, 0.24, 0.80), false, 1.0)
+	var hatches: int = int(mk["hatch_lines"])
+	for k in range(hatches):
+		var u: float = (float(k) + 0.5) / float(hatches)
+		var hx: float = lerpf(zr.position.x + 1.0, zr.end.x - 1.0, u)
+		c.draw_line(Vector2(hx - 3.0, zr.end.y - 1.0), Vector2(hx + 3.0, zr.position.y + 1.0),
+			Color(0.88, 0.42, 0.34, 0.85), 1.2)
+	c.draw_string(_font, Vector2(zr.position.x - 6.0, zr.position.y - 2.0), "BOARD",
+		HORIZONTAL_ALIGNMENT_CENTER, maxf(zr.size.x + 12.0, 40.0), 8, Color(0.88, 0.52, 0.44, 0.9))
 	for tick in [25.0, 100.0, 200.0, 300.0, 400.0]:
 		var tx: float = _range_x(tick, x0, x1)
 		c.draw_line(Vector2(tx, y - 3.0), Vector2(tx, y + 3.0), Color(0.75, 0.72, 0.62, 0.7), 1.0)
 		c.draw_string(_font, Vector2(tx - 14.0, y + 14.0), "%d" % int(tick),
 			HORIZONTAL_ALIGNMENT_CENTER, 28, 8, C_MUTED)
-	var mx: float = _range_x(clampf(range_m, 25.0, 400.0), x0, x1)
+	# the current range: a triangle with its number riding beside it
+	var mx: float = x0 + float(mk["frac"]) * (x1 - x0)
 	c.draw_colored_polygon(PackedVector2Array([
-		Vector2(mx, y - 4.0), Vector2(mx - 6.0, y - 12.0), Vector2(mx + 6.0, y - 12.0)
+		Vector2(mx, y - 4.0), Vector2(mx - 6.0, y - 13.0), Vector2(mx + 6.0, y - 13.0)
 	]), C_GOLD)
-	c.draw_string(_font_bold, Vector2(r.position.x, r.position.y + 12.0), "%d m" % int(round(range_m)),
-		HORIZONTAL_ALIGNMENT_CENTER, r.size.x, 12, C_GOLD)
+	var label: String = String(mk["text"])
+	var lx: float = clampf(mx + 8.0, r.position.x + 4.0, r.end.x - 44.0)
+	c.draw_string(_font_bold, Vector2(lx, y - 5.0), label, HORIZONTAL_ALIGNMENT_LEFT, 40, 10, C_GOLD)
+	c.draw_string(_font_bold, Vector2(r.position.x, r.position.y + 12.0), "RANGE %s" % label,
+		HORIZONTAL_ALIGNMENT_CENTER, r.size.x, 11, C_GOLD)
 
 
 func _range_x(v: float, x0: float, x1: float) -> float:
