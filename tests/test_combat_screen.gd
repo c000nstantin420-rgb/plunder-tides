@@ -749,5 +749,245 @@ func _run() -> void:
 			"%.0f..%.0f x %.0f..%.0f" % [r9.position.x, r9.end.x, r9.position.y, r9.end.y])
 	s.close()
 
+	# ============ R. ballistics: a real screen-space parabola (wave 8) =====
+	# The shot used to be a flat line from the gunport to a fixed y. Now every
+	# ball is a parabola whose apex and flight time come off the range in
+	# metres, and its far end is a real point on the target's hull (a hit) or
+	# on HER waterline (a miss).
+	var d7b: Dictionary = build_duel(20260101)
+	var d7 = d7b["duel"]
+	s.open(d7)
+	await process_frame
+	s.root.size = Vector2(1280.0, 800.0)
+	s._relayout()
+	d7.set_range_m(200.0)
+	s._shoot("round")
+	ok(s._fx.size() == 4, "R1 a four-gun volley leaves four balls", str(s._fx.size()))
+	var tr: Dictionary = s.state()["traj"]
+	ok(tr.has("arc_h") and tr.has("flight_s") and tr.has("dashes"),
+		"R2 state() publishes arc_h, flight_s and dashes", str(tr.keys()))
+	ok(absf(float(tr["arc_h"]) - 44.0) < 0.01, "R3 a 200 m shot lifts its apex 44 px",
+		"%.2f" % float(tr["arc_h"]))
+	ok(absf(float(tr["flight_s"]) - 200.0 / 220.0) < 0.01, "R4 and flies for 0.909 s",
+		"%.3f" % float(tr["flight_s"]))
+	ok(int(tr["dashes"]) >= 6, "R5 the trail carries at least six dashes", str(tr["dashes"]))
+	ok(is_equal_approx(s.arc_height_for(10.0), 18.0), "R6 the apex never drops below 18 px",
+		"%.1f" % s.arc_height_for(10.0))
+	ok(is_equal_approx(s.arc_height_for(4000.0), 90.0), "R7 and never rises above 90 px",
+		"%.1f" % s.arc_height_for(4000.0))
+	ok(is_equal_approx(s.arc_height_for(300.0), 66.0), "R8 300 m lifts 66 px (0.22 * d)",
+		"%.1f" % s.arc_height_for(300.0))
+	ok(s.arc_height_for(300.0) > s.arc_height_for(100.0) and s.arc_height_for(100.0) > s.arc_height_for(50.0),
+		"R9 the apex grows with distance", "%.0f > %.0f > %.0f" % [s.arc_height_for(300.0), s.arc_height_for(100.0), s.arc_height_for(50.0)])
+	ok(is_equal_approx(s.flight_time_for(10.0), 0.45) and is_equal_approx(s.flight_time_for(100000.0), 1.5),
+		"R10 flight is clamped to 0.45..1.5 s",
+		"%.2f..%.2f" % [s.flight_time_for(10.0), s.flight_time_for(100000.0)])
+	ok(is_equal_approx(s.flight_time_for(220.0), 1.0), "R11 220 m flies for exactly one second",
+		"%.3f" % s.flight_time_for(220.0))
+	ok(s.flight_time_for(330.0) > s.flight_time_for(110.0), "R12 the flight grows with distance",
+		"%.2f > %.2f" % [s.flight_time_for(330.0), s.flight_time_for(110.0)])
+	var f0: Dictionary = s._fx[0]
+	var from0: Vector2 = f0["from"]
+	var to0: Vector2 = f0["to"]
+	var mid0: Vector2 = from0.lerp(to0, 0.5)
+	var apex0: Vector2 = s.ball_at(f0, 0.5)
+	ok(absf(apex0.x - mid0.x) < 0.001, "R13 the apex keeps the chord's x", "%.3f" % (apex0.x - mid0.x))
+	ok(absf((mid0.y - apex0.y) - float(f0["arc"])) < 0.001,
+		"R14 the apex is exactly `arc` px above the chord", "%.2f" % (mid0.y - apex0.y))
+	ok(float(f0["arc"]) >= 18.0 and float(f0["arc"]) <= 90.0, "R15 the drawn arc sits in 18..90 px",
+		"%.1f" % float(f0["arc"]))
+	ok(apex0.y < mid0.y - 10.0,
+		"R16 the ball leaves the straight line", "%.0f vs %.0f" % [apex0.y, mid0.y])
+	var max_err: float = 0.0
+	for k in range(11):
+		var tt: float = float(k) / 10.0
+		var expect: Vector2 = from0.lerp(to0, tt) + Vector2(0.0, -4.0 * float(f0["arc"]) * tt * (1.0 - tt))
+		max_err = maxf(max_err, s.ball_at(f0, tt).distance_to(expect))
+	ok(max_err < 0.001, "R17 eleven samples sit on the analytic parabola", "%.4f px" % max_err)
+	ok(absf(float(f0["dur"]) - float(tr["flight_s"])) < 0.001,
+		"R18 the ball's flight is state()['traj'].flight_s", "%.3f" % float(f0["dur"]))
+	var trail: Array = s.trail_points(f0, 0.8)
+	ok(trail.size() == int(Screen.TRAIL_DASHES) and trail.size() >= 6,
+		"R19 the trail carries 8 dashes", str(trail.size()))
+	var tr0: Dictionary = trail[0]
+	var trN: Dictionary = trail[trail.size() - 1]
+	ok(float(tr0["alpha"]) > float(trN["alpha"]) and float(trN["alpha"]) > 0.05,
+		"R20 the dashes fade with age but stay visible", "%.2f..%.2f" % [float(tr0["alpha"]), float(trN["alpha"])])
+	ok(float(tr0["alpha"]) <= 0.60, "R21 a dash is never brighter than the ball", "%.2f" % float(tr0["alpha"]))
+	var near_dash: Vector2 = tr0["pos"]
+	var dash_gap: float = near_dash.distance_to(s.ball_at(f0, 0.8))
+	ok(dash_gap < 0.12 * from0.distance_to(to0),
+		"R22 the nearest dash sits just behind the ball", "%.1f of %.0f px" % [dash_gap, from0.distance_to(to0)])
+	var trail_on: bool = true
+	var dash_above: int = 0
+	for di in range(trail.size()):
+		var p0: Vector2 = (trail[di] as Dictionary)["pos"]
+		var u0: float = 0.8 - minf(0.8, 0.55) * float(di + 1) / float(trail.size())
+		if s.ball_at(f0, u0).distance_to(p0) > 0.01:
+			trail_on = false
+		# and the trail rides the arc, not the chord
+		var frac0: float = clampf((p0.x - from0.x) / maxf(to0.x - from0.x, 0.001), 0.0, 1.0)
+		var chord0: Vector2 = from0.lerp(to0, frac0)
+		if p0.y < chord0.y - 1.0:
+			dash_above += 1
+	ok(trail_on, "R23 every dash lies on the same parabola", str(trail.size()))
+	ok(dash_above >= 6, "R24 at least six dashes ride above the chord", str(dash_above))
+	var layR: Dictionary = s.state()["layout"]
+	ok(layR.has("gunport_me") and layR.has("gunport_them") and layR.has("impact_them"),
+		"R25 layout publishes both gunports and impact_them", str(layR.keys()))
+	var gpR: Dictionary = layR["gunport_me"]
+	var gptR: Dictionary = layR["gunport_them"]
+	ok(float(gptR["y"]) < float(gpR["y"]), "R26 her gunport is the high one, ours the low one",
+		"%.0f vs %.0f" % [float(gptR["y"]), float(gpR["y"])])
+	ok(absf(float(gpR["y"]) - float(s._muzzle("me").y)) < 0.01,
+		"R27 the published gunport is the muzzle line", "%.1f" % float(gpR["y"]))
+	ok(absf(from0.y - float(gpR["y"])) < 0.01, "R28 the ball leaves exactly on the gunport line",
+		"%.1f" % from0.y)
+	var gun_l: float = float(s._ship_geom("me")["L"])
+	ok(absf(from0.x - float(gpR["x"])) <= 0.4 * gun_l, "R29 and from a gunport along her deck",
+		"%.0f px of %.0f" % [absf(from0.x - float(gpR["x"])), gun_l])
+	var hr: Array = (layR["them"] as Dictionary)["hull_rect"]
+	var hull_r := Rect2(float(hr[0]), float(hr[1]), float(hr[2]), float(hr[3]))
+	var impR: Dictionary = layR["impact_them"]
+	ok(hull_r.has_point(Vector2(float(impR["x"]), float(impR["y"]))),
+		"R30 the published impact point is inside her hull rect",
+		"%.0f,%.0f in %.0f..%.0f x %.0f..%.0f" % [float(impR["x"]), float(impR["y"]),
+			hull_r.position.x, hull_r.end.x, hull_r.position.y, hull_r.end.y])
+	var inside_all: bool = true
+	for gi in range(9):
+		var pg: Vector2 = s._impact_point("them", {"gun": gi, "ball": {"to": Vector2(120.0, 5.0)}})
+		if not hull_r.has_point(pg):
+			inside_all = false
+	ok(inside_all, "R31 every gun aims inside her hull rect", str(inside_all))
+	var imp_h: Vector2 = s._impact_point("them", {"gun": 0, "ball": {"to": Vector2(120.0, 0.0)}})
+	var imp_v: Vector2 = s._impact_point("them", {"gun": 0, "ball": {"to": Vector2(120.0, 9.0)}})
+	ok(absf(imp_h.y - imp_v.y) > 0.5 and imp_h.y > imp_v.y,
+		"R32 the impact height follows the shot's aim, not a fixed y",
+		"%.1f vs %.1f" % [imp_h.y, imp_v.y])
+	s._spawn_fx({"side": "me", "gun": 3, "hits": 1, "damage": 7.0, "kind": "round",
+		"range": 260.0, "ball": {"to": Vector2(260.0, 5.0)}})
+	var fh: Dictionary = s._fx[s._fx.size() - 1]
+	ok(hull_r.has_point(fh["to"]), "R33 a hit ends inside the target hull")
+	ok(is_equal_approx(float(fh["arc"]), 57.2), "R34 its arc is 0.22 * 260 = 57.2 px",
+		"%.2f" % float(fh["arc"]))
+	ok(absf(float(fh["dur"]) - 260.0 / 220.0) < 0.001, "R35 with a 1.18 s flight",
+		"%.3f" % float(fh["dur"]))
+	s._spawn_fx({"side": "me", "gun": 4, "hits": 0, "damage": 0.0, "kind": "round",
+		"range": 120.0, "ball": {"to": Vector2(120.0, 3.0)}})
+	var fm: Dictionary = s._fx[s._fx.size() - 1]
+	var her_wl: float = float(s._waterline("them", s._view_size())) + 6.0
+	var our_wl: float = float(s._waterline("me", s._view_size()))
+	ok(absf(float(fm["to"].y) - her_wl) < 0.01, "R36 a miss ends on HER waterline",
+		"%.1f vs %.1f" % [float(fm["to"].y), her_wl])
+	ok(float(fm["to"].y) < our_wl - 80.0, "R37 never on our own waterline for a far miss",
+		"%.1f vs %.1f" % [float(fm["to"].y), our_wl])
+	ok(float(fm["to"].x) > float(fh["to"].x), "R38 the miss lands past the impact, out over the water",
+		"%.0f > %.0f" % [float(fm["to"].x), float(fh["to"].x)])
+	ok(float(fm["to"].x) > hull_r.end.x, "R39 the miss comes down beyond her hull, in open water",
+		"%.0f > %.0f" % [float(fm["to"].x), hull_r.end.x])
+	var guard: int = 0
+	while guard < 200 and not bool(fm["done"]):
+		s._step_fx(0.05)
+		guard += 1
+	ok(bool(fm["done"]), "R40 the ball reaches the end of its arc", str(guard))
+	var at_end: bool = false
+	for spx in s._splash:
+		if (spx["pos"] as Vector2).distance_to(fm["to"]) < 0.01:
+			at_end = true
+	ok(at_end and s._splash.size() > 0, "R41 the splash is drawn at the parabola's far end",
+		str(s._splash.size()))
+	s.close()
+
+	# ============ S. the combat log gets its own plate (wave 8) =============
+	# Three lines on a dark rounded plate, bottom-left, 16 px above the FIRE
+	# row, 14 px text with a shadow, never touching a control.
+	s.open(d7)
+	await process_frame
+	s.root.size = Vector2(1280.0, 800.0)
+	s._relayout()
+	s._log_lines = ["Oldest: the plate lifts the log off the water.",
+		"Middle: sixteen pixels clear of the button row.",
+		"Newest: three lines, alpha one point oh."]
+	var stS: Dictionary = s.state()
+	var lr: Array = stS["log_rect"]
+	ok(lr.size() == 4, "S1 state() publishes log_rect as [x, y, w, h]", str(lr))
+	var lrect := Rect2(float(lr[0]), float(lr[1]), float(lr[2]), float(lr[3]))
+	ok(lrect.size.x > 100.0 and lrect.size.y > 20.0, "S2 the plate is a real panel",
+		"%.0fx%.0f" % [lrect.size.x, lrect.size.y])
+	ok(float(stS["log_plate_alpha"]) >= 0.72, "S3 the plate is at least 0.72 alpha",
+		"%.2f" % float(stS["log_plate_alpha"]))
+	var lsb: StyleBoxFlat = s._log_style()
+	ok(lsb.bg_color.a >= 0.72, "S4 the drawn panel carries that alpha", "%.2f" % lsb.bg_color.a)
+	ok(lsb.border_width_top == 1 and lsb.border_width_left == 1, "S5 a hairline 1 px border",
+		"%d" % lsb.border_width_top)
+	ok(lsb.corner_radius_top_left >= 8 and lsb.corner_radius_bottom_right >= 8,
+		"S6 the corners are rounded", "%d" % lsb.corner_radius_top_left)
+	ok(int(stS["log_font_px"]) == 14, "S7 the log text is 14 px", str(stS["log_font_px"]))
+	ok(absf(float(Screen.LOG_SHADOW_PX) - 2.0) < 0.001, "S8 and carries a 2 px shadow",
+		"%.1f" % float(Screen.LOG_SHADOW_PX))
+	var longest_w: float = 0.0
+	for line_s in s._log_lines:
+		longest_w = maxf(longest_w, s._font.get_string_size(String(line_s), HORIZONTAL_ALIGNMENT_LEFT, -1, 14).x)
+	ok(lrect.size.x >= longest_w + 2.0 * float(Screen.LOG_PAD_X) - 0.5,
+		"S9 the plate is sized to the longest line", "%.0f >= %.0f" % [lrect.size.x, longest_w])
+	var fire_r: Array = (stS["buttons"] as Dictionary)["FIRE"]
+	ok(absf(lrect.end.y - (float(fire_r[1]) - float(Screen.LOG_GAP_ABOVE_BTNS))) < 0.01,
+		"S10 the plate sits 16 px above the FIRE row",
+		"%.1f -> %.1f" % [lrect.end.y, float(fire_r[1])])
+	var touch: String = ""
+	for id_s in (stS["buttons"] as Dictionary):
+		var br_a: Array = (stS["buttons"] as Dictionary)[id_s]
+		var brr := Rect2(float(br_a[0]), float(br_a[1]), float(br_a[2]), float(br_a[3]))
+		if lrect.intersects(brr):
+			touch = String(id_s)
+	ok(touch == "", "S11 the plate intersects no button rect", touch)
+	ok(Rect2(Vector2.ZERO, s._view_size()).encloses(lrect), "S12 the plate is inside the viewport",
+		"%.0f..%.0f x %.0f..%.0f" % [lrect.position.x, lrect.end.x, lrect.position.y, lrect.end.y])
+	var rows: Array = stS["log_rows"]
+	ok(rows.size() == 3, "S13 exactly three rows are drawn", str(rows.size()))
+	ok(String((rows[0] as Dictionary)["text"]) == String(s._log_lines[2]),
+		"S14 the newest line is on top")
+	ok(String((rows[2] as Dictionary)["text"]) == String(s._log_lines[0]),
+		"S15 the oldest line is last")
+	ok(absf(float((rows[0] as Dictionary)["alpha"]) - 1.0) < 0.001
+		and absf(float((rows[1] as Dictionary)["alpha"]) - 0.8) < 0.001
+		and absf(float((rows[2] as Dictionary)["alpha"]) - 0.6) < 0.001,
+		"S16 the alpha runs 1.0 / 0.8 / 0.6 by age",
+		"%.1f/%.1f/%.1f" % [float((rows[0] as Dictionary)["alpha"]),
+			float((rows[1] as Dictionary)["alpha"]), float((rows[2] as Dictionary)["alpha"])])
+	var stacked: bool = true
+	for ri in range(1, rows.size()):
+		if float((rows[ri] as Dictionary)["y"]) <= float((rows[ri - 1] as Dictionary)["y"]):
+			stacked = false
+	ok(stacked, "S17 the rows stack downward", str(rows.size()))
+	var first_y: float = float((rows[0] as Dictionary)["y"])
+	ok(first_y > lrect.position.y and float((rows[2] as Dictionary)["y"]) < lrect.end.y,
+		"S18 every row baseline sits inside the plate",
+		"%.0f..%.0f in %.0f..%.0f" % [first_y, float((rows[2] as Dictionary)["y"]),
+			lrect.position.y, lrect.end.y])
+	s._log_lines = ["a", "b", "c", "d", "e"]
+	ok(s.log_rows().size() == 3, "S19 the plate never draws more than three rows",
+		str(s.log_rows().size()))
+	s._log_lines = ["Oldest: the plate lifts the log off the water.",
+		"Middle: sixteen pixels clear of the button row.",
+		"Newest: three lines, alpha one point oh."]
+	for fS in [Vector2(700.0, 500.0), Vector2(1920.0, 1080.0), Vector2(1024.0, 768.0)]:
+		var szS: Vector2 = fS
+		var lrs: Rect2 = s.log_rect_at(szS)
+		var clear_of: bool = true
+		var ctl: Dictionary = s._extra_layout(szS)
+		for idS2 in ctl:
+			if lrs.intersects(ctl[idS2]):
+				clear_of = false
+		var bandS: Dictionary = s._layout(szS)
+		for idS3 in bandS:
+			if lrs.intersects(bandS[idS3]):
+				clear_of = false
+		ok(clear_of, "S20 the plate clears every control at %dx%d" % [int(szS.x), int(szS.y)],
+			"%.0f..%.0f x %.0f..%.0f" % [lrs.position.x, lrs.end.x, lrs.position.y, lrs.end.y])
+		ok(Rect2(Vector2.ZERO, szS).encloses(lrs),
+			"S21 the plate stays inside a %dx%d viewport" % [int(szS.x), int(szS.y)])
+	s.close()
+
 	print("RESULT passes=%d fails=%d" % [passes, fails])
 	quit(0 if fails == 0 else 1)

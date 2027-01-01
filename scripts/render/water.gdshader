@@ -38,14 +38,15 @@ uniform vec3 shallow_color : source_color = vec3(0.100, 0.350, 0.380);
 uniform vec3 reef_color : source_color = vec3(0.200, 0.620, 0.580);
 uniform vec3 sky_color : source_color = vec3(0.260, 0.430, 0.510);
 uniform vec3 sun_color : source_color = vec3(1.000, 0.930, 0.800);
-uniform vec3 foam_color : source_color = vec3(0.780, 0.830, 0.820);
+// ocean.FOAM_COLOR: every channel above 0.80, the brightest under 0.94
+uniform vec3 foam_color : source_color = vec3(0.890, 0.930, 0.930);
 // the far rim of the sheet fades to this so the sea never ends in a hard line
 uniform vec3 haze_color : source_color = vec3(0.620, 0.660, 0.720);
 
 // ----- wave / weather --------------------------------------------------------
 uniform float wave_amp = 1.0;       // multiplier on the ocean.gd amplitude sum
 uniform float wave_speed = 1.0;     // wave clock multiplier while `time` is 0
-uniform float foam_amount = 0.85;
+uniform float foam_amount = 1.0;    // foam intensity (1.0 = the tuned mask)
 // Direction *towards* the sun. Set by water_body.set_sun(azimuth, elevation);
 // 12 deg east of north at 30 deg up reproduces the shipped golden-hour vector.
 uniform vec3 light_dir = vec3(0.180, 0.500, -0.847);
@@ -60,8 +61,22 @@ const float AMP_SUM = 1.98;         // ocean.AMP_SUM
 const float AMP_NORM = 0.7018;      // 1 / (1 + AMP_MOD_K * 0.5), AMP_MOD_K = 0.85
 const float CREST_THRESHOLD = 0.48; // ocean.CREST_THRESHOLD
 const float CREST_FULL = 0.76;      // ocean.CREST_FULL
-const float WHITECAP_SLOPE = 0.18;  // ocean.WHITECAP_SLOPE
-const float WHITECAP_SLOPE_FULL = 0.31; // ocean.WHITECAP_SLOPE_FULL
+const float WHITECAP_SLOPE = 0.275;  // ocean.WHITECAP_SLOPE (hardened in wave 8)
+const float WHITECAP_SLOPE_FULL = 0.385; // ocean.WHITECAP_SLOPE_FULL
+const float WHITECAP_GATE_POWER = 2.5;   // ocean.WHITECAP_GATE_POWER
+const float FOAM_ALPHA_LO = 0.14;   // ocean.FOAM_ALPHA_LO
+const float FOAM_ALPHA_HI = 0.52;   // ocean.FOAM_ALPHA_HI
+const float FOAM_EMIT = 0.90;       // ocean.FOAM_EMIT — foam lights itself
+const float FOAM_SPEC_KILL = 0.85;  // ocean.FOAM_SPEC_KILL — foam is not a mirror
+const float CREST_STREAK_REL = 0.70;    // ocean.CREST_STREAK_REL (top 30 % of a crest)
+const float CREST_STREAK_PERIOD = 5.2;  // ocean.CREST_STREAK_PERIOD, metres across
+const float CREST_STREAK_SHARP = 0.64;  // ocean.CREST_STREAK_SHARP
+const float CREST_STREAK_SALT = 13.7;   // ocean.CREST_STREAK_SALT
+const float GLINT_BROAD_EXP = 42.0;     // ocean.GLINT_BROAD_EXP — 20.8 deg FWHM
+const float GLINT_CORE_EXP = 900.0;     // ocean.GLINT_CORE_EXP — glitter
+const float GLINT_BROAD_WEIGHT = 0.42;  // ocean.GLINT_BROAD_WEIGHT
+const float GLINT_CORE_WEIGHT = 0.95;   // ocean.GLINT_CORE_WEIGHT
+const float GLINT_FLOOR = 0.55;         // ocean.GLINT_FLOOR
 const float CHOP_WIND_START = 2.0;  // ocean.CHOP_WIND_START
 const float CHOP_WIND_FULL = 18.0;  // ocean.CHOP_WIND_FULL
 const float CHOP_AMP_SUM = 0.28;    // ocean.CHOP_AMP_SUM
@@ -77,6 +92,11 @@ varying float v_depth;    // vertex colour R
 varying float v_shore;    // vertex colour G
 varying float v_seed;     // vertex colour B
 varying vec2 v_world;
+varying float v_rel0;   // sin(phase) of the 62 m swell: the crest the streaks sit on
+varying vec2 v_wp;      // warped sample position (smooth: 90 / 250 m cells)
+varying vec4 v_gain;    // the four swell-group gains (smooth: 312 m cells)
+varying vec2 v_jx;      // d(warp)/dx (the phase gradient the warp adds)
+varying vec2 v_jz;      // d(warp)/dz
 varying vec3 v_nrm;
 varying float v_dist;     // camera distance in metres (horizon haze)
 
@@ -156,28 +176,35 @@ float wave_clock() {
 
 // --------------------------------------------------------------------------- waves
 
-// One Gerstner component. Adds to the displaced position and to both surface
-// tangents; `scale` carries wind_scale * wave_amp * AMP_NORM, `gain` the local
-// swell-group multiplier and the LOD fade.
+// One Gerstner component. `scale` carries wind_scale * wave_amp * AMP_NORM for
+// the *position*, `nscale` the same for the *tangents* only, `gain` the local
+// swell-group multiplier. The split exists because the mesh under-samples the
+// short octaves: their geometry is LOD-faded (they would shimmer), but the
+// whitecap gate reads the slope, so the shading normal keeps them at full
+// amplitude. Dropping them from the normal cost the shader two thirds of its
+// whitecaps at gameplay distance (3 % of the frame passed the gate where the
+// field's own slope said 10 %).
 void gerstner(vec2 dir, float wl, float amp, float steep, vec2 p, float t, float scale,
-		float gain, inout vec3 pos, inout vec3 tx, inout vec3 tz) {
+		float nscale, float gain, inout vec3 pos, inout vec3 tx, inout vec3 tz) {
 	float k = TAU_F / wl;
 	float omega = sqrt(GRAV * k);
 	float ph = k * dot(dir, p) - omega * t;
 	float s = sin(ph);
 	float c = cos(ph);
 	float a = amp * scale * gain;
+	float an = amp * scale * nscale * gain;
 	float hd = steep / (k * 4.0) * scale * gain;   // horizontal pinch, metres
+	float hn = steep / (k * 4.0) * scale * nscale * gain;
 	pos.x += hd * dir.x * c;
 	pos.z += hd * dir.y * c;
 	pos.y += a * s;
 	// d/dx and d/dz of the displaced surface (see ocean.gd normal())
-	tx.x -= hd * k * dir.x * dir.x * s;
-	tx.z -= hd * k * dir.x * dir.y * s;
-	tz.x -= hd * k * dir.x * dir.y * s;
-	tz.z -= hd * k * dir.y * dir.y * s;
-	tx.y += a * k * dir.x * c;
-	tz.y += a * k * dir.y * c;
+	tx.x -= hn * k * dir.x * dir.x * s;
+	tx.z -= hn * k * dir.x * dir.y * s;
+	tz.x -= hn * k * dir.x * dir.y * s;
+	tz.z -= hn * k * dir.y * dir.y * s;
+	tx.y += an * k * dir.x * c;
+	tz.y += an * k * dir.y * c;
 }
 
 void vertex() {
@@ -190,7 +217,8 @@ void vertex() {
 	// past ~120 m of camera distance; fade it instead of letting it shimmer.
 	float cam_dist = length((VIEW_MATRIX * vec4(w, 1.0)).xyz);
 	float lod = mix(0.18, 1.0, 1.0 - smoothstep(90.0, 210.0, cam_dist));
-	// the chop train is short: it lives in the near field only
+	// the chop train is short: its geometry lives in the near field only (the
+	// normal keeps it — see gerstner())
 	float clod = 1.0 - smoothstep(95.0, 175.0, cam_dist);
 
 	vec3 pos = vec3(p.x, 0.0, p.y);
@@ -202,21 +230,23 @@ void vertex() {
 	float g1 = amp_mod(p, vec2(-19.4, 5.2));
 	float g2 = amp_mod(p, vec2(41.0, -12.3));
 	float g3 = amp_mod(p, vec2(-7.6, -33.1));
-	gerstner(vec2(0.9397, 0.3420), 62.0, 1.10, 0.75, wp, t, scale, g0, pos, tx, tz);
-	gerstner(vec2(0.8192, -0.5736), 27.0, 0.55, 0.62, wp, t, scale, g1, pos, tx, tz);
-	gerstner(vec2(0.9848, 0.1736), 11.5, 0.24, 0.45, wp, t, scale, g2, pos, tx, tz);
-	gerstner(vec2(0.5736, 0.8192), 4.2, 0.09, 0.30, wp, t, scale * lod, g3, pos, tx, tz);
+	gerstner(vec2(0.9397, 0.3420), 62.0, 1.10, 0.75, wp, t, scale, 1.0, g0, pos, tx, tz);
+	gerstner(vec2(0.8192, -0.5736), 27.0, 0.55, 0.62, wp, t, scale, 1.0, g1, pos, tx, tz);
+	gerstner(vec2(0.9848, 0.1736), 11.5, 0.24, 0.45, wp, t, scale, 1.0, g2, pos, tx, tz);
+	gerstner(vec2(0.5736, 0.8192), 4.2, 0.09, 0.30, wp, t, scale * lod, 1.0 / max(lod, 0.02), g3,
+			pos, tx, tz);
 
 	// wind-aligned chop: ocean.CHOP_WAVES — short wind sea, no phase warp
 	float cs = chop_scale() * wave_amp * clod;
 	if (cs > 0.0001) {
 		vec2 wd = wind_vec();
+		float cn = 1.0 / max(clod, 0.02);
 		gerstner(vec2(wd.x * cos(-0.384) - wd.y * sin(-0.384),
-				wd.x * sin(-0.384) + wd.y * cos(-0.384)), 14.0, 0.14, 0.22, p, t, cs, 1.0, pos, tx, tz);
+				wd.x * sin(-0.384) + wd.y * cos(-0.384)), 14.0, 0.14, 0.22, p, t, cs, cn, 1.0, pos, tx, tz);
 		gerstner(vec2(wd.x * cos(0.157) - wd.y * sin(0.157),
-				wd.x * sin(0.157) + wd.y * cos(0.157)), 9.5, 0.09, 0.22, p, t, cs, 1.0, pos, tx, tz);
+				wd.x * sin(0.157) + wd.y * cos(0.157)), 9.5, 0.09, 0.22, p, t, cs, cn, 1.0, pos, tx, tz);
 		gerstner(vec2(wd.x * cos(0.663) - wd.y * sin(0.663),
-				wd.x * sin(0.663) + wd.y * cos(0.663)), 7.0, 0.05, 0.18, p, t, cs, 1.0, pos, tx, tz);
+				wd.x * sin(0.663) + wd.y * cos(0.663)), 7.0, 0.05, 0.18, p, t, cs, cn, 1.0, pos, tx, tz);
 	}
 
 	// ceiling with the group gain at its theoretical peak, so v_rel stays
@@ -224,10 +254,24 @@ void vertex() {
 	// below keep the same meaning they had before the gain existed.
 	float maxh = max(0.001, (AMP_SUM + CHOP_AMP_SUM * cs) * wave_amp * wind_scale());
 	v_rel = pos.y / maxh;
+	// The 62 m component's own phase (ocean.crest_rel): 1 on its crest, -1 in its
+	// trough. The crest streaks are gated on this rather than on v_rel, because
+	// the summed surface tops out near 0.8 of the theoretical ceiling and a
+	// "top 30 % of a crest" gate on v_rel would never open.
+	v_rel0 = sin((TAU_F / 62.0) * dot(vec2(0.9397, 0.3420), wp)
+			- sqrt(GRAV * (TAU_F / 62.0)) * t);
 	v_depth = clamp(COLOR.r, 0.0, 1.0);
 	v_shore = clamp(COLOR.g, 0.0, 1.0);
 	v_seed = clamp(COLOR.b, 0.0, 1.0);
 	v_world = p;
+	v_wp = wp;
+	v_gain = vec4(g0, g1, g2, g3);
+	// d(warp)/d(x), d(warp)/d(z) by central differences, 0.5 m step (ocean.gd:
+	// warp_jacobian). The warp cell is 90-250 m, so this is well inside its linear
+	// region and interpolates without error.
+	const float WE = 0.5;
+	v_jx = (warp_field(p + vec2(WE, 0.0)) - warp_field(p - vec2(WE, 0.0))) / (2.0 * WE);
+	v_jz = (warp_field(p + vec2(0.0, WE)) - warp_field(p - vec2(0.0, WE))) / (2.0 * WE);
 	v_nrm = normalize(cross(tz, tx));
 	v_dist = cam_dist;
 
@@ -236,6 +280,94 @@ void vertex() {
 	VERTEX.x += pos.x - w.x;
 	VERTEX.y += pos.y - w.y;
 	VERTEX.z += pos.z - w.z;
+}
+
+// ocean.gd: crest_streak() — a line along the dominant swell direction on the
+// top 30 % of a crest, so the swell still reads between whitecaps. Same
+// constants as the GDScript; the break-up hash is this shader's own (see
+// warp_field), so the segments differ by a phase while the ridge period, the
+// crest gate and the direction are identical. `rel` is v_rel0 (the 62 m
+// component's own sin(phase)), passed in.
+float crest_streak_field(vec2 p, float t, float rel) {
+	if (rel < CREST_STREAK_REL) {
+		return 0.0;
+	}
+	vec2 d = vec2(0.9397, 0.3420);          // ocean.WAVES[0].dir
+	vec2 n = vec2(-d.y, d.x);
+	float across = dot(p, n);
+	float along = dot(p, d);
+	float ridge = 0.5 + 0.5 * cos(TAU_F * across / CREST_STREAK_PERIOD);
+	float core = smoothstep(1.0 - CREST_STREAK_SHARP, 1.0, ridge);
+	float top = smoothstep(CREST_STREAK_REL, CREST_STREAK_REL + 0.18, rel);
+	float brk = vnoise(vec2(along * 0.09, across * 0.42) + vec2(t * 0.06, CREST_STREAK_SALT));
+	float wind_gain = 0.55 + 0.45 * smoothstep(2.0, 12.0, wind_speed);
+	return clamp(top * core * (0.35 + 0.65 * smoothstep(0.35, 0.72, brk)) * wind_gain, 0.0, 1.0);
+}
+
+// ocean.gd: slope() evaluated per pixel. The interpolated vertex normal is fatal
+// for the whitecap gate: a crest is 11.5 m long and the grid cell is 3.3 m, so the
+// average of the four corner normals at a cell centre is far too flat. Measured at
+// wind 16, 22 % of the water is steep enough to foam but only 5.8 % of cell centres
+// kept that slope after averaging — the 4x loss that left the frame foam-free while
+// the mask covered 10 % of the sea. The warp and the group gains arrive as varyings
+// (smooth at 90-312 m), so this costs seven sin/cos pairs and no extra noise.
+// One wave component's contribution to the two surface tangents (ocean.gd
+// normal()): the horizontal pinch enters tx.x / tx.z / tz.x / tz.z, the height
+// enters tx.y / tz.y. gx / gz are d(phi)/d(x), d(phi)/d(z) over k, i.e. the wave
+// direction with the warp Jacobian folded in.
+void jac_add(vec2 dir, float wl, float amp, float steep, float gain, float scale, vec2 q,
+		float t, vec2 gxgz, inout vec3 tx, inout vec3 tz) {
+	float k = TAU_F / wl;
+	float ph = k * dot(dir, q) - sqrt(GRAV * k) * t;
+	float s = sin(ph);
+	float c = cos(ph);
+	float a = amp * scale * gain;
+	float hd = steep / (k * 4.0) * scale * gain;   // horizontal pinch, metres
+	float gx = gxgz.x;
+	float gz = gxgz.y;
+	tx.x -= hd * k * gx * gx * s;
+	tx.z -= hd * k * gx * gz * s;
+	tz.x -= hd * k * gz * gx * s;
+	tz.z -= hd * k * gz * gz * s;
+	tx.y += a * k * gx * c;
+	tz.y += a * k * gz * c;
+}
+
+// ocean.gd: slope() evaluated per pixel — the tangent of the angle between the
+// displaced surface and the horizontal. The interpolated vertex normal cannot do
+// this: a crest is 11.5 m long, the grid cell is 3.3 m, and averaging four corner
+// normals at a cell centre is fatal (measured at wind 16: 22 % of the water is
+// steep enough to foam, only 5.8 % of cell centres kept that slope). The pinch
+// matters twice over — it drops n_y on the crest face and its off-diagonal terms
+// tilt the tangents, which is what makes a cap sit on the crest. The warp and the
+// group gains arrive as varyings (smooth at 90-312 m), so this costs seven
+// sin/cos pairs and no extra noise per pixel.
+float surface_slope(vec2 p, vec2 wp, float t, vec4 gain, vec2 jx, vec2 jz, bool short_bands) {
+	float scale = wave_amp * wind_scale() * AMP_NORM;
+	vec3 tx = vec3(1.0, 0.0, 0.0);
+	vec3 tz = vec3(0.0, 0.0, 1.0);
+	vec2 d0 = vec2(0.9397, 0.3420);
+	vec2 d1 = vec2(0.8192, -0.5736);
+	vec2 d2 = vec2(0.9848, 0.1736);
+	vec2 d3 = vec2(0.5736, 0.8192);
+	jac_add(d0, 62.0, 1.10, 0.75, gain.x, scale, wp, t, vec2(d0.x + dot(d0, jx), d0.y + dot(d0, jz)), tx, tz);
+	jac_add(d1, 27.0, 0.55, 0.62, gain.y, scale, wp, t, vec2(d1.x + dot(d1, jx), d1.y + dot(d1, jz)), tx, tz);
+	jac_add(d2, 11.5, 0.24, 0.45, gain.z, scale, wp, t, vec2(d2.x + dot(d2, jx), d2.y + dot(d2, jz)), tx, tz);
+	if (short_bands) {
+		jac_add(d3, 4.2, 0.09, 0.30, gain.w, scale, wp, t, vec2(d3.x + dot(d3, jx), d3.y + dot(d3, jz)), tx, tz);
+	}
+	float cs = chop_scale() * wave_amp;
+	if (short_bands && cs > 0.0001) {
+		vec2 wd = wind_vec();
+		vec2 c0 = vec2(wd.x * cos(-0.384) - wd.y * sin(-0.384), wd.x * sin(-0.384) + wd.y * cos(-0.384));
+		vec2 c1 = vec2(wd.x * cos(0.157) - wd.y * sin(0.157), wd.x * sin(0.157) + wd.y * cos(0.157));
+		vec2 c2 = vec2(wd.x * cos(0.663) - wd.y * sin(0.663), wd.x * sin(0.663) + wd.y * cos(0.663));
+		jac_add(c0, 14.0, 0.14, 0.22, cs, 1.0, p, t, c0, tx, tz);
+		jac_add(c1, 9.5, 0.09, 0.22, cs, 1.0, p, t, c1, tx, tz);
+		jac_add(c2, 7.0, 0.05, 0.18, cs, 1.0, p, t, c2, tx, tz);
+	}
+	vec3 n = cross(tz, tx);
+	return length(n.xz) / max(abs(n.y), 0.05);
 }
 
 // ------------------------------------------------------------------------ fragment
@@ -263,8 +395,16 @@ void fragment() {
 	// --- slope: the whitecap gate (ocean.gd: slope()) ---------------------------
 	// slope = |n.xz| / n.y of the displaced vertex normal — the tangent of the
 	// angle between the surface and the horizontal.
-	float slope = length(v_nrm.xz) / max(v_nrm.y, 0.05);
-	float wgate = smoothstep(WHITECAP_SLOPE, WHITECAP_SLOPE_FULL, slope);
+	vec3 vn = normalize(v_nrm);
+	// The gate reads the *swell's* slope (62 / 27 / 11.5 m): a whitecap sits on the
+	// face of a swell crest, and gating on the short chop as well made the covered
+	// area a fractal crust of 1-2 px specks that never read as foam. The short
+	// bands still tilt the shading normal; they just do not decide where a cap is.
+	// The gate is raised to WHITECAP_GATE_POWER (ocean.gd): a whitecap is where the
+	// swell is at its steepest, not any steep face. Linear, the gate covered the
+	// whole upper face of every crest and the sea read as a wash.
+	float slope = surface_slope(v_world, v_wp, t, v_gain, v_jx, v_jz, true);
+	float wgate = pow(smoothstep(WHITECAP_SLOPE, WHITECAP_SLOPE_FULL, slope), WHITECAP_GATE_POWER);
 
 	// --- fresnel reflection of the sky colour ----------------------------------
 	// 0.02 head-on .. 1.0 at grazing. The sheen is capped at FRESNEL_SHEEN: a
@@ -287,7 +427,12 @@ void fragment() {
 	float swell = smoothstep(-0.40, 0.32, v_rel);
 	col *= mix(vec3(0.62, 0.71, 1.08), vec3(1.24, 1.27, 1.05), swell);
 
-	// --- sun: hard Schlick highlight + glitter break-up --------------------------
+	// --- sun: wide Schlick lobe + a tight glitter core ---------------------------
+	// The broad lobe is GLINT_BROAD_EXP = 42 -> 20.8 deg full width at half
+	// maximum (ocean.gd: glint_width_deg()), about 21 m of water at the gameplay
+	// camera: a sun path the eye resolves instead of a sparkle on one pixel. The
+	// 900 exponent core adds glitter on top. The two noise gates modulate it but
+	// never below GLINT_FLOOR, so the path survives between the bright spots.
 	vec3 L = normalize(light_dir);
 	vec3 Lv = normalize((VIEW_MATRIX * vec4(L, 0.0)).xyz);
 	vec3 H = normalize(Lv + vd);
@@ -301,30 +446,52 @@ void fragment() {
 	float streak_n = vnoise(vec2(across * 0.42, along * 0.05)
 			+ vec2(v_seed * 11.0 - t * 0.30, -t * 0.55));
 	float sparkle = smoothstep(0.35, 0.85, streak_n);
-	float spec = pow(ndh, 96.0) * 0.32 + pow(ndh, 900.0) * 1.15;
-	spec *= 0.55 + 0.75 * sparkle;
-	// A smooth normal along a crest makes the highlight a continuous ribbon painted
-	// over the whole swell; the mid-scale glint gate breaks it into sun glitter.
-	float glint = vnoise(vec2(along * 0.075, across * 0.062) + vec2(-t * 0.42, t * 0.31));
-	spec *= 0.30 + 0.90 * smoothstep(0.22, 0.60, glint);
+	float glint_n = vnoise(vec2(along * 0.075, across * 0.062) + vec2(-t * 0.42, t * 0.31));
+	float glint_gate = smoothstep(0.22, 0.60, glint_n);
+	float spec = pow(ndh, GLINT_BROAD_EXP) * GLINT_BROAD_WEIGHT
+			+ pow(ndh, GLINT_CORE_EXP) * GLINT_CORE_WEIGHT;
+	spec *= mix(0.55, 1.30, sparkle);
+	spec *= mix(GLINT_FLOOR, 1.15, glint_gate);
 	vec3 emis = sun_color * spec;
+	// (the foam term below multiplies this down: white water scatters the sun
+	// instead of mirroring it, and a glint painted over a whitecap is what made
+	// the foam read as another sun streak)
 
-	// --- foam -------------------------------------------------------------------
+	// --- foam: bright white water with the mask as alpha -------------------------
+	// Wave 8. The mask was always computed; the frame was foam-free because the
+	// colour (0.78/0.83/0.82) was then mixed in at 85 % strength and dimmed
+	// again, so the brightest cap ever reached 0.66 of its own colour against a
+	// 0.02..0.13 sea.
+	// Now the mask drives alpha through FOAM_ALPHA_LO/HI and the colour is
+	// ocean.FOAM_COLOR (every channel > 0.80), with a little self-emission so the
+	// foam is lit by the whole sky dome and not only by the sun.
 	float cover = pow(clamp((wind_speed - 1.0) / 10.0, 0.15, 1.0), 0.85);
 	// crest foam: the slope gate above decides WHERE, the height gate how much of
 	// the wave face shows white (ocean.gd: whitecap()). Same 0.48 / 0.76 height
-	// window and the same break-up noise as the GDScript.
+	// window. The break-up runs at ~1.1 m cells (v_world * 0.92): at the gameplay
+	// camera one cell is ~10 px, so a cap is a patch, not a speck.
 	float raw = clamp((v_rel - CREST_THRESHOLD) / (CREST_FULL - CREST_THRESHOLD), 0.0, 1.0);
-	float fn = vnoise(v_world * 1.45 + vec2(t * 0.55, -t * 0.40));
-	float dash_n = vnoise(vec2(along * 0.16, across * 0.10) + vec2(t * 0.22, -t * 0.17));
-	float mask_n = smoothstep(0.28, 0.78, fn * 0.22 + dash_n * 0.58 + raw * 0.30);
-	float crest = wgate * (0.65 + 0.35 * raw) * (0.55 + 0.45 * mask_n) * cover;
+	float fn = vnoise(v_world * 0.92 + vec2(t * 0.55, -t * 0.40));
+	// stretched along the crest (0.075/m across, 0.30/m along): a cap is a short
+	// dash on the crest, not a ribbon running the whole length of it
+	float dash_n = vnoise(vec2(along * 0.30, across * 0.075) + vec2(t * 0.22, -t * 0.17));
+	float mask_n = smoothstep(0.34, 0.84, fn * 0.52 + dash_n * 0.48 + raw * 0.22);
+	// The same window ocean.whitecap() uses: 0.70/0.30 on the height gate and
+	// 0.72/0.28 on the break-up. A lower pair left the shader's mask topping out
+	// at 0.53, i.e. never opaque, while the CPU mask saturated — the two halves
+	// have to saturate together or the published coverage and the frame disagree.
+	float crest = wgate * (0.70 + 0.30 * raw) * (0.72 + 0.28 * mask_n) * cover * foam_amount;
 	// a ~280 m noise mask breaks the 62 m crest lines into drift patches
 	float swell_patch = vnoise(v_world * 0.0035 + vec2(t * 0.018, -t * 0.012));
 	float lane_patch = vnoise(v_world * 0.011 + vec2(-t * 0.035, t * 0.028));
 	float patch = clamp(smoothstep(0.30, 0.66, swell_patch) * 0.55
 			+ smoothstep(0.25, 0.75, lane_patch) * 0.65, 0.0, 1.0);
-	crest *= mix(0.45, 1.0, patch);
+	crest *= mix(0.78, 1.0, patch);
+	// crest streaks (ocean.crest_streak): the swell reads between the whitecaps.
+	// Kept out of the whitecap mask on purpose — a crest line is a thin pale
+	// streak, not a breaking cap, and folding it into the mask inflated the
+	// covered area by half again.
+	float streak_a = crest_streak_field(v_world, t, v_rel0);
 
 	// shore band: G channel (ocean.shore_band), wobbled so it never reads as an
 	// outline. 6 m of water fades to nothing, the visible band is 3-6 m wide.
@@ -336,15 +503,24 @@ void fragment() {
 	shore *= (0.55 + 0.45 * pulse) * (0.40 + 0.60 * smoothstep(-0.25, 0.55, v_rel))
 			* smoothstep(0.15, 0.65, fn);
 
-	// foam lanes aligned with the wind (spindrift), stronger as it blows
-	float streak_foam = smoothstep(0.66, 0.94, streak_n) * smoothstep(4.5, 13.0, wind_speed) * patch;
+	// foam lanes aligned with the wind (spindrift): white water dragged along the
+	// wind *inside* a breaking cap. Multiplied by the crest so the lanes never
+	// become a foam field of their own — that inflated the covered area and made
+	// the sea read as pale streaks instead of caps.
+	float streak_foam = smoothstep(0.70, 0.96, streak_n) * smoothstep(4.5, 13.0, wind_speed)
+			* patch * smoothstep(0.30, 0.65, crest) * 0.35;
 
-	float foam = clamp(crest + shore + streak_foam, 0.0, 1.0) * foam_amount;
-	col = mix(col, foam_color, clamp(foam, 0.0, 1.0) * 0.85);
+	// one alpha for every foam source; the remap gives the caps an opaque core
+	float foam_mask = clamp(crest + shore * 0.60 + streak_foam, 0.0, 1.0);
+	float foam_a = max(smoothstep(FOAM_ALPHA_LO, FOAM_ALPHA_HI, foam_mask), streak_a * 0.50);
+	col = mix(col, foam_color, foam_a);
+	emis *= 1.0 - FOAM_SPEC_KILL * foam_a;
+	emis += foam_color * foam_a * FOAM_EMIT;
 
 	// --- subsurface scatter: thin crests glow emerald when lit -------------------
+	// faded out under the foam, so a whitecap stays white instead of going green
 	float sss = smoothstep(0.15, 0.95, v_rel) * (0.18 + 0.82 * pow(ndl, 1.2)) * (0.30 + 0.70 * (1.0 - ndv));
-	emis += vec3(0.10, 0.52, 0.40) * sss * (0.35 + 0.45 * smoothstep(0.30, 0.66, dash_n));
+	emis += vec3(0.10, 0.52, 0.40) * sss * (0.35 + 0.45 * smoothstep(0.30, 0.66, dash_n)) * (1.0 - foam_a);
 
 	// --- horizon haze: the far rim blends into the sky band ----------------------
 	float haze = HAZE_MAX * pow(clamp((v_dist - HAZE_START) / (HAZE_END - HAZE_START), 0.0, 1.0), 2.0);
@@ -353,6 +529,6 @@ void fragment() {
 	ALBEDO = col;
 	EMISSION = emis;
 	SPECULAR = 0.5;
-	ROUGHNESS = mix(0.055, 0.30, clamp(foam, 0.0, 1.0));
+	ROUGHNESS = mix(0.055, 0.30, clamp(foam_a, 0.0, 1.0));
 	METALLIC = 0.0;
 }

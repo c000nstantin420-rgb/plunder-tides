@@ -44,11 +44,35 @@ const SHORE_PULSE_PERIOD: float = 3.4
 ## Whitecaps are slope-gated: `slope()` below WHITECAP_SLOPE can never foam, and
 ## WHITECAP_SLOPE_FULL foams as hard as the patch noise allows. Tuned against the
 ## measured slope distribution (wind 10: median 0.12, p99 0.30; wind 16: p90 0.36).
-## The ramp is deliberately narrow (0.13 wide) so a whitecap is a bright patch and
-## not a haze: coverage (mask > 0.5) is 1 % at wind 10, 7 % at 13 and 15 % at 16,
-## and the foam inside a cap saturates instead of just tinting the water.
-const WHITECAP_SLOPE: float = 0.18
-const WHITECAP_SLOPE_FULL: float = 0.31
+## The ramp is deliberately narrow (0.11 wide) so a whitecap is a bright patch and
+## not a haze. Wave 8 hardened the gate from 0.18 / 0.31 to the values below: at
+## 0.18 the mask covered 7.8 % of the sea at wind 13 and 15.7 % at wind 16 — a
+## quarter of the frame turned into a white blanket once the foam colour was
+## finally bright enough to read. The hardened gate lands 2..6 % at wind 13 and
+## 6..12 % at wind 16 (`coverage()`, asserted in tests/test_ocean.gd).
+const WHITECAP_SLOPE: float = 0.275
+const WHITECAP_SLOPE_FULL: float = 0.385
+## Ramp width of the slope gate: FULL - SLOPE. Published so the shader and the
+## tests can derive one from the other instead of carrying two numbers.
+const WHITECAP_SLOPE_RAMP: float = 0.11
+## The gate is raised to this power before it is used. A whitecap is not "any
+## steep face": it is where the swell is at its steepest. A linear gate let the
+## whole upper face of a crest foam, so the covered area sat at the gate's own
+## area (~22 % of the sea at wind 16) instead of the 6..12 % the contract pins,
+## and the caps read as a wash rather than as patches. Squaring it moves the
+## boundary from "slope > threshold" to "slope near the top of the distribution"
+## without moving the threshold: the constant still means "foam can start here".
+const WHITECAP_GATE_POWER: float = 2.5
+
+## Crest streaks (ocean.crest_streak, mirrored in water.gdshader). A crest line
+## only exists above this fraction of the tallest swell crest — the top 30 % of a
+## crest, so the line sits on the crest and never in the trough — and runs along
+## the dominant swell direction (WAVES[0].dir), crossed by a CREST_STREAK_PERIOD
+## metre ridge and broken up along its length so it never reads as ruled paper.
+const CREST_STREAK_REL: float = 0.70
+const CREST_STREAK_PERIOD: float = 5.2
+const CREST_STREAK_SHARP: float = 0.64
+const CREST_STREAK_SALT: float = 13.7
 
 ## Large-scale phase warp. Four phase-locked Gerstner components put a crest line
 ## every 62 m in a perfectly regular rhythm across the whole sheet — from chart
@@ -111,7 +135,39 @@ const SHALLOW_COLOR: Color = Color(0.10, 0.35, 0.38)
 const REEF_COLOR: Color = Color(0.20, 0.62, 0.58)
 const SKY_COLOR: Color = Color(0.26, 0.43, 0.51)
 const SUN_COLOR: Color = Color(1.00, 0.93, 0.80)
-const FOAM_COLOR: Color = Color(0.78, 0.83, 0.82)
+## Whitecap foam. Wave 8: this used to be 0.78 / 0.83 / 0.82 *and* the fragment
+## mixed it in at `foam * 0.85`, so the brightest possible cap landed at 0.66 of
+## its own colour — a grey smear that never crossed the eye's threshold against
+## the 0.02..0.13 water. Now every channel is above FOAM_MIN_CHANNEL (0.80) and
+## the top channel stays under FOAM_MAX_CHANNEL (0.94) so the foam never reaches
+## pure white and never clips: a whitecap reads as white water, not as a hole in
+## the frame.
+const FOAM_COLOR: Color = Color(0.890, 0.930, 0.930)
+## Hard bounds on the foam colour: every channel > 0.80 (it reads as white) and
+## the brightest channel <= 0.94 (6..94 % lightness, never a pure-white pixel).
+const FOAM_MIN_CHANNEL: float = 0.80
+const FOAM_MAX_CHANNEL: float = 0.94
+## Alpha remap for the foam mask. The mask is a soft field (gate x height x
+## break-up) whose cores sit around 0.6..0.9; mixing it straight into the water
+## leaves every cap translucent. This smoothstep puts a hard white core under the
+## mask's top third and feathers the edge, which is what makes a cap read as a
+## patch of white water instead of a pale smudge. Mirrored in water.gdshader.
+const FOAM_ALPHA_LO: float = 0.14
+const FOAM_ALPHA_HI: float = 0.52
+## Foam also emits a little of its own colour: a whitecap is a volume of
+## fragmented water lit by the whole sky dome, so it is never as dark as the
+## lambertian sea under the same light. Without this the caps in the golden-hour
+## rig still rendered at ~0.55 and the frame read as foam-free.
+## Foam also emits most of its own colour: a whitecap is a volume of fragmented
+## water lit by the whole sky dome, so it is never as dark as the lambertian sea
+## under the same light — and under the golden-hour rig a purely lit cap rendered
+## at ~0.55, i.e. foam-free. 0.90 puts the cap at its own albedo.
+const FOAM_EMIT: float = 0.90
+## How much of the sun's specular is removed on foam. White water scatters light;
+## it is not a mirror. Without this the widened glint painted straight over the
+## caps and the foam read as just another sun streak (measured: the "white"
+## pixels on a 16 m/s sea were 70 % warm-tinted glint and 30 % neutral foam).
+const FOAM_SPEC_KILL: float = 0.85
 ## Sun placement in degrees: azimuth clockwise from north (-z), elevation above the
 ## horizon. 12 / 30 is the golden-hour rig the shader shipped with (it produces
 ## light_dir 0.180, 0.500, -0.847 — see sun_vector()).
@@ -467,19 +523,35 @@ static func noise2(p: Vector2) -> float:
 	return (a + (b - a) * f.x) * (1.0 - f.y) + (c + (d - c) * f.x) * f.y
 
 
-## Slope gate for whitecaps in 0..1: 0 at or below WHITECAP_SLOPE, 1 at or above
-## WHITECAP_SLOPE_FULL. This is the term that decides where a whitecap can appear;
-## everything else only modulates it.
+## Slope gate for whitecaps in 0..1 over an explicit ramp: 0 at or below
+## `slope_lo`, 1 at or above `slope_full`. The ramp is a parameter (not only the
+## shipped constants) so a test can sweep the threshold against the measured
+## coverage instead of trusting one tuned pair of numbers.
+static func whitecap_gate_at(pos: Vector2, t: float, wind: float, dir: Vector2,
+		slope_lo: float, slope_full: float) -> float:
+	var lo: float = minf(slope_lo, slope_full)
+	var hi: float = maxf(slope_lo, slope_full)
+	return smoothstep(lo, hi, slope(pos, t, wind, dir))
+
+
+## Shipped gate: `whitecap_gate_at()` on WHITECAP_SLOPE / WHITECAP_SLOPE_FULL.
+## This is the term that decides where a whitecap can appear; everything else
+## only modulates it.
 static func whitecap_gate(pos: Vector2, t: float, wind: float, dir: Vector2 = DEFAULT_DIR) -> float:
-	return smoothstep(WHITECAP_SLOPE, WHITECAP_SLOPE_FULL, slope(pos, t, wind, dir))
+	return whitecap_gate_at(pos, t, wind, dir, WHITECAP_SLOPE, WHITECAP_SLOPE_FULL)
 
 
-## Slope-gated whitecap / crest foam mask in 0..1. Where the surface is flatter
-## than WHITECAP_SLOPE this is exactly zero — the old height-only mask put foam on
-## any tall swell group, which is why a calm came out striped. `cover` scales the
-## coverage with wind so a calm has little foam and a gale white water.
-static func whitecap(pos: Vector2, t: float, wind: float, dir: Vector2 = DEFAULT_DIR) -> float:
-	var gate: float = whitecap_gate(pos, t, wind, dir)
+## Slope-gated whitecap / crest foam mask in 0..1 on an explicit gate ramp. Where
+## the surface is flatter than `slope_lo` this is exactly zero — the old
+## height-only mask put foam on any tall swell group, which is why a calm came
+## out striped. `cover` scales the coverage with wind so a calm has little foam
+## and a gale white water; the height window keeps a cap on the top of the wave
+## instead of down its whole face. The core saturates: with the gate open and the
+## break-up favourable the mask reaches 1.0, which is what lets
+## `foam_alpha()` paint an opaque white centre.
+static func whitecap_at(pos: Vector2, t: float, wind: float, dir: Vector2,
+		slope_lo: float, slope_full: float, gate_pow: float = WHITECAP_GATE_POWER) -> float:
+	var gate: float = pow(whitecap_gate_at(pos, t, wind, dir, slope_lo, slope_full), gate_pow)
 	if gate <= 0.0:
 		return 0.0
 	var s: float = wind_scale(wind)
@@ -491,13 +563,168 @@ static func whitecap(pos: Vector2, t: float, wind: float, dir: Vector2 = DEFAULT
 	var cover: float = pow(clampf((wind_value(wind) - 1.0) / 10.0, 0.15, 1.0), 0.85)
 	var brk: float = noise2(p * 0.42 + Vector2(tt * 0.31, -tt * 0.17))
 	var patch: float = noise2(p * 0.13 + Vector2(7.3, -tt * 0.08))
-	var mask: float = smoothstep(0.28, 0.78, brk * 0.62 + patch * 0.55 + raw * 0.30)
-	return clampf(gate * (0.65 + 0.35 * raw) * (0.55 + 0.45 * mask) * cover, 0.0, 1.0)
+	var mask: float = smoothstep(0.28, 0.74, brk * 0.62 + patch * 0.55 + raw * 0.30)
+	return clampf(gate * (0.70 + 0.30 * raw) * (0.72 + 0.28 * mask) * cover, 0.0, 1.0)
+
+
+## The shipped whitecap mask: `whitecap_at()` on the tuned gate.
+static func whitecap(pos: Vector2, t: float, wind: float, dir: Vector2 = DEFAULT_DIR) -> float:
+	return whitecap_at(pos, t, wind, dir, WHITECAP_SLOPE, WHITECAP_SLOPE_FULL)
 
 
 ## Alias kept for the pre-wave-7 name: crest foam is the slope-gated whitecap.
 static func crest(pos: Vector2, t: float, wind: float, dir: Vector2 = DEFAULT_DIR) -> float:
 	return whitecap(pos, t, wind, dir)
+
+
+## Relative height of the dominant swell crest at a point: 1 on the crest of the
+## 62 m component, 0 at sea level, -1 in its trough — the same warped phase the
+## surface itself uses, so a streak sits exactly on the visible crest. Normalising
+## by the summed surface instead (height / AMP_SUM) puts the "top 30 % of a crest"
+## above every crest the field actually makes: the four octaves with their swell
+## groups almost never peak together, so the summed surface tops out near 0.8 of
+## AMP_SUM and a 0.70 gate on it would never open. sin(phase) > 0.70 is exactly
+## the top 30 % of the dominant crest's height range.
+static func crest_rel(pos: Vector2, t: float, wind: float, dir: Vector2 = DEFAULT_DIR) -> float:
+	var w: Dictionary = WAVES[0]
+	var p: Vector2 = _safe_pos(pos)
+	var k: float = TAU_F / float(w["wavelength"])
+	var d: Vector2 = w["dir"]
+	return sin(k * (d.dot(p + warp(p))) - sqrt(GRAV * k) * _safe_time(t))
+
+
+## Crest streaks: a short white line along the dominant swell direction on the
+## top 30 % of a crest. It is what makes the swell read *between* whitecaps — the
+## slope gate only fires on the steepest faces, so without a crest line a
+## moderate sea is a flat sheet with occasional specks. Pure function of
+## (pos, t, wind): the same point at the same clock gives the same value, there is
+## no per-frame randomness and nothing is stored. Mirrored in water.gdshader.
+static func crest_streak(pos: Vector2, t: float, wind: float, dir: Vector2 = DEFAULT_DIR) -> float:
+	var p: Vector2 = _safe_pos(pos)
+	var tt: float = _safe_time(t)
+	var rel: float = crest_rel(p, tt, wind, dir)
+	if rel < CREST_STREAK_REL:
+		return 0.0
+	var d: Vector2 = WAVES[0]["dir"]
+	var n: Vector2 = Vector2(-d.y, d.x)
+	var across: float = p.dot(n)
+	var along: float = p.dot(d)
+	# the line itself: a cosine ridge across the crest, THIN enough to be a line
+	var ridge: float = 0.5 + 0.5 * cos(TAU_F * across / CREST_STREAK_PERIOD)
+	var core: float = smoothstep(1.0 - CREST_STREAK_SHARP, 1.0, ridge)
+	# fade in over the top 30 % of the crest, break along it so it is not a rule
+	var top: float = smoothstep(CREST_STREAK_REL, CREST_STREAK_REL + 0.18, rel)
+	var brk: float = noise2(Vector2(along * 0.09, across * 0.42) + Vector2(tt * 0.06, CREST_STREAK_SALT))
+	var wind_gain: float = 0.55 + 0.45 * smoothstep(2.0, 12.0, wind_value(wind))
+	return clampf(top * core * (0.35 + 0.65 * smoothstep(0.35, 0.72, brk)) * wind_gain, 0.0, 1.0)
+
+
+## Foam alpha for a mask value: the remap that turns the soft mask into a patch
+## with an opaque white core and a feathered edge. 0 at or below FOAM_ALPHA_LO,
+## 1 at or above FOAM_ALPHA_HI, smooth in between, never outside 0..1.
+static func foam_alpha(mask: float) -> float:
+	var m: float = 0.0 if is_nan(mask) else clampf(mask, 0.0, 1.0)
+	return smoothstep(FOAM_ALPHA_LO, FOAM_ALPHA_HI, m)
+
+
+## The colour a fragment lands on: the water colour with the foam mask as alpha.
+## At mask 1 this is exactly FOAM_COLOR, whose every channel is above
+## FOAM_MIN_CHANNEL — the property the frame needs and the tests assert.
+static func foam_over(water: Color, mask: float) -> Color:
+	return water.lerp(FOAM_COLOR, foam_alpha(mask))
+
+
+## Lightness of the foam colour, (max + min) / 2, i.e. 0 at black and 1 at pure
+## white. Published so a test can hold it inside 6..94 %: foam has to read as
+## white without ever clipping to a pure-white hole in the frame.
+static func foam_lightness() -> float:
+	var mx: float = maxf(FOAM_COLOR.r, maxf(FOAM_COLOR.g, FOAM_COLOR.b))
+	var mn: float = minf(FOAM_COLOR.r, minf(FOAM_COLOR.g, FOAM_COLOR.b))
+	return (mx + mn) * 0.5
+
+
+## Sampled whitecap coverage in per cent: the share of the sea where the mask is
+## above COVERAGE_THRESHOLD. Deterministic: a 2D low-discrepancy (R2 / plastic
+## constant) point set over an 813.7 m square, so the sample cannot phase-lock to
+## the 62 m / 27 m / 11.5 m wave lattices the way a regular grid does — an earlier
+## 48 x 48 grid over a 320 m square reported 17.5 % where an unbiased random
+## sample of the same field said 15.7 %, pure aliasing. tests/test_ocean.gd prints
+## these numbers at wind 10 / 13 / 16 and asserts the bands the contract pins:
+## 2..6 % at 13, 6..12 % at 16.
+const COVERAGE_SPAN: float = 813.7
+const COVERAGE_SAMPLES: int = 1600
+const COVERAGE_THRESHOLD: float = 0.5
+const COVERAGE_CLOCK: float = 2.0
+## A second clock, so a test can prove the number is a property of the wind and
+## not of one frozen wave phase.
+const COVERAGE_CLOCK_B: float = 9.0
+## R2 sequence constants (the plastic constant's two irrational rotations).
+const COVERAGE_ALPHA_X: float = 0.7548776662466927
+const COVERAGE_ALPHA_Z: float = 0.5698402909980532
+
+
+static func coverage(wind: float, t: float = COVERAGE_CLOCK) -> float:
+	var n: int = COVERAGE_SAMPLES
+	var hits: int = 0
+	var tt: float = _safe_time(t)
+	for i in n:
+		var fx: float = fposmod(0.5 + float(i) * COVERAGE_ALPHA_X, 1.0)
+		var fz: float = fposmod(0.5 + float(i) * COVERAGE_ALPHA_Z, 1.0)
+		var p := Vector2((fx - 0.5) * COVERAGE_SPAN, (fz - 0.5) * COVERAGE_SPAN)
+		if whitecap(p, tt, wind) > COVERAGE_THRESHOLD:
+			hits += 1
+	return 100.0 * float(hits) / float(n)
+
+
+## Coverage averaged over the two published wave clocks. The number the contract
+## pins the bands to.
+static func coverage_mean(wind: float) -> float:
+	return 0.5 * (coverage(wind, COVERAGE_CLOCK) + coverage(wind, COVERAGE_CLOCK_B))
+
+
+## Pixels per metre at a camera: the vertical extent of the frame at `dist`
+## metres divided into `height_px` pixels. fov is Godot's vertical field of view
+## (Camera3D defaults to KEEP_HEIGHT), so this is the scale a whitecap is judged
+## at. 120 m / 38 deg / 800 px gives 9.68 px per metre.
+const GAMEPLAY_CAM_DIST: float = 120.0
+const GAMEPLAY_CAM_FOV: float = 38.0
+const GAMEPLAY_CAM_HEIGHT: float = 800.0
+
+
+static func px_per_metre(dist: float, fov_deg: float, height_px: float) -> float:
+	var d: float = dist if is_finite(dist) else GAMEPLAY_CAM_DIST
+	var f: float = fov_deg if is_finite(fov_deg) else GAMEPLAY_CAM_FOV
+	var hp: float = height_px if is_finite(height_px) else GAMEPLAY_CAM_HEIGHT
+	d = clampf(d, 1.0, 1.0e6)
+	f = clampf(f, 1.0, 170.0)
+	hp = clampf(hp, 1.0, 1.0e5)
+	return hp / (2.0 * d * tan(deg_to_rad(f) * 0.5))
+
+
+## On-screen width of one whitecap, in metres, for a wind speed. The cap is the
+## part of a crest where the slope gate is open; measured on the field itself by
+## walking across the dominant swell direction in 0.2 m steps and taking the
+## median run above 0.5 mask: 2.0 m at wind 13, 2.8 m at 16, 2.6 m at 22 — a cap
+## is a patch on the crest face, not a speck. The model is anchored to that
+## measurement and held at 1.9 .. 2.8 m; tests/test_ocean.gd re-measures the
+## median and asserts it sits within 0.6..1.6x of foam_px_estimate().
+const FOAM_PATCH_MIN: float = 1.90
+const FOAM_PATCH_MAX: float = 2.80
+const FOAM_PATCH_WIND_LO: float = 8.0
+const FOAM_PATCH_WIND_HI: float = 22.0
+
+
+static func foam_patch_metres(wind: float) -> float:
+	var u: float = clampf((wind_value(wind) - FOAM_PATCH_WIND_LO) / (FOAM_PATCH_WIND_HI - FOAM_PATCH_WIND_LO), 0.0, 1.0)
+	return FOAM_PATCH_MIN + (FOAM_PATCH_MAX - FOAM_PATCH_MIN) * u
+
+
+## Expected on-screen size of a whitecap in pixels at the gameplay camera
+## (120 m, 38 deg, 1280 x 800). A cap below ~6 px is a speck: this is the number
+## the contract asserts >= 6 for wind >= 13, and the same number the shader's
+## break-up noise is sized against.
+static func foam_px_estimate(wind: float) -> float:
+	return foam_patch_metres(wind) * px_per_metre(GAMEPLAY_CAM_DIST, GAMEPLAY_CAM_FOV, GAMEPLAY_CAM_HEIGHT)
 
 
 ## Shore foam band, no pulse: 1 at the waterline (depth 0), 0 at SHORE_FOAM_DEPTH.
@@ -569,3 +796,37 @@ static func sun_vector(azimuth_deg: float, elevation_deg: float) -> Vector3:
 	var az: float = deg_to_rad(azimuth_deg)
 	var el: float = deg_to_rad(clampf(elevation_deg, 0.0, 89.0))
 	return Vector3(sin(az) * cos(el), sin(el), -cos(az) * cos(el)).normalized()
+
+
+## Sun glint. The specular lobe is `pow(N.H, exponent)`; the full width at half
+## maximum of that lobe is 2 * acos(0.5 ** (1 / exponent)) degrees. Wave 8 widened
+## the broad lobe from 96 (13.8 deg FWHM, and dimmed to 0.32 of the sun colour) to
+## 42 (20.8 deg) at 0.42, because at the gameplay camera — 120 m of water, 38 deg
+## of view — a narrow lobe lands on one or two pixels of water per frame and reads
+## as a sparkle, not as a sun path. The 900-exponent core is kept for glitter.
+const GLINT_BROAD_EXP: float = 42.0
+const GLINT_CORE_EXP: float = 900.0
+const GLINT_BROAD_WEIGHT: float = 0.42
+const GLINT_CORE_WEIGHT: float = 0.95
+## The glitter gate never takes more than this fraction of the broad lobe away,
+## so the sun path survives between the noise bright spots.
+const GLINT_FLOOR: float = 0.55
+
+
+## Full width at half maximum of the specular lobe, in degrees. This is the
+## number that decides whether the glint is visible at 120 m: the tests assert it
+## is >= 8 deg, which is 21 m of water at the gameplay camera — a band the eye
+## resolves, not a pixel.
+static func glint_width_deg(spec_exp: float = GLINT_BROAD_EXP) -> float:
+	var n: float = spec_exp if is_finite(spec_exp) else GLINT_BROAD_EXP
+	n = clampf(n, 1.0, 8192.0)
+	return rad_to_deg(2.0 * acos(pow(0.5, 1.0 / n)))
+
+
+## Width of the glint in pixels at the gameplay camera: the lobe's angular width
+## projected onto the water at GAMEPLAY_CAM_DIST and measured with px_per_metre().
+## Published so a test can hold the glint to more than a couple of pixels.
+static func glint_width_px(dist: float = GAMEPLAY_CAM_DIST, fov_deg: float = GAMEPLAY_CAM_FOV,
+		height_px: float = GAMEPLAY_CAM_HEIGHT, spec_exp: float = GLINT_BROAD_EXP) -> float:
+	var half_deg: float = glint_width_deg(spec_exp) * 0.5
+	return 2.0 * dist * tan(deg_to_rad(half_deg)) * px_per_metre(dist, fov_deg, height_px)

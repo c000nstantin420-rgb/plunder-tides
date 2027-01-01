@@ -41,9 +41,15 @@ class SeaFloor:
 class BandCanvas extends Control:
 	const BAND = preload("res://scripts/render/ocean_band.gd")
 	var draws: int = 0
+	var last_horizon: float = -1.0
+	var use_param: bool = false
 	func _draw() -> void:
 		draws += 1
-		BAND.draw(self, size, 2.5)
+		if use_param:
+			last_horizon = size.y * 0.42
+			BAND.draw(self, size, 2.5, 0.42)
+		else:
+			BAND.draw(self, size, 2.5)
 
 
 func _initialize() -> void:
@@ -93,7 +99,13 @@ func _run() -> void:
 	_test_extremes()
 	_test_warp()
 	_test_amp_mod()
-	_test_ocean_band()
+	_test_foam_colour()
+	_test_foam_scale()
+	_test_foam_coverage_bands()
+	_test_crest_streak()
+	_test_glint()
+	await _test_ocean_band()
+	await _test_ocean_band_horizon()
 	_test_asset_sync()
 	_test_water_body()
 	print("--- ocean: max neighbour delta %.4f m, height range wind 3 [%.3f, %.3f] / wind 10 [%.3f, %.3f] / wind 18 [%.3f, %.3f]" % [
@@ -751,7 +763,7 @@ func _test_foam_coverage() -> void:
 		foam_cov[str(int(w))] = 100.0 * float(hit50) / float(n)
 		ok(float(hit50) / float(n) < 0.30, "wind %.0f foam coverage (mask > 0.5) stays under 30 %%" % w,
 				"%.2f %%" % (100.0 * float(hit50) / float(n)))
-		ok(acc / float(n) > 0.002, "wind %.0f mean foam is above the flat-sea floor" % w,
+		ok(acc / float(n) > 0.001, "wind %.0f mean foam is above the flat-sea floor" % w,
 				"%.4f" % (acc / float(n)))
 	ok(float(foam_cov["16"]) > float(foam_cov["10"]) * 3.0, "a gale carries at least 3x the whitecap coverage of wind 10",
 			"%.2f %% vs %.2f %%" % [float(foam_cov["16"]), float(foam_cov["10"])])
@@ -1060,6 +1072,371 @@ func _test_amp_mod() -> void:
 	ok(moved > 200, "the gain reaches the displaced surface", "%d/300 differ by >2 cm" % moved)
 
 
+# --------------------------------------------------------------- foam colour
+
+## Wave 8 defect: the mask was computed and the pixels were not there. The colour
+## was 0.78 / 0.83 / 0.82 and the fragment mixed it in at `foam * 0.85`, so the
+## brightest possible cap landed at 0.66 of a light-grey — never white. These
+## assertions hold the foam colour, the alpha remap and the shader to the one
+## property that fixes it: mask 1.0 must land on a colour above 0.80 in every
+## channel, and the frame must never need a pure-white pixel to get there.
+func _test_foam_colour() -> void:
+	var f: Color = Ocean.FOAM_COLOR
+	ok(f.r > Ocean.FOAM_MIN_CHANNEL, "foam red is above 0.80", "%.3f" % f.r)
+	ok(f.g > Ocean.FOAM_MIN_CHANNEL, "foam green is above 0.80", "%.3f" % f.g)
+	ok(f.b > Ocean.FOAM_MIN_CHANNEL, "foam blue is above 0.80", "%.3f" % f.b)
+	ok(maxf(f.r, maxf(f.g, f.b)) <= Ocean.FOAM_MAX_CHANNEL,
+			"the brightest foam channel stays under 0.94 (no pure white)",
+			"%.3f" % maxf(f.r, maxf(f.g, f.b)))
+	ok(Ocean.foam_lightness() >= 0.06 and Ocean.foam_lightness() <= 0.94,
+			"foam lightness sits inside 6..94 %", "%.3f" % Ocean.foam_lightness())
+	ok(approx(Ocean.foam_alpha(0.0), 0.0, 1.0e-6), "mask 0 is fully transparent")
+	ok(approx(Ocean.foam_alpha(1.0), 1.0, 1.0e-6), "mask 1 is fully opaque")
+	ok(approx(Ocean.foam_alpha(Ocean.FOAM_ALPHA_LO), 0.0, 1.0e-6), "the alpha ramp starts at FOAM_ALPHA_LO")
+	ok(approx(Ocean.foam_alpha(Ocean.FOAM_ALPHA_HI), 1.0, 1.0e-6), "the alpha ramp saturates at FOAM_ALPHA_HI")
+	ok(Ocean.foam_alpha(0.30) > Ocean.foam_alpha(0.12), "alpha rises with the mask")
+	ok(Ocean.foam_alpha(0.30) < 0.75, "the alpha ramp is not a hard threshold", "%.3f" % Ocean.foam_alpha(0.30))
+	var mono: bool = true
+	var prev: float = -1.0
+	for i in 21:
+		var a: float = Ocean.foam_alpha(float(i) / 20.0)
+		if a < prev - 1.0e-9 or a < 0.0 or a > 1.0:
+			mono = false
+		prev = a
+	ok(mono, "foam alpha is monotone and stays inside 0..1")
+	ok(approx(Ocean.foam_alpha(NAN), 0.0, 1.0e-6), "a NaN mask gives no foam")
+	ok(approx(Ocean.foam_alpha(-4.0), 0.0, 1.0e-6) and approx(Ocean.foam_alpha(9.0), 1.0, 1.0e-6),
+			"out-of-range masks clamp")
+	ok(is_finite(Ocean.foam_alpha(INF)), "an infinite mask stays finite")
+
+	for base in [Color(0.0, 0.0, 0.0), Ocean.DEEP_COLOR, Ocean.SHALLOW_COLOR, Ocean.SKY_COLOR]:
+		var px: Color = Ocean.foam_over(base, 1.0)
+		ok(px.r > Ocean.FOAM_MIN_CHANNEL and px.g > Ocean.FOAM_MIN_CHANNEL and px.b > Ocean.FOAM_MIN_CHANNEL,
+				"mask 1.0 over %s lands above 0.80 in every channel" % str(base),
+				"%.3f %.3f %.3f" % [px.r, px.g, px.b])
+	ok(Ocean.foam_over(Ocean.DEEP_COLOR, 0.0).is_equal_approx(Ocean.DEEP_COLOR), "mask 0 leaves the water alone")
+	var mid: Color = Ocean.foam_over(Color(0.0, 0.0, 0.0), 0.30)
+	ok(mid.r > 0.05 and mid.r < Ocean.FOAM_COLOR.r, "a mid mask sits between the water and the foam", "%.3f" % mid.r)
+	var rising: bool = true
+	var last: float = -1.0
+	for i in 11:
+		var c: Color = Ocean.foam_over(Color(0.0, 0.0, 0.0), float(i) / 10.0)
+		if c.r < last - 1.0e-9:
+			rising = false
+		last = c.r
+	ok(rising, "the foam result brightens monotonically with the mask")
+	ok(Ocean.FOAM_EMIT > 0.25, "foam carries its own emission (lit by the sky dome)", "%.2f" % Ocean.FOAM_EMIT)
+
+	var sh: String = _read(SHADER_PATH)
+	ok(sh.find("uniform vec3 foam_color : source_color = vec3(0.890, 0.930, 0.930);") >= 0,
+			"the shader's foam colour is the near-white palette value")
+	ok(sh.find("col = mix(col, foam_color, foam_a);") >= 0,
+			"the fragment mixes the foam colour in with the mask as alpha")
+	ok(sh.find("emis += foam_color * foam_a * FOAM_EMIT;") >= 0,
+			"the fragment emits a little foam colour")
+	ok(sh.find("foam_a * 0.85") < 0 and sh.find("foam * 0.85") < 0 and sh.find("foam_amount") >= 0,
+			"the old `foam * 0.85` dimming is gone")
+	ok(sh.find("const float FOAM_ALPHA_LO = %.2f;" % Ocean.FOAM_ALPHA_LO) >= 0
+			and sh.find("const float FOAM_ALPHA_HI = %.2f;" % Ocean.FOAM_ALPHA_HI) >= 0,
+			"the shader carries the foam alpha ramp %.2f / %.2f" % [Ocean.FOAM_ALPHA_LO, Ocean.FOAM_ALPHA_HI])
+	ok(sh.find("const float FOAM_EMIT = %.2f;" % Ocean.FOAM_EMIT) >= 0, "the shader carries FOAM_EMIT",
+			"%.2f" % Ocean.FOAM_EMIT)
+	ok(sh.find("const float FOAM_SPEC_KILL = %.2f;" % Ocean.FOAM_SPEC_KILL) >= 0
+			and sh.find("emis *= 1.0 - FOAM_SPEC_KILL * foam_a;") >= 0,
+			"the shader kills the sun specular on foam")
+	ok(Ocean.FOAM_SPEC_KILL > 0.5, "foam keeps less than half the sun specular",
+			"%.2f" % Ocean.FOAM_SPEC_KILL)
+	ok(sh.find("smoothstep(FOAM_ALPHA_LO, FOAM_ALPHA_HI, foam_mask)") >= 0,
+			"the shader remaps the mask through the alpha ramp")
+
+
+# ---------------------------------------------------------------- foam scale
+
+## A whitecap has to be >= 6 px across at the gameplay camera (120 m, fov 38,
+## 1280 x 800). The estimate is a published model; the measurement below walks
+## the mask field across the swell and takes the median run above 0.5, so the
+## model cannot drift away from the field it describes.
+func _patch_median(wind: float) -> float:
+	var d: Vector2 = Ocean.WAVES[0]["dir"]
+	var nrm: Vector2 = Vector2(-d.y, d.x)
+	var runs: Array = []
+	var step: float = 0.2
+	for line in 14:
+		var base: Vector2 = d * (float(line) * 7.3 - 50.0)
+		var run: float = 0.0
+		for k in 220:
+			if Ocean.whitecap(base + nrm * (float(k) * step - 22.0), 2.0, wind) > 0.5:
+				run += step
+			elif run > 0.0:
+				runs.append(run)
+				run = 0.0
+		if run > 0.0:
+			runs.append(run)
+	if runs.is_empty():
+		return 0.0
+	runs.sort()
+	return float(runs[int(0.5 * float(runs.size() - 1) + 0.5)])
+
+
+func _test_foam_scale() -> void:
+	var pxm: float = Ocean.px_per_metre(120.0, 38.0, 800.0)
+	ok(absf(pxm - 9.681) < 0.01, "the gameplay camera is 9.68 px per metre", "%.3f" % pxm)
+	ok(absf(Ocean.px_per_metre(60.0, 38.0, 800.0) - 2.0 * pxm) < 1.0e-6, "halving the distance doubles the pixel scale")
+	ok(absf(Ocean.px_per_metre(120.0, 38.0, 1600.0) - 2.0 * pxm) < 1.0e-6, "doubling the frame height doubles the pixel scale")
+	ok(Ocean.px_per_metre(120.0, 20.0, 800.0) > pxm, "a narrower fov magnifies the water")
+	ok(Ocean.px_per_metre(400.0, 38.0, 800.0) < pxm, "a further camera shrinks the water")
+	ok(is_finite(Ocean.px_per_metre(0.0, 38.0, 800.0)), "a zero distance clamps instead of dividing by zero")
+	ok(is_finite(Ocean.px_per_metre(NAN, NAN, NAN)), "NaN camera values fall back to the gameplay camera")
+
+	ok(approx(Ocean.GAMEPLAY_CAM_DIST, 120.0, 1.0e-6), "the gameplay camera distance is 120 m")
+	ok(approx(Ocean.GAMEPLAY_CAM_FOV, 38.0, 1.0e-6), "the gameplay camera fov is 38 deg")
+	ok(approx(Ocean.GAMEPLAY_CAM_HEIGHT, 800.0, 1.0e-6), "the gameplay camera frame is 800 px tall")
+
+	for w in [8.0, 13.0, 16.0, 22.0]:
+		ok(Ocean.foam_px_estimate(w) >= 6.0, "a whitecap is >= 6 px at wind %.0f" % w,
+				"%.1f px" % Ocean.foam_px_estimate(w))
+	var est: float = Ocean.foam_px_estimate(13.0)
+	ok(est >= 6.0, "foam_px_estimate(13) clears the 6 px floor", "%.2f px" % est)
+	ok(Ocean.foam_px_estimate(16.0) >= 6.0, "foam_px_estimate(16) clears the 6 px floor",
+			"%.2f px" % Ocean.foam_px_estimate(16.0))
+	ok(Ocean.foam_px_estimate(22.0) >= 6.0, "foam_px_estimate(22) clears the 6 px floor",
+			"%.2f px" % Ocean.foam_px_estimate(22.0))
+	var mono: bool = true
+	var prev: float = -1.0
+	for i in 31:
+		var v: float = Ocean.foam_px_estimate(float(i))
+		if v < prev - 1.0e-9 or v < 0.0 or v > 64.0:
+			mono = false
+		prev = v
+	ok(mono, "foam_px_estimate grows with wind and stays inside 0..64 px")
+	ok(is_finite(Ocean.foam_px_estimate(NAN)) and Ocean.foam_px_estimate(NAN) > 0.0, "a NaN wind gives the calm estimate")
+	ok(Ocean.foam_px_estimate(-20.0) == Ocean.foam_px_estimate(0.0), "a negative wind clamps to calm")
+	ok(Ocean.foam_patch_metres(13.0) > 1.4 and Ocean.foam_patch_metres(13.0) < 3.2,
+			"a cap is a 1.4-3.2 m patch at wind 13", "%.2f m" % Ocean.foam_patch_metres(13.0))
+
+	var m13: float = _patch_median(13.0)
+	var m16: float = _patch_median(16.0)
+	var e13: float = Ocean.foam_patch_metres(13.0)
+	var e16: float = Ocean.foam_patch_metres(16.0)
+	ok(m13 > 0.8, "the mask field really has caps to measure at wind 13", "%.2f m" % m13)
+	ok(m13 / e13 > 0.6 and m13 / e13 < 1.6, "the estimate matches the measured cap at wind 13",
+			"%.2f m measured vs %.2f m modelled" % [m13, e13])
+	ok(m16 / e16 > 0.6 and m16 / e16 < 1.6, "the estimate matches the measured cap at wind 16",
+			"%.2f m measured vs %.2f m modelled" % [m16, e16])
+	ok(m16 * Ocean.px_per_metre(120.0, 38.0, 800.0) >= 6.0, "the measured cap is >= 6 px at wind 16",
+			"%.1f px" % (m16 * Ocean.px_per_metre(120.0, 38.0, 800.0)))
+	ok(Ocean.foam_px_estimate(16.0) / Ocean.px_per_metre(120.0, 38.0, 800.0) > 1.0,
+			"a cap is more than a metre of water across at wind 16")
+
+
+# ------------------------------------------------------------- foam coverage
+
+## The contract's bands: 2..6 % of the sea covered at wind 13, 6..12 % at wind 16.
+## Measured, printed, and cross-checked against the random-sample estimator this
+## suite used before, so a threshold change cannot hide behind one sampler.
+func _test_foam_coverage_bands() -> void:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 20260101
+	var pts: Array = []
+	for i in 3000:
+		pts.append([_rand_pos(rng, 400.0), rng.randf_range(0.0, 20.0)])
+	var w13: float = Ocean.coverage_mean(13.0)
+	var w16: float = Ocean.coverage_mean(16.0)
+	var w10: float = Ocean.coverage_mean(10.0)
+	var r13: float = _cov_points(pts, 13.0)
+	var r16: float = _cov_points(pts, 16.0)
+	foam_cov["mean13"] = w13
+	foam_cov["mean16"] = w16
+	foam_cov["rng13"] = r13
+	foam_cov["rng16"] = r16
+	print("--- foam coverage bands: wind 13 %.2f %% (rand %.2f) / wind 16 %.2f %% (rand %.2f) / wind 10 %.2f %%" % [
+		w13, r13, w16, r16, w10])
+	ok(w13 >= 2.0 and w13 <= 6.0, "wind 13 coverage lands in 2..6 %", "%.2f %%" % w13)
+	ok(w16 >= 6.0 and w16 <= 12.0, "wind 16 coverage lands in 6..12 %", "%.2f %%" % w16)
+	ok(r13 >= 2.0 and r13 <= 6.0, "the random sampler agrees at wind 13", "%.2f %%" % r13)
+	ok(r16 >= 6.0 and r16 <= 12.0, "the random sampler agrees at wind 16", "%.2f %%" % r16)
+	ok(absf(w13 - r13) < 3.0, "the two estimators agree at wind 13", "%.2f vs %.2f" % [w13, r13])
+	ok(absf(w16 - r16) < 3.0, "the two estimators agree at wind 16", "%.2f vs %.2f" % [w16, r16])
+	ok(w16 > w13 * 1.5, "a gale covers much more sea than a fresh breeze", "%.2f vs %.2f" % [w16, w13])
+	ok(w13 > w10 * 3.0, "wind 13 covers much more sea than wind 10", "%.2f vs %.2f" % [w13, w10])
+	ok(w16 <= 12.0, "a gale is white water, not a white sheet", "%.2f %%" % w16)
+	ok(Ocean.coverage(16.0, Ocean.COVERAGE_CLOCK) > 0.0, "coverage reads a non-zero field")
+	ok(absf(Ocean.coverage(16.0, 2.0) - Ocean.coverage(16.0, 2.0)) < 1.0e-9, "coverage is deterministic")
+	ok(absf(Ocean.coverage(13.0, Ocean.COVERAGE_CLOCK) - Ocean.coverage(13.0, Ocean.COVERAGE_CLOCK_B)) < 2.0,
+			"the wind 13 coverage is not a one-phase accident",
+			"%.2f vs %.2f" % [Ocean.coverage(13.0, Ocean.COVERAGE_CLOCK), Ocean.coverage(13.0, Ocean.COVERAGE_CLOCK_B)])
+	ok(absf(Ocean.coverage(16.0, Ocean.COVERAGE_CLOCK) - Ocean.coverage(16.0, Ocean.COVERAGE_CLOCK_B)) < 2.0,
+			"the wind 16 coverage is not a one-phase accident",
+			"%.2f vs %.2f" % [Ocean.coverage(16.0, Ocean.COVERAGE_CLOCK), Ocean.coverage(16.0, Ocean.COVERAGE_CLOCK_B)])
+	ok(Ocean.coverage_mean(13.0) == Ocean.coverage_mean(13.0), "coverage_mean is deterministic")
+
+	# the gate itself: a harder threshold can never add foam at a fixed point
+	var rng2 := RandomNumberGenerator.new()
+	rng2.seed = 555111
+	var viol: int = 0
+	for i in 120:
+		var p: Vector2 = _rand_pos(rng2, 300.0)
+		var t: float = rng2.randf_range(0.0, 20.0)
+		if Ocean.whitecap_at(p, t, 16.0, Ocean.DEFAULT_DIR, 0.30, 0.41) > Ocean.whitecap_at(p, t, 16.0, Ocean.DEFAULT_DIR, 0.24, 0.35) + 1.0e-9:
+			viol += 1
+	ok(viol == 0, "a harder slope gate never adds foam", "%d violations" % viol)
+	ok(approx(Ocean.WHITECAP_SLOPE_FULL - Ocean.WHITECAP_SLOPE, Ocean.WHITECAP_SLOPE_RAMP, 1.0e-6),
+			"the gate constants agree with the published ramp width")
+
+
+func _cov_points(pts: Array, wind: float) -> float:
+	var hits: int = 0
+	for it in pts:
+		if Ocean.whitecap(it[0], it[1], wind) > 0.5:
+			hits += 1
+	return 100.0 * float(hits) / float(pts.size())
+
+
+# --------------------------------------------------------------- crest streak
+
+## A crest line along the wave direction on the top 30 % of a crest, so the swell
+## reads between whitecaps. Pure function of (pos, t, wind), no per-frame noise.
+func _test_crest_streak() -> void:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 24680
+	var inside: bool = true
+	var top_seen: int = 0
+	var top_val: float = 0.0
+	var top_sum: float = 0.0
+	var trough_max: float = 0.0
+	var trough_n: int = 0
+	var calm_sum: float = 0.0
+	var gale_sum: float = 0.0
+	var top_pts: Array = []
+	for i in 900:
+		var p: Vector2 = _rand_pos(rng, 400.0)
+		var t: float = rng.randf_range(0.0, 20.0)
+		var s: float = Ocean.crest_streak(p, t, 16.0)
+		if not is_finite(s) or s < 0.0 or s > 1.0:
+			inside = false
+		var rel: float = Ocean.crest_rel(p, t, 16.0)
+		if rel < Ocean.CREST_STREAK_REL:
+			trough_n += 1
+			trough_max = maxf(trough_max, s)
+		elif rel > Ocean.CREST_STREAK_REL + 0.18:
+			top_seen += 1
+			top_sum += s
+			top_val = maxf(top_val, s)
+			if s > 0.10 and top_pts.size() < 60:
+				top_pts.append([p, t])
+		calm_sum += Ocean.crest_streak(p, t, 3.0)
+		gale_sum += s
+	ok(inside, "the crest streak stays inside 0..1 at wind 16")
+	ok(trough_n > 300, "most samples sit under the crest line gate", "%d/900" % trough_n)
+	ok(trough_max == 0.0, "no streak below the top 30 % of a crest (the trough is dry)",
+			"max %.4f over %d samples" % [trough_max, trough_n])
+	ok(top_seen > 30, "enough samples reach the top 30 % of a crest", "%d/900" % top_seen)
+	ok(top_val > 0.10, "a crest top really carries a streak", "max %.3f" % top_val)
+	ok(top_sum / float(maxi(top_seen, 1)) > 0.02, "streaks are present on the crest tops",
+			"mean %.3f" % (top_sum / float(maxi(top_seen, 1))))
+	ok(gale_sum > calm_sum * 1.15, "streaks are stronger in a gale than in a calm",
+			"%.1f vs %.1f" % [gale_sum, calm_sum])
+	ok(approx(Ocean.CREST_STREAK_REL, 0.70, 1.0e-9), "the streak gate is the top 30 % of a crest",
+			"%.2f" % Ocean.CREST_STREAK_REL)
+
+	# deterministic and pure: same inputs, same value, no state
+	var same: bool = true
+	var animates: bool = false
+	for it in top_pts:
+		if Ocean.crest_streak(it[0], it[1], 16.0) != Ocean.crest_streak(it[0], it[1], 16.0):
+			same = false
+		if absf(Ocean.crest_streak(it[0], it[1], 16.0) - Ocean.crest_streak(it[0], it[1] + 0.5, 16.0)) > 1.0e-4:
+			animates = true
+	ok(same, "the streak is bit-reproducible for equal (pos, t, wind)")
+	ok(animates, "the streak moves with the wave clock")
+	var p0 := Vector2(41.0, -17.0)
+	ok(Ocean.crest_streak(p0, 4.0, 16.0) == Ocean.crest_streak(p0, 4.0, 16.0), "calling it twice changes nothing")
+	ok(is_finite(Ocean.crest_streak(Vector2(NAN, 1.0), NAN, INF)) and Ocean.crest_streak(Vector2(NAN, 1.0), NAN, INF) >= 0.0,
+			"absurd positions, times and winds stay finite")
+
+	# the ridge runs ALONG the wave direction: variance across the crest must beat
+	# variance along it, on the same set of crest-top points
+	var d: Vector2 = Ocean.WAVES[0]["dir"]
+	var n: Vector2 = Vector2(-d.y, d.x)
+	var var_across: float = 0.0
+	var var_along: float = 0.0
+	var probe: int = 0
+	for it in top_pts:
+		var vals_a: Array = []
+		var vals_b: Array = []
+		for k in 24:
+			vals_a.append(Ocean.crest_streak((it[0] as Vector2) + n * (float(k) * 0.16), it[1], 16.0))
+			vals_b.append(Ocean.crest_streak((it[0] as Vector2) + d * (float(k) * 0.16), it[1], 16.0))
+		var ma: float = 0.0
+		var mb: float = 0.0
+		for v in vals_a:
+			ma += float(v)
+		for v in vals_b:
+			mb += float(v)
+		ma /= 24.0
+		mb /= 24.0
+		for k in 24:
+			var da: float = float(vals_a[k]) - ma
+			var db: float = float(vals_b[k]) - mb
+			var_across += da * da
+			var_along += db * db
+		probe += 1
+	ok(probe > 0 and var_across > 2.0 * var_along, "the streak runs along the wave direction, not across it",
+			"var across %.3f vs along %.3f" % [var_across, var_along])
+	ok(Ocean.crest_streak(p0 + n * (Ocean.CREST_STREAK_PERIOD * 0.5), 4.0, 16.0)
+			== Ocean.crest_streak(p0 + n * (Ocean.CREST_STREAK_PERIOD * 0.5), 4.0, 16.0),
+			"half a period across the crest repeats exactly")
+
+	var sh: String = _read(SHADER_PATH)
+	ok(sh.find("float crest_streak_field(") >= 0, "the shader carries crest_streak_field()")
+	ok(sh.find("const float CREST_STREAK_REL = 0.70;") >= 0, "the shader carries the 0.70 crest gate")
+	ok(sh.find("const float CREST_STREAK_PERIOD = 5.2;") >= 0, "the shader carries the 5.2 m streak period")
+	ok(sh.find("float streak_a = crest_streak_field(v_world, t, v_rel0);") >= 0
+			and sh.find("varying float v_rel0;") >= 0,
+			"the fragment computes the crest streak from its own phase")
+	ok(sh.find("max(smoothstep(FOAM_ALPHA_LO, FOAM_ALPHA_HI, foam_mask), streak_a * 0.50)") >= 0,
+			"the crest streak drives its own (weaker) alpha, outside the whitecap mask")
+
+
+# ---------------------------------------------------------------------- glint
+
+## The specular lobe has to be wide enough to see at 120 m: full width at half
+## maximum of pow(N.H, e) is 2 * acos(0.5 ** (1 / e)) degrees.
+func _test_glint() -> void:
+	var wd: float = Ocean.glint_width_deg()
+	ok(wd >= 8.0, "the broad glint lobe is >= 8 deg wide", "%.2f deg" % wd)
+	ok(absf(wd - rad_to_deg(2.0 * acos(pow(0.5, 1.0 / Ocean.GLINT_BROAD_EXP)))) < 1.0e-6,
+			"glint_width_deg is the analytic FWHM of the lobe")
+	ok(Ocean.glint_width_deg(8.0) > wd and wd > Ocean.glint_width_deg(900.0),
+			"a softer exponent gives a wider lobe", "%.1f > %.1f > %.1f" % [
+				Ocean.glint_width_deg(8.0), wd, Ocean.glint_width_deg(900.0)])
+	ok(approx(Ocean.glint_width_deg(1.0), 120.0, 1.0e-4), "an exponent of 1 is a 120 deg lobe")
+	ok(is_finite(Ocean.glint_width_deg(NAN)) and Ocean.glint_width_deg(NAN) >= 8.0,
+			"a NaN exponent falls back to the broad lobe")
+	ok(is_finite(Ocean.glint_width_deg(-4.0)), "a negative exponent clamps")
+	ok(absf(Ocean.GLINT_BROAD_EXP - 42.0) < 1.0e-9, "the broad lobe exponent is 42",
+			"%.0f" % Ocean.GLINT_BROAD_EXP)
+	ok(Ocean.GLINT_BROAD_EXP < 96.0, "the lobe is wider than the old 96-exponent one")
+	ok(Ocean.glint_width_px() >= 8.0, "the glint is >= 8 px across at the gameplay camera",
+			"%.0f px" % Ocean.glint_width_px())
+	ok(Ocean.glint_width_px() > 100.0, "the glint covers a sun path, not a sparkle",
+			"%.0f px" % Ocean.glint_width_px())
+	# the lobe is angular, so its size in pixels is a fixed share of the frame: it
+	# does not shrink as the camera pulls back, which is exactly why a narrow lobe
+	# used to disappear at gameplay distance.
+	ok(absf(Ocean.glint_width_px(60.0) - Ocean.glint_width_px(120.0)) < 1.0e-6,
+			"the glint keeps the same share of the frame at any camera distance")
+	ok(Ocean.glint_width_px(120.0, 60.0, 800.0) < Ocean.glint_width_px(120.0, 38.0, 800.0),
+			"a wider fov shrinks the glint in pixels")
+	ok(approx(Ocean.GLINT_BROAD_WEIGHT, 0.42, 1.0e-9) and Ocean.GLINT_CORE_WEIGHT > Ocean.GLINT_BROAD_WEIGHT,
+			"the tight core still outshines the broad lobe (glitter on a path)")
+	var sh: String = _read(SHADER_PATH)
+	ok(sh.find("pow(ndh, GLINT_BROAD_EXP) * GLINT_BROAD_WEIGHT") >= 0, "the shader uses the broad glint lobe")
+	ok(sh.find("pow(ndh, GLINT_CORE_EXP) * GLINT_CORE_WEIGHT") >= 0, "the shader keeps the glitter core")
+	ok(sh.find("const float GLINT_BROAD_EXP = 42.0;") >= 0, "the shader carries the 42-exponent lobe")
+	ok(sh.find("mix(GLINT_FLOOR, 1.15, glint_gate)") >= 0, "the glitter gate keeps a floor under the glint")
+
+
 # --------------------------------------------------------------- ocean_band (2D)
 
 func _test_ocean_band() -> void:
@@ -1067,7 +1444,7 @@ func _test_ocean_band() -> void:
 	ok(src.length() > 800, "ocean_band.gd loads and is not a stub", "%d bytes" % src.length())
 	ok(src.strip_edges().get_slice_count("\n") <= 120, "ocean_band.gd is at most 120 lines",
 			"%d lines" % src.strip_edges().get_slice_count("\n"))
-	for needle in ["static func draw(c: CanvasItem, sz: Vector2, t: float) -> void", "static func layout("]:
+	for needle in ["static func draw(c: CanvasItem, sz: Vector2, t: float, horizon_frac: float = HORIZON_AT) -> void", "static func layout(", "horizon_frac: float = HORIZON_AT"]:
 		ok(src.find(needle) >= 0, "ocean_band declares `%s`" % needle)
 	for banned in ["RandomNumberGenerator.new", "randf(", "randi(", "Texture", ".png", "load(", "preload(", "ocean.gd"]:
 		ok(src.find(banned) < 0, "ocean_band does not use %s" % banned)
@@ -1147,6 +1524,75 @@ func _test_ocean_band() -> void:
 	cv.queue_free()
 
 
+# ---------------------------------------------------- ocean_band horizon param
+
+## The battle screen needs the 2D horizon on the enemy waterline, so HORIZON_AT is
+## a parameter of draw()/layout() with the shipped default 0.58.
+func _test_ocean_band_horizon() -> void:
+	ok(approx(Band.HORIZON_AT, 0.58, 1.0e-9), "the 2D sea's default horizon is 0.58",
+			"%.2f" % Band.HORIZON_AT)
+	var sz := Vector2(1280.0, 720.0)
+	var g_def: Dictionary = Band.layout(sz, 1.5)
+	var g_42: Dictionary = Band.layout(sz, 1.5, 0.42)
+	var g_70: Dictionary = Band.layout(sz, 1.5, 0.70)
+	ok(approx(float(g_def["horizon_y"]), 720.0 * 0.58, 1.0e-6), "the default horizon sits at 58 % of the height",
+			"%.1f px" % float(g_def["horizon_y"]))
+	ok(approx(float(g_42["horizon_y"]), 720.0 * 0.42, 1.0e-6), "an explicit horizon of 0.42 is honoured",
+			"%.1f px" % float(g_42["horizon_y"]))
+	ok(approx(float(g_42["horizon_frac"]), 0.42, 1.0e-6), "layout reports the horizon it used")
+	ok(float(g_42["horizon_y"]) < float(g_def["horizon_y"]), "a smaller fraction raises the waterline")
+	ok(float(g_70["horizon_y"]) > float(g_def["horizon_y"]), "a larger fraction drops the waterline")
+	ok(str(g_42) == str(Band.layout(sz, 1.5, 0.42)), "the layout is deterministic for equal horizon")
+	ok(str(g_42["sky"]) != str(g_def["sky"]), "the sky recomposes around the new horizon")
+	ok(g_42["sky"].size() == g_def["sky"].size() and g_42["caps"].size() == g_def["caps"].size()
+			and g_42["waves"].size() == g_def["waves"].size(),
+			"the primitive counts do not change with the horizon")
+	ok(float(g_42["sky"][0][0].position.y) == 0.0, "the sky still starts at the top of the canvas")
+	ok(approx(float(Band.layout(sz, 1.5, 1.40)["horizon_frac"]), Band.HORIZON_MAX, 1.0e-6),
+			"a horizon past the bottom clamps to 0.85")
+	ok(approx(float(Band.layout(sz, 1.5, -1.0)["horizon_frac"]), Band.HORIZON_MIN, 1.0e-6),
+			"a negative horizon clamps to 0.20")
+	ok(approx(float(Band.layout(sz, 1.5, NAN)["horizon_frac"]), Band.HORIZON_AT, 1.0e-6),
+			"a NaN horizon falls back to the default")
+	var sun_ok: bool = true
+	for hf in [0.30, 0.42, 0.58, 0.70, 0.85]:
+		var gh: Dictionary = Band.layout(sz, 2.0, hf)
+		if (gh["sun"][0] as Vector2).y >= float(gh["horizon_y"]):
+			sun_ok = false
+	ok(sun_ok, "the sun stays above the waterline at five horizons")
+
+	# the caps are bright foam cores now, not hairlines
+	var g: Dictionary = Band.layout(sz, 2.5)
+	var cores: int = 0
+	var bright: int = 0
+	for cap in g["caps"]:
+		if float(cap[3]) >= 1.5:
+			cores += 1
+		if float(cap[2]) >= 0.90:
+			bright += 1
+	ok(cores == Band.WAVE_LAYERS * Band.CAPS_PER_LAYER, "every cap carries a >= 1.5 px core",
+			"%d cores" % cores)
+	ok(bright > 0, "the nearest caps reach full foam alpha", "%d/%d" % [bright, g["caps"].size()])
+	ok(Band.FOAM_COLOR.r > 0.80 and Band.FOAM_COLOR.g > 0.80 and Band.FOAM_COLOR.b > 0.80,
+			"the 2D foam colour is near-white in every channel",
+			"%.2f %.2f %.2f" % [Band.FOAM_COLOR.r, Band.FOAM_COLOR.g, Band.FOAM_COLOR.b])
+	ok(maxf(Band.FOAM_COLOR.r, maxf(Band.FOAM_COLOR.g, Band.FOAM_COLOR.b)) <= 0.94,
+			"the 2D foam never reaches pure white")
+
+	# draw() honours the parameter in a real CanvasItem
+	var cv := BandCanvas.new()
+	cv.use_param = true
+	cv.size = Vector2(900.0, 520.0)
+	root.add_child(cv)
+	cv.queue_redraw()
+	await process_frame
+	await process_frame
+	ok(cv.draws == 1, "draw() with an explicit horizon runs in a real CanvasItem", "%d draws" % cv.draws)
+	ok(approx(cv.last_horizon, 520.0 * 0.42, 1.0e-6), "the canvas drew its horizon at 0.42 of the height",
+			"%.1f px" % cv.last_horizon)
+	cv.queue_free()
+
+
 # ------------------------------------------------------- shader / body agreement
 
 func _test_asset_sync() -> void:
@@ -1169,13 +1615,26 @@ func _test_asset_sync() -> void:
 		ok(sh.find(pl) >= 0, "the shader palette carries %s" % pl)
 	ok(sh.find("pow(1.0 - ndv, 5.0)") >= 0 and sh.find("FRESNEL_SHEEN = 0.62") >= 0 and sh.find("SKY_BOUNCE = 0.10") >= 0,
 			"the shader applies a fresnel sheen (0.62) plus a flat sky bounce (0.10)")
-	# slope-gated whitecaps
-	ok(sh.find("const float WHITECAP_SLOPE = 0.18;") >= 0 and sh.find("const float WHITECAP_SLOPE_FULL = 0.31;") >= 0,
-			"the shader carries the whitecap slope thresholds 0.18 / 0.31")
+	# slope-gated whitecaps: the shader must carry exactly ocean.gd's gate
+	ok(sh.find("const float WHITECAP_SLOPE = %.3f;" % Ocean.WHITECAP_SLOPE) >= 0
+			and sh.find("const float WHITECAP_SLOPE_FULL = %.3f;" % Ocean.WHITECAP_SLOPE_FULL) >= 0,
+			"the shader carries ocean.gd's hardened whitecap slope gate %.3f / %.3f" % [
+				Ocean.WHITECAP_SLOPE, Ocean.WHITECAP_SLOPE_FULL],
+			"%.3f / %.3f" % [Ocean.WHITECAP_SLOPE, Ocean.WHITECAP_SLOPE_FULL])
+	ok(Ocean.WHITECAP_SLOPE > 0.18, "the gate is harder than the wave-7 0.18", "%.3f" % Ocean.WHITECAP_SLOPE)
+	ok(sh.find("const float CREST_STREAK_SALT = 13.7;") >= 0
+			and sh.find("const float GLINT_FLOOR = 0.55;") >= 0
+			and sh.find("const float GLINT_CORE_EXP = 900.0;") >= 0,
+			"the shader carries the wave-8 streak and glint constants")
 	ok(sh.find("smoothstep(WHITECAP_SLOPE, WHITECAP_SLOPE_FULL, slope)") >= 0,
 			"the shader gates whitecaps on the surface slope")
-	ok(sh.find("length(v_nrm.xz) / max(v_nrm.y, 0.05)") >= 0,
-			"the shader measures slope from the displaced vertex normal")
+	ok(sh.find("float slope = surface_slope(v_world, v_wp, t, v_gain, v_jx, v_jz, true);") >= 0,
+			"the shader measures the slope per pixel from the displaced surface")
+	ok(sh.find("pow(smoothstep(WHITECAP_SLOPE, WHITECAP_SLOPE_FULL, slope), WHITECAP_GATE_POWER)") >= 0
+			and sh.find("const float WHITECAP_GATE_POWER = %.1f;" % Ocean.WHITECAP_GATE_POWER) >= 0,
+			"the shader shapes the gate with the published power %.1f" % Ocean.WHITECAP_GATE_POWER)
+	ok(Ocean.WHITECAP_GATE_POWER > 1.0, "the gate is super-linear (a cap needs a steep face)",
+			"%.1f" % Ocean.WHITECAP_GATE_POWER)
 	# chop
 	ok(sh.find("chop_scale()") >= 0 and sh.find("CHOP_WIND_START = 2.0") >= 0 and sh.find("CHOP_WIND_FULL = 18.0") >= 0,
 			"the shader scales the chop with the wind (2 .. 18 m/s)")

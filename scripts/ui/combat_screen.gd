@@ -69,6 +69,10 @@ const C_SAIL := Color(0.88, 0.85, 0.76)
 const C_SAIL_SHADE := Color(0.72, 0.69, 0.60)
 const C_BALL := Color(0.08, 0.08, 0.10)
 const C_RIG := Color(0.78, 0.75, 0.65, 0.34)
+const C_TRAIL := Color(0.94, 0.90, 0.74)
+const C_LOG_PLATE := Color(0.07, 0.09, 0.11, 0.82)
+const C_LOG_EDGE := Color(0.36, 0.42, 0.45)
+const C_LOG_SHADOW := Color(0.06, 0.06, 0.06)
 
 # --- composition (contract §1): two waterlines, not one --------------------
 const ME_ANCHOR_X: float = 0.26
@@ -108,6 +112,34 @@ const OCEAN_BAND_PATH := "res://scripts/render/ocean_band.gd"
 const DELAY_MAX: float = 0.60
 const LOCAL_STAGGER: float = 0.055
 
+# --- ballistics (wave 8, contract §A1) -------------------------------------
+## A ball is a parabola in SCREEN space: the chord from the firing gunport to
+## the impact point, its middle lifted by `arc_h`. Both numbers come off the
+## shot's range in metres, so a close action arcs tight and quick, a long one
+## arcs high and slow.
+const ARC_MIN: float = 18.0
+const ARC_MAX: float = 90.0
+const ARC_PER_M: float = 0.22
+const FLIGHT_PER_M: float = 220.0
+const FLIGHT_MIN: float = 0.45
+const FLIGHT_MAX: float = 1.5
+const TRAIL_DASHES: int = 8
+const DEFAULT_RANGE_M: float = 200.0
+
+# --- combat log plate (wave 8, contract §A2) -------------------------------
+const LOG_MAX_LINES: int = 3
+const LOG_FONT_PX: int = 14
+const LOG_LINE_H: float = 19.0
+const LOG_PAD_X: float = 10.0
+const LOG_PAD_Y: float = 7.0
+const LOG_PLATE_ALPHA: float = 0.82
+const LOG_PLATE_RADIUS: int = 9
+const LOG_BORDER_PX: int = 1
+const LOG_SHADOW_PX: float = 2.0
+const LOG_GAP_ABOVE_BTNS: float = 16.0
+const LOG_MIN_W: float = 260.0
+const LOG_X: float = 22.0
+
 var main = null
 var duel = null
 
@@ -135,6 +167,11 @@ var _hint_t: float = 0.0
 var _log_lines: Array = []
 var _result: String = ""
 var _view: Vector2 = Vector2(1280.0, 800.0)
+## Ballistics of the last shot fired: {arc_h, flight_s, dashes, range_m, ...}.
+## Published as state()["traj"] so the arc can be checked without pixels.
+var _traj: Dictionary = {"arc_h": 0.0, "flight_s": 0.0, "dashes": TRAIL_DASHES}
+## The log plate's StyleBoxFlat, built once: rounded, dark, 1 px border.
+var _log_sb: StyleBoxFlat = null
 var _ocean_band = null
 var _ocean_ok: bool = false
 var _ocean_horizon: float = -1.0
@@ -288,6 +325,15 @@ func state() -> Dictionary:
 		"sinking_them": _is_sinking("them", st),
 		"take_ready": _can_take(),
 		"result": _result,
+		# Ballistics of the last shot fired (contract §A1): apex lift above the
+		# chord in px, time of flight in s and the number of trail dashes.
+		"traj": _traj.duplicate(),
+		# The combat log plate (contract §A2): [x, y, w, h], plus the rows it
+		# actually draws and the constants behind them.
+		"log_rect": _rect4(log_rect()),
+		"log_rows": log_rows(),
+		"log_font_px": LOG_FONT_PX,
+		"log_plate_alpha": LOG_PLATE_ALPHA,
 		# The composition, in screen pixels at the current size (contract §4):
 		# both waterline anchors, their depth scales, the horizon, the angle of
 		# the composition diagonal and the haze mix of each side.
@@ -582,10 +628,15 @@ func _spawn_fx(shot: Dictionary) -> void:
 	var gun: int = int(shot.get("gun", _fx.size()))
 	var slot: float = float(posmod(gun, 9)) / 8.0
 	var from: Vector2 = _muzzle(side) + Vector2((slot * 0.72 - 0.34) * float(gg["L"]) * facing_px, 0.0)
+	var range_m: float = _shot_range_m(shot)
+	var flight: float = flight_time_for(range_m)
+	var arc_h: float = arc_height_for(range_m)
+	var hit: bool = int(shot.get("hits", 0)) > 0
 	var to: Vector2 = _impact_point(target, shot)
-	var dist: float = from.distance_to(to)
-	var ball_d: Dictionary = shot.get("ball", {})
-	var arc_v: float = clampf(float(ball_d.get("arc", 26.0)), 9.0, 48.0)
+	if not hit:
+		# A miss flies over her hull and comes down on HER waterline, on the
+		# far side of the impact — never on our own waterline.
+		to = _miss_point(target, to, gun)
 	# The duel staggers its own volley (delay key). The screen keeps a minimum
 	# stagger of its own on top, so even a duel that reports 0.0 for every gun
 	# still rolls the broadside out instead of drawing one clumped dot.
@@ -599,8 +650,9 @@ func _spawn_fx(shot: Dictionary) -> void:
 		"t": 0.0,
 		"wait": delay,
 		"delay": delay,
-		"dur": clampf(dist / 700.0, 0.18, 0.9),
-		"arc": arc_v,
+		"dur": flight,
+		"arc": arc_h,
+		"range_m": range_m,
 		"side": side,
 		"kind": kind,
 		"gun": gun,
@@ -610,6 +662,17 @@ func _spawn_fx(shot: Dictionary) -> void:
 		"done": false,
 		"fade": 0.0
 	})
+	# Publish the ballistic pair of this shot: state()["traj"] is the last one.
+	_traj = {
+		"arc_h": arc_h,
+		"flight_s": flight,
+		"dashes": TRAIL_DASHES,
+		"range_m": range_m,
+		"side": side,
+		"hit": hit,
+		"from": from,
+		"to": to
+	}
 	_recoil[side] = 1.0
 	# Every gunport flashes; the first gun of a salvo gets the bigger blast.
 	var flare: bool = _clock - float(_salvo_t.get(side, -9.0)) > 0.22
@@ -737,15 +800,13 @@ func _land(f: Dictionary) -> void:
 		})
 		_spawn_splinter(to, "them" if side == "me" else "me", gun)
 	else:
-		# A miss lands in the water beside the target, on HER waterline: the
-		# enemy's splashes are 0.22 H above ours, and that is the point.
-		var away: float = 1.0 if side == "me" else -1.0
-		var target: String = "them" if side == "me" else "me"
-		var sy: float = _waterline(target, _view_size()) + 6.0
-		var sx: float = to.x + away * (16.0 + 42.0 * absf(_jit(gun, 9)))
-		_spawn_splash(Vector2(sx, sy), 0.85 + 0.45 * absf(_jit(gun, 11)))
+		# A miss lands at the parabola's far end: the water plane of the
+		# TARGET's waterline (her line for a far miss, ours for a short one),
+		# never at the wrong side's line.
+		var splash_at: Vector2 = f.get("to", to)
+		_spawn_splash(splash_at, 0.85 + 0.45 * absf(_jit(gun, 11)))
 		_pops.append({
-			"pos": Vector2(sx, sy),
+			"pos": splash_at,
 			"t": 0.0,
 			"life": 0.45,
 			"text": "",
@@ -851,21 +912,114 @@ func _sink_frac(side: String, st: Dictionary) -> float:
 ## Gunport line, not the deck: smoke and balls must leave the hull where the
 ## black squares are, or the puff reads as floating above the ship.
 func _muzzle(side: String) -> Vector2:
-	var g: Dictionary = _ship_geom(side)
+	return _muzzle_for(_view_size(), side)
+
+
+func _muzzle_for(sz: Vector2, side: String) -> Vector2:
+	var g: Dictionary = _geom_for(sz, side)
 	return g["center"] + Vector2(0.0, -float(g["B"]) * 0.04)
 
 
+## The point a shot is aimed at: a real point on the hull of `side`, on the
+## band between her gunwale and her keel, always inside her published
+## `_ship_rect`. It follows the hull's beam and the shot's own vertical aim,
+## so it is never a fixed y.
 func _impact_point(side: String, shot: Dictionary) -> Vector2:
-	var g: Dictionary = _ship_geom(side)
+	return _impact_point_for(_view_size(), side, shot)
+
+
+func _impact_point_for(sz: Vector2, side: String, shot: Dictionary) -> Vector2:
+	var g: Dictionary = _geom_for(sz, side)
+	var r: Rect2 = _ship_rect(g)
+	var b: float = float(g["B"])
+	var l: float = float(g["L"])
 	var ctr: Vector2 = g["center"]
-	var ball: Dictionary = shot.get("ball", {})
-	var y: float = 3.0
+	var aim_y: float = 3.0
+	var ball = shot.get("ball", {})
 	if ball is Dictionary and (ball as Dictionary).has("to"):
-		var tv: Vector2 = (ball as Dictionary)["to"]
-		y = clampf(tv.y, 0.0, 9.0)
+		var tv = (ball as Dictionary)["to"]
+		if tv is Vector2:
+			aim_y = clampf(float((tv as Vector2).y), 0.0, 9.0)
 	var gun: int = int(shot.get("gun", 0))
-	var spread: float = (float(g["L"]) * 0.30) * (_jit(gun, 13) * 0.5 + 0.15)
-	return ctr + Vector2(spread, -float(g["B"]) * 0.10 - y * 1.4)
+	var spread: float = 0.30 * l * (_jit(gun, 13) * 0.40)
+	var u: float = clampf(0.50 - 0.045 * aim_y + 0.05 * _jit(gun, 17), 0.12, 0.88)
+	var p := Vector2(ctr.x + spread, lerpf(ctr.y - 0.46 * b, ctr.y + 0.50 * b, u))
+	return Vector2(clampf(p.x, r.position.x + 6.0, r.end.x - 6.0),
+		clampf(p.y, r.position.y + 6.0, r.end.y - 6.0))
+
+
+## Where a MISS comes down: on the target's waterline, past the hull — the
+## ball flew over her and landed beyond her. Never on our own waterline when
+## the shot was fired at her.
+func _miss_point(target: String, impact: Vector2, gun: int) -> Vector2:
+	var g: Dictionary = _ship_geom(target)
+	var sz: Vector2 = _view_size()
+	var r: Rect2 = _ship_rect(g)
+	var away: float = 1.0 if target == "them" else -1.0
+	var over: float = 10.0 + 26.0 * absf(_jit(gun, 9))
+	var edge: float = r.end.x if away > 0.0 else r.position.x
+	var x: float = edge + away * over
+	# never land short of the impact point on the way out
+	x = maxf(x, impact.x + 4.0) if away > 0.0 else minf(x, impact.x - 4.0)
+	return Vector2(clampf(x, sz.x * 0.08, sz.x * 0.92), _waterline(target, sz) + 6.0)
+
+
+## The ballistic pair for the last shot, the stub duel and the panel: the
+## shot carries its own range in metres; the fallbacks read the live duel.
+func _shot_range_m(shot: Dictionary) -> float:
+	var r: float = -1.0
+	if shot.has("range"):
+		r = float(shot["range"])
+	elif duel != null and duel.has_method("range_m"):
+		r = float(duel.range_m())
+	else:
+		r = float(_dst().get("range", DEFAULT_RANGE_M))
+	return clampf(r, 10.0, 600.0)
+
+
+## Apex lift above the straight chord, in px: 0.22 px per metre, 18..90.
+func arc_height_for(dist_m: float) -> float:
+	return clampf(dist_m * ARC_PER_M, ARC_MIN, ARC_MAX)
+
+
+## Time of flight in seconds: dist_m / 220, 0.45..1.5.
+func flight_time_for(dist_m: float) -> float:
+	return clampf(dist_m / FLIGHT_PER_M, FLIGHT_MIN, FLIGHT_MAX)
+
+
+## The analytic parabola: the chord from muzzle to impact, lifted in the
+## middle. t = 0 is the muzzle, t = 1 the impact; t = 0.5 is exactly `arc`
+## px above the chord, so the shape is checkable against this function.
+func ball_at(f: Dictionary, t: float) -> Vector2:
+	var u: float = clampf(t, 0.0, 1.0)
+	var a: Vector2 = f["from"]
+	var b: Vector2 = f["to"]
+	return a.lerp(b, u) + Vector2(0.0, -4.0 * float(f.get("arc", 0.0)) * u * (1.0 - u))
+
+
+## The dotted trail: TRAIL_DASHES points along the arc behind the ball, the
+## nearest first, each further back and dimmer than the last.
+func trail_points(f: Dictionary, t: float) -> Array:
+	var out: Array = []
+	var u: float = clampf(t, 0.0, 1.0)
+	var span: float = minf(u, 0.55)
+	for i in range(TRAIL_DASHES):
+		var age: float = float(i + 1) / float(TRAIL_DASHES)
+		out.append({
+			"pos": ball_at(f, u - span * age),
+			"age": age,
+			"alpha": 0.55 * (1.0 - 0.80 * age)
+		})
+	return out
+
+
+## The canonical shot used only to publish a representative impact point.
+func _canon_shot() -> Dictionary:
+	return {"gun": 0, "ball": {"to": Vector2(0.0, 3.0)}}
+
+
+func _rect4(r: Rect2) -> Array:
+	return [r.position.x, r.position.y, r.size.x, r.size.y]
 
 
 ## Deterministic visual jitter in -1..1, so a repeated test run draws the
@@ -882,8 +1036,111 @@ func _refresh_log() -> void:
 	var lines: Array = _dst().get("log", [])
 	var n: int = lines.size()
 	_log_lines = []
-	for i in range(maxi(0, n - 3), n):
+	for i in range(maxi(0, n - LOG_MAX_LINES), n):
 		_log_lines.append(String(lines[i]))
+
+
+# -------------------------------------------------------------- log plate ---
+## The log plate at the current canvas: [x, y, w, h] in the state() convention.
+func log_rect() -> Rect2:
+	return log_rect_at(_view_size())
+
+
+## The combat log's own dark plate. Bottom-left, a full LOG_GAP_ABOVE_BTNS
+## above the button row so it never touches FIRE, as wide as the longest line
+## and never so wide that it reaches the extra action column (GRAPPLE/TAKE).
+## If a control ever does overlap it, the plate is lifted clear of it.
+func log_rect_at(sz: Vector2) -> Rect2:
+	var n: int = maxi(1, mini(_log_lines.size(), LOG_MAX_LINES))
+	var longest: float = 0.0
+	for line in _log_lines:
+		var tw: float = _font.get_string_size(String(line), HORIZONTAL_ALIGNMENT_LEFT, -1, LOG_FONT_PX).x
+		longest = maxf(longest, tw)
+	var extras: Dictionary = _extra_layout(sz)
+	var right_max: float = sz.x - LOG_X
+	for id in ["grapple", "take"]:
+		var er: Rect2 = extras.get(id, Rect2())
+		if er.size.x > 1.0:
+			right_max = minf(right_max, er.position.x - 12.0)
+	var w: float = clampf(longest + LOG_PAD_X * 2.0, LOG_MIN_W,
+		maxf(LOG_MIN_W, right_max - LOG_X))
+	var h: float = LOG_PAD_Y * 2.0 + LOG_LINE_H * float(n)
+	var bottom: float = sz.y - 28.0 - BTN_H - LOG_GAP_ABOVE_BTNS
+	var r := Rect2(LOG_X, bottom - h, w, h)
+	# Belt and braces: never intersect a visible control, even on a weird size.
+	for _i in range(6):
+		var moved: bool = false
+		for id2 in _btns:
+			var b2: Button = _btns[id2]
+			if b2 == null or not is_instance_valid(b2) or not b2.visible:
+				continue
+			var br: Rect2 = _rects.get(id2, Rect2())
+			if br.size.x < 1.0:
+				continue
+			if r.intersects(br):
+				r.position.y = br.position.y - LOG_GAP_ABOVE_BTNS - r.size.y
+				moved = true
+		if not moved:
+			break
+	r.position.y = maxf(8.0, r.position.y)
+	return r
+
+
+## The rows the plate actually draws: three lines max, NEWEST ON TOP, oldest
+## last, alpha 1.0 / 0.8 / 0.6 by age. Each row carries its baseline y, so the
+## draw code and the tests read the same numbers.
+func log_rows() -> Array:
+	return log_rows_in(log_rect())
+
+
+## The same rows inside a rect we already know, so the plate and its baselines
+## can never disagree by a pixel.
+func log_rows_in(r: Rect2) -> Array:
+	var n: int = mini(_log_lines.size(), LOG_MAX_LINES)
+	var out: Array = []
+	if n <= 0:
+		return out
+	for i in range(n):
+		out.append({
+			"text": String(_log_lines[n - 1 - i]),
+			"age": i,
+			"alpha": maxf(0.6, 1.0 - 0.2 * float(i)),
+			"y": r.position.y + LOG_PAD_Y + float(LOG_FONT_PX) - 1.0 + LOG_LINE_H * float(i)
+		})
+	return out
+
+
+## Rounded dark panel, 0.82 alpha, one hairline border in the panel colour.
+func _log_style() -> StyleBoxFlat:
+	if _log_sb == null:
+		var sb := StyleBoxFlat.new()
+		sb.bg_color = C_LOG_PLATE
+		sb.border_color = C_LOG_EDGE
+		sb.set_border_width_all(LOG_BORDER_PX)
+		sb.set_corner_radius_all(LOG_PLATE_RADIUS)
+		sb.anti_aliasing = true
+		_log_sb = sb
+	return _log_sb
+
+
+## The plate, then the text on it: 14 px, a 2 px shadow, alpha by age.
+func _draw_log(c: Control, sz: Vector2) -> void:
+	var r: Rect2 = log_rect_at(sz)
+	var rows: Array = log_rows_in(r)
+	if rows.is_empty():
+		return
+	c.draw_style_box(_log_style(), r)
+	var tw: float = maxf(40.0, r.size.x - LOG_PAD_X * 2.0)
+	for row in rows:
+		var text: String = String(row["text"])
+		var a: float = float(row["alpha"])
+		var y: float = float(row["y"])
+		var x: float = r.position.x + LOG_PAD_X
+		c.draw_string(_font, Vector2(x + LOG_SHADOW_PX, y + LOG_SHADOW_PX), text,
+			HORIZONTAL_ALIGNMENT_LEFT, tw, LOG_FONT_PX,
+			Color(C_LOG_SHADOW.r, C_LOG_SHADOW.g, C_LOG_SHADOW.b, 0.70 * a))
+		c.draw_string(_font, Vector2(x, y), text, HORIZONTAL_ALIGNMENT_LEFT, tw,
+			LOG_FONT_PX, Color(C_TEXT.r, C_TEXT.g, C_TEXT.b, a))
 
 
 func _dst() -> Dictionary:
@@ -1065,19 +1322,31 @@ func _geom_for(sz: Vector2, side: String, st: Dictionary = {}) -> Dictionary:
 func layout_at(sz: Vector2) -> Dictionary:
 	var gm: Dictionary = _geom_for(sz, "me")
 	var gt: Dictionary = _geom_for(sz, "them")
+	var rectm: Rect2 = _ship_rect(gm)
+	var rectt: Rect2 = _ship_rect(gt)
+	var imp_m: Vector2 = _impact_point_for(sz, "me", _canon_shot())
+	var imp_t: Vector2 = _impact_point_for(sz, "them", _canon_shot())
 	return {
 		"me": {
 			"x": float(gm["waterline"].x),
 			"y": float(gm["waterline"].y),
 			"scale": float(gm["scale"]),
-			"hull_w": float(gm["L"])
+			"hull_w": float(gm["L"]),
+			"hull_rect": _rect4(rectm)
 		},
 		"them": {
 			"x": float(gt["waterline"].x),
 			"y": float(gt["waterline"].y),
 			"scale": float(gt["scale"]),
-			"hull_w": float(gt["L"])
+			"hull_w": float(gt["L"]),
+			"hull_rect": _rect4(rectt)
 		},
+		# Where the balls actually leave from and where they are aimed: the
+		# gunport line of each ship and a real point on the other hull.
+		"gunport_me": {"x": float(_muzzle_for(sz, "me").x), "y": float(_muzzle_for(sz, "me").y)},
+		"gunport_them": {"x": float(_muzzle_for(sz, "them").x), "y": float(_muzzle_for(sz, "them").y)},
+		"impact_me": {"x": float(imp_m.x), "y": float(imp_m.y)},
+		"impact_them": {"x": float(imp_t.x), "y": float(imp_t.y)},
 		"horizon": _horizon(sz),
 		"diag_deg": _diag_deg(gm, gt),
 		"haze_mix_them": HAZE_MIX_THEM,
@@ -1697,15 +1966,22 @@ func _draw_shots(c: Control) -> void:
 	for f in _fx:
 		if float(f["wait"]) > 0.0:
 			continue
-		var from: Vector2 = f["from"]
-		var to: Vector2 = f["to"]
 		var t: float = clampf(float(f["t"]) / maxf(float(f["dur"]), 0.001), 0.0, 1.0)
-		var arc: float = float(f["arc"])
-		var pos: Vector2 = from.lerp(to, t) + Vector2(0.0, -4.0 * arc * t * (1.0 - t))
-		var prev_t: float = maxf(0.0, t - 0.12)
-		var prev: Vector2 = from.lerp(to, prev_t) + Vector2(0.0, -4.0 * arc * prev_t * (1.0 - prev_t))
+		var to: Vector2 = f["to"]
+		var pos: Vector2 = ball_at(f, t)
+		var fade_a: float = 1.0
+		if bool(f["done"]):
+			fade_a = clampf(float(f["fade"]) / 0.45, 0.0, 1.0)
+		# dotted trail: TRAIL_DASHES dots along the arc behind the ball, each
+		# one further back and dimmer than the last
+		for d in trail_points(f, t):
+			var da: float = float((d as Dictionary)["alpha"]) * fade_a
+			if da <= 0.01:
+				continue
+			var dp: Vector2 = (d as Dictionary)["pos"]
+			var dr: float = 2.2 - 1.0 * float((d as Dictionary)["age"])
+			c.draw_circle(dp, maxf(1.0, dr), Color(C_TRAIL.r, C_TRAIL.g, C_TRAIL.b, da))
 		var kind: String = String(f.get("kind", "round"))
-		c.draw_line(prev, pos, Color(0.94, 0.90, 0.75, 0.35), 1.6)
 		if kind == "grape":
 			for i in range(5):
 				c.draw_circle(pos + Vector2(_jit(i, 21) * 5.0, _jit(i, 22) * 4.0), 1.8, C_BALL)
@@ -1718,7 +1994,7 @@ func _draw_shots(c: Control) -> void:
 			c.draw_circle(pos, 3.2, C_BALL)
 			c.draw_circle(pos + Vector2(-0.8, -0.8), 1.2, Color(0.75, 0.75, 0.70, 0.7))
 		if bool(f["done"]):
-			var a: float = clampf(float(f["fade"]) / 0.45, 0.0, 1.0)
+			var a: float = fade_a
 			var r: float = 4.0 + (1.0 - a) * 16.0
 			if int(f["hits"]) > 0:
 				c.draw_circle(to, r * 0.5, Color(0.94, 0.75, 0.35, 0.5 * a))
@@ -1886,13 +2162,9 @@ func _draw_hud(c: Control, sz: Vector2, st: Dictionary) -> void:
 		c.draw_rect(Rect2(sz.x * 0.5 - bw * 0.5, 150.0, bw, 44.0), Color(0.06, 0.07, 0.10, 0.88))
 		c.draw_rect(Rect2(sz.x * 0.5 - bw * 0.5, 150.0, bw, 44.0), col, false, 2.0)
 		c.draw_string(_font_bold, Vector2(sz.x * 0.5 - bw * 0.5, 178.0), txt, HORIZONTAL_ALIGNMENT_CENTER, bw, 22, col)
-	# event log: three lines above the action band, left of the extra buttons
-	var lx: float = 22.0
-	var lw: float = sz.x * 0.52
-	var ly: float = sz.y - 28.0 - BTN_H - BTN_GAP - 12.0
-	for i in range(_log_lines.size()):
-		c.draw_string(_font, Vector2(lx, ly - float(2 - i) * 17.0), String(_log_lines[i]),
-			HORIZONTAL_ALIGNMENT_LEFT, lw, 13, Color(0.92, 0.90, 0.80, 0.88))
+	# event log: its own dark plate above the action band, three lines max,
+	# newest on top, alpha by age (contract §A2)
+	_draw_log(c, sz)
 	if _hint_t > 0.0 and _hint != "":
 		c.draw_string(_font_bold, Vector2(0.0, sz.y * 0.5 - 40.0), _hint,
 			HORIZONTAL_ALIGNMENT_CENTER, sz.x, 16, Color(0.94, 0.72, 0.35, minf(1.0, _hint_t)))
