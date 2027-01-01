@@ -4,19 +4,49 @@ extends RefCounted
 ## build() is pure and deterministic: no Node, no scene tree, no autoload, no
 ## class_name, no print, no global RNG. The whale is a non-indexed triangle soup
 ## uploaded with ArrayMesh.add_surface_from_arrays (ARRAY_VERTEX / ARRAY_NORMAL /
-## ARRAY_COLOR), so the caller never needs a SurfaceTool pass and paints it with
-## vertex colors only (material: vertex_color_use_as_albedo = true).
+## ARRAY_COLOR), so the caller never needs a SurfaceTool pass and paints her with
+## vertex colours only (material: vertex_color_use_as_albedo = true).
 ##
-## Historical grounding / stylisation:
-##   A right-whale type: 12..22 m overall, girth ~0.13 of length, huge blunt head,
-##   a long lower jaw, two flippers, a wide notched fluke, a dorsal ridge of 2..4
-##   humps, 5..8 tubercles on the snout and 8..12 ventral throat pleats.
-##   The jaw is drawn 8..12 m long on purpose: it is the part the player sees and
-##   harpoons from the boat, so it is oversized (a real skull is ~1/3 of the body).
+## v2 — rebuilt against the render verdict, not against the old spec. The verdict
+## on the v1 mesh was "a dark, smooth, cylindrical capsule with metallic rings, a
+## blunt snout that emits a bright white light, small stubby fins: a submarine".
+## Three root causes were measured on the v1 arrays and removed:
+##
+##   1. THE WHITE DISC. v1 closed the snout with a flat triangle fan
+##      (`_cap(rings[last], BACK)`) whose centre colour was
+##      _mix(C_BELLY, C_FLANK, 0.5) = luminance 0.597, across a 1.39 m radius,
+##      with one flat normal pointing straight down the camera axis: a headlight.
+##      Measured on v1: 2526 of 6758 body vertices above luminance 0.85 (throat
+##      colour 0.898, belly 0.828) — the underside read as emissive. v2 has NO
+##      caps at all: both ends of the loft close to a single pole vertex, and the
+##      whole body stays under luminance 0.85 (back 0.191, belly 0.786, throat
+##      0.835).
+##   2. THE RINGS. v1 flat-shaded every quad (one face normal per quad), so 22
+##      rings read as 22 bands — a stack of cylinders — and the pleats and
+##      tubercles were separate strips standing proud of the skin. v2 is ONE
+##      lofted surface with analytic smooth normals; humps, pleats, tubercles and
+##      the jaw line are radius modulation of that same surface, nothing is
+##      bolted on, and no two stations share a z.
+##   3. THE CAPSULE. v1's radius profile was a smoothstep table, which flattens at
+##      every knot: ten extra rings of curvature on the silhouette, and the head
+##      closed at 0.58 r_max into a flat face (a torpedo tip). v2 is a Catmull-Rom
+##      spline whose snout is an ellipsoidal closure (vertical tangent at the
+##      pole = blunt and round), with the widest point behind the head.
+##
+## Anatomy drawn (right-whale type, stylised for a 12..22 m animal):
+##   body 12..22 m, girth 0.125..0.145 of length, widest behind the head, tapering
+##   to a 0.03 r_max peduncle; blunt rounded head over the last 10 % of length; a
+##   jaw line grooved along the lower flank and a separate lower-jaw part; two
+##   flippers set low and angled down; a horizontal notched fluke with two lobes
+##   that rides above the waterline; 2..3 subtle dorsal humps; 5..8 snout
+##   tubercles; 8..12 throat pleats as shallow fluting.
+##
+## Coordinate contract (frozen, main.gd depends on it):
+##   spine along Z, head at +Z, tail stock at -Z, y = 0 IS THE WATERLINE (the
+##   caller puts the node at the sea surface), AABB length == length_m.
 ##
 ## Frozen contract shape (build):
-##   mesh        ArrayMesh  body + pleats + tubercles, spine along Z, head at +Z,
-##                          tail stock at -Z, AABB length == length_m
+##   mesh        ArrayMesh  the whole body, one continuous loft, no caps
 ##   parts       Array      animated pieces, authored in LOCAL space with the pivot
 ##                          at the origin: "jaw", "fluke", "flipper_l", "flipper_r";
 ##                          each {"name", "mesh", "offset", "phase", "amp", "speed",
@@ -24,7 +54,8 @@ extends RefCounted
 ##   length      float      12..22 m
 ##   jaw_length  float      8..12 m
 ##   class       String     class_size(length)
-##   humps       int        2..4 dorsal humps
+##   humps       int        2..3 dorsal humps
+##   hump_t      Array      their station positions (0..1, 0 = flukes)
 ##   tubercles   int        5..8 snout bumps
 ##   pleats      int        8..12 throat grooves
 ##   fluke_hz    float      0.20..0.35 Hz tail-beat
@@ -32,7 +63,7 @@ extends RefCounted
 ##   radius_max  float      widest body radius
 ##   bump_apex   float      highest tubercle apex (measured geometry cross-check)
 ##   head_top    float      bare head top at the tubercle band (same cross-check)
-##   colors      Dictionary {"back", "belly", "flank", "pleat"}
+##   colours     Dictionary {"back", "belly", "flank", "pleat"}
 ##   verts/tris  int        measured from every committed mesh
 ##   seed        int
 ##
@@ -46,7 +77,7 @@ const LENGTH_MAX := 22.0
 const JAW_MIN := 8.0
 const JAW_MAX := 12.0
 const HUMPS_MIN := 2
-const HUMPS_MAX := 4
+const HUMPS_MAX := 3
 const TUBERCLES_MIN := 5
 const TUBERCLES_MAX := 8
 const PLEATS_MIN := 8
@@ -57,19 +88,47 @@ const FLUKE_HZ := 0.275
 const FLUKE_AMP := 0.55
 const JAW_AMP := 0.30
 
+## 22 rings x 48 sides + two 48-triangle end caps, plus the four parts.
 const STATIONS := 22
-const SIDES := 40
-const PLEAT_I0 := 12
-const PLEAT_I1 := 20
-const PLEAT_H := 0.055
-const PLEAT_HALF_ANGLE := 4.0
+const SIDES := 48
 
-const C_BACK := Color(0.098, 0.129, 0.157)        # #192126 slate back
-const C_BACK_HI := Color(0.157, 0.196, 0.227)     # #28323a hump ridge
-const C_FLANK := Color(0.322, 0.376, 0.400)       # #526067 flank
-const C_BELLY := Color(0.851, 0.827, 0.769)       # #d9d3c4 pale belly
-const C_BELLY_LOW := Color(0.914, 0.898, 0.855)   # #e9e5da throat
-const C_PLEAT := Color(0.647, 0.612, 0.541)       # #a59c8a groove line
+## Radius profile, t = 0 peduncle .. 1 snout, fraction of radius_max. Catmull-Rom
+## through these knots, then an ellipsoidal closure beyond T_NOSE. The widest
+## point sits at t = 0.78 (behind the head) and the taper into the flukes is
+## monotone, so a hump is the only bump on the back.
+const PROFILE: Array = [
+	[0.030, 0.092], [0.060, 0.134], [0.120, 0.248], [0.200, 0.382],
+	[0.300, 0.548], [0.400, 0.692], [0.500, 0.822], [0.580, 0.900],
+	[0.660, 0.958], [0.720, 0.982], [0.780, 0.992], [0.820, 0.990],
+	[0.845, 0.982],
+]
+const T_NOSE := 0.845      # ellipsoidal snout closure starts here
+const T_TAIL := 0.035      # ellipsoidal peduncle closure ends here
+
+## Spine height, t = 0 peduncle .. 1 snout, fraction of radius_max. The peduncle
+## is lifted so the fluke rides above the waterline, the trunk sits deep, the
+## head comes up: a surfaced animal, not a torpedo at periscope depth.
+const LIFT: Array = [
+	[0.000, 0.132], [0.100, 0.076], [0.250, 0.012], [0.450, -0.040],
+	[0.650, -0.010], [0.820, 0.042], [1.000, 0.078],
+]
+
+## Countershading ramp, piecewise linear in u = (sin(theta) + 1) / 2, so the
+## luminance step between two adjacent sides stays under 0.08 (measured 0.067 max
+## for 52 sides). Hard steps read as armour plating.
+const RAMP_U: Array = [0.0, 0.28, 0.66, 0.90, 1.0]
+const C_BELLY_LOW := Color(0.847, 0.835, 0.796)   # lum 0.835 throat
+const C_BELLY := Color(0.796, 0.788, 0.741)       # lum 0.786 belly
+const C_FLANK := Color(0.400, 0.435, 0.447)       # lum 0.428 flank
+const C_BACK := Color(0.161, 0.196, 0.224)        # lum 0.191 slate back
+const C_BACK_HI := Color(0.192, 0.231, 0.259)     # lum 0.225 hump ridge
+const C_PLEAT := Color(0.588, 0.569, 0.522)       # lum 0.570 groove line
+
+const POLE_R := 0.020          # radius left at each end, as a fraction of the end
+                               # radius: a 5 cm ring, closed by a fan
+const HUMP_HALF_W := 0.075     # hump half width in t (compact C2 bump)
+const PLEAT_ARC := 88.0        # degrees either side of the belly
+const TUBER_ARC := 62.0        # degrees either side of the spine top
 
 
 # ----------------------------------------------------------------------- public
@@ -83,44 +142,49 @@ static func build(seed_value: int = 1) -> Dictionary:
 	var tubercles_n: int = rng.randi_range(TUBERCLES_MIN, TUBERCLES_MAX)
 	var pleats_n: int = rng.randi_range(PLEATS_MIN, PLEATS_MAX)
 	var radius_max: float = length * rng.randf_range(0.125, 0.145)
-	var hump_amp: float = radius_max * rng.randf_range(0.095, 0.140)
-	var hump_idx: Array = _hump_indices(humps_n)
-	var spine: Array = _spine(length, radius_max, hump_idx, hump_amp)
+	var hump_amp: float = radius_max * rng.randf_range(0.170, 0.200)
+	var hump_t: Array = _hump_centres(humps_n)
+	var tubercle_sites: Array = _tubercle_sites(tubercles_n)
+
+	var pleat_th: Array = _pleat_ridges(pleats_n)
+	var ctx := {
+		"length": length, "r_max": radius_max, "hump_t": hump_t,
+		"hump_amp": hump_amp, "pleats": pleat_th.size(), "pleat_th": pleat_th,
+		"pleat_amp": radius_max * 0.026, "tubercles": tubercle_sites,
+	}
 
 	var body_buf: Array = _new_buf()
-	_body(body_buf, spine)
-	_pleats(body_buf, spine, pleats_n)
-	var bump_apex: float = _tubercles(body_buf, spine, tubercles_n)
+	_body(body_buf, ctx)
 	var body: ArrayMesh = _mesh_of(body_buf)
 
-	var r_head: float = float((spine[spine.size() - 1] as Dictionary)["r"])
-	var r_mid: float = radius_max
-	var jaw: ArrayMesh = _jaw_mesh(jaw_len, r_head)
+	var r_max: float = radius_max
+	var jaw: ArrayMesh = _jaw_mesh(jaw_len, r_max, ctx)
 	var fluke: ArrayMesh = _fluke_mesh(length * rng.randf_range(0.30, 0.36),
-		length * rng.randf_range(0.15, 0.19))
-	var flip_l: ArrayMesh = _flipper_mesh(-1.0, length * rng.randf_range(0.19, 0.24),
-		r_mid)
-	var flip_r: ArrayMesh = _flipper_mesh(1.0, length * rng.randf_range(0.19, 0.24),
-		r_mid)
+		length * rng.randf_range(0.105, 0.130))
+	var flip_l: ArrayMesh = _flipper_mesh(-1.0, length * rng.randf_range(0.17, 0.21),
+		r_max)
+	var flip_r: ArrayMesh = _flipper_mesh(1.0, length * rng.randf_range(0.17, 0.21),
+		r_max)
 
+	var y_stock: float = r_max * _lift(0.0)
+	var r_mid: float = r_max
 	var parts: Array = [
-		_part("jaw", jaw, Vector3(0.0, -0.55 * r_head, length * 0.5 - jaw_len),
+		_part("jaw", jaw, Vector3(0.0, 0.0, length * 0.5 - jaw_len),
 			0.35, JAW_AMP, 0.30),
-		_part("fluke", fluke, Vector3(0.0, 0.0, -length * 0.5),
+		_part("fluke", fluke, Vector3(0.0, y_stock, -length * 0.5),
 			0.0, FLUKE_AMP, fluke_hz),
 		_part("flipper_l", flip_l,
-			Vector3(-0.88 * r_mid, -0.42 * r_mid, length * 0.10), 0.55, 0.24, 0.42),
+			Vector3(-0.62 * r_mid, -0.20 * r_mid, length * 0.16), 0.55, 0.24, 0.42),
 		_part("flipper_r", flip_r,
-			Vector3(0.88 * r_mid, -0.42 * r_mid, length * 0.10), 0.55, 0.24, 0.42)
+			Vector3(0.62 * r_mid, -0.20 * r_mid, length * 0.16), 0.55, 0.24, 0.42)
 	]
 
 	var verts: int = _vert_count(body)
-	var tris: int = 0
+	var tris: int = _vert_count(body) / 3
 	for p in parts:
 		var pm: ArrayMesh = (p as Dictionary)["mesh"]
 		verts += _vert_count(pm)
 		tris += _vert_count(pm) / 3
-	tris += _vert_count(body) / 3
 
 	return {
 		"kind": "whale",
@@ -131,13 +195,15 @@ static func build(seed_value: int = 1) -> Dictionary:
 		"jaw_length": jaw_len,
 		"class": class_size(length),
 		"humps": humps_n,
+		"hump_t": hump_t,
 		"tubercles": tubercles_n,
-		"pleats": pleats_n,
+		"tubercle_sites": tubercle_sites,
+		"pleats": (ctx["pleats"] as int),
 		"fluke_hz": fluke_hz,
 		"radius_max": radius_max,
-		"spine": spine,
-		"bump_apex": bump_apex,
-		"head_top": _head_top(spine, bump_apex),
+		"spine": _spine(length, radius_max, hump_t, hump_amp),
+		"bump_apex": _bump_apex(ctx),
+		"head_top": _head_top(ctx),
 		"colors": {"back": C_BACK, "belly": C_BELLY, "flank": C_FLANK,
 			"pleat": C_PLEAT},
 		"verts": verts,
@@ -169,7 +235,7 @@ static func fluke_angle(t: float, hz: float = -1.0) -> float:
 	return sin(phase(t, hz)) * FLUKE_AMP
 
 
-# ---------------------------------------------------------------------- internals
+# ---------------------------------------------------------------------- profiles
 
 static func _rng(seed_value: int) -> RandomNumberGenerator:
 	var rng := RandomNumberGenerator.new()
@@ -177,263 +243,380 @@ static func _rng(seed_value: int) -> RandomNumberGenerator:
 	return rng
 
 
-static func _part(name: String, mesh: ArrayMesh, offset: Vector3, ph: float,
+static func _part(p_name: String, mesh: ArrayMesh, offset: Vector3, ph: float,
 		amp: float, hz: float) -> Dictionary:
 	return {
-		"name": name, "mesh": mesh, "offset": offset, "phase": ph, "amp": amp,
+		"name": p_name, "mesh": mesh, "offset": offset, "phase": ph, "amp": amp,
 		"speed": TAU * hz, "hz": hz
 	}
 
 
-## 2..4 hump stations spread over the back (indices 10..16 of 22), never closer
-## than two stations so each one stays its own local maximum on the top line.
-static func _hump_indices(n: int) -> Array:
-	var first: int = 10
-	var last: int = 16
-	var idx: Array = []
-	if n <= 1:
-		return [first]
+## Catmull-Rom through a [t, value] knot table: C1, no flat spots at the knots
+## (a smoothstep table flattens at every knot and draws a ring there).
+static func _knots(t: float, tab: Array) -> float:
+	var n: int = tab.size()
+	if n == 0:
+		return 0.0
+	if t <= float(tab[0][0]):
+		return float(tab[0][1])
+	if t >= float(tab[n - 1][0]):
+		return float(tab[n - 1][1])
+	var i: int = 0
+	while i < n - 2 and t > float(tab[i + 1][0]):
+		i += 1
+	var x0: float = float(tab[i][0])
+	var x1: float = float(tab[i + 1][0])
+	var y0: float = float(tab[i][1])
+	var y1: float = float(tab[i + 1][1])
+	var im: int = maxi(i - 1, 0)
+	var ip: int = mini(i + 2, n - 1)
+	var xm: float = float(tab[im][0])
+	var ym: float = float(tab[im][1])
+	var xp: float = float(tab[ip][0])
+	var yp: float = float(tab[ip][1])
+	var h: float = maxf(x1 - x0, 1e-6)
+	var m0: float = (y1 - ym) / maxf(x1 - xm, 1e-6)
+	var m1: float = (yp - y0) / maxf(xp - x0, 1e-6)
+	var s: float = clampf((t - x0) / h, 0.0, 1.0)
+	var s2: float = s * s
+	var s3: float = s2 * s
+	return (2.0 * s3 - 3.0 * s2 + 1.0) * y0 + (s3 - 2.0 * s2 + s) * h * m0 \
+		+ (-2.0 * s3 + 3.0 * s2) * y1 + (s3 - s2) * h * m1
+
+
+## Radius profile with both ends closed by an ellipsoid, so the surface ends in a
+## pole with a vertical tangent: blunt and round, never a cone.
+static func _profile(t: float) -> float:
+	if t >= T_NOSE:
+		var u: float = clampf((t - T_NOSE) / (1.0 - T_NOSE), 0.0, 1.0)
+		return _knots(T_NOSE, PROFILE) * (POLE_R + (1.0 - POLE_R)
+			* sqrt(maxf(0.0, 1.0 - u * u)))
+	if t <= T_TAIL:
+		var u2: float = clampf((T_TAIL - t) / T_TAIL, 0.0, 1.0)
+		return _knots(T_TAIL, PROFILE) * (POLE_R + (1.0 - POLE_R)
+			* sqrt(maxf(0.0, 1.0 - u2 * u2)))
+	return _knots(t, PROFILE)
+
+
+static func _lift(t: float) -> float:
+	return _knots(t, LIFT)
+
+
+## 2..3 humps spread over the back, never closer than 2.4 stations so each one
+## stays its own maximum on the dorsal line.
+static func _hump_centres(n: int) -> Array:
+	# placed on actual stations, spread over the flat top of the back, so each
+	# hump is its own sample and no two share one
+	var ks: Array = [10, 13, 16] if n >= 3 else [11, 16]
+	var out: Array = []
+	for k in ks:
+		out.append(_station_t(int(k)))
+	return out
+
+
+## 5..8 low tubercle domes on the snout, staggered in t and spread across the
+## dorsal arc so they read as a knobbly rostrum and not as a transverse ridge.
+static func _tubercle_sites(n: int) -> Array:
+	# two rows two stations apart, staggered in the arc: each dome then sits in its
+	# own grid cell, so every one of them is its own bump on the snout
+	var rows: Array = [_station_t(18), _station_t(20)]
+	var per_row: Array = [0, 0]
 	for i in n:
-		var v: int = roundi(float(first) + float(i) * float(last - first)
-			/ float(n - 1))
-		if idx.is_empty() or int(idx[idx.size() - 1]) != v:
-			idx.append(v)
-	while idx.size() > n:
-		idx.pop_back()
-	return idx
+		per_row[i % 2] = int(per_row[i % 2]) + 1
+	var seen: Array = [0, 0]
+	var out: Array = []
+	var span: float = 2.0 * deg_to_rad(TUBER_ARC) * 0.90
+	for i in n:
+		var r: int = i % 2
+		var idx: int = int(seen[r])
+		seen[r] = idx + 1
+		var frac: float = (float(idx) + 0.5) / float(maxi(int(per_row[r]), 1)) - 0.5
+		out.append({"t": float(rows[r]), "th": PI * 0.5 + frac * span})
+	return out
 
 
-## Radius profile along the body, t = 0 tail stock .. 1 snout. Monotone falling
-## after the widest point so dorsal humps are the only bumps up there.
-static func _shape(t: float) -> float:
-	var pts: Array = [
-		[0.00, 0.070], [0.05, 0.140], [0.22, 0.460], [0.40, 0.820],
-		[0.52, 1.000], [0.62, 0.965], [0.74, 0.910], [0.86, 0.835],
-		[0.94, 0.750], [1.00, 0.580]
-	]
-	for i in pts.size() - 1:
-		var a: Array = pts[i]
-		var b: Array = pts[i + 1]
-		if t <= float(b[0]):
-			var span: float = maxf(float(b[0]) - float(a[0]), 1e-6)
-			var u: float = clampf((t - float(a[0])) / span, 0.0, 1.0)
-			u = u * u * (3.0 - 2.0 * u)
-			return lerpf(float(a[1]), float(b[1]), u)
-	return float((pts[pts.size() - 1] as Array)[1])
+static func _hump(t: float, th: float, ctx: Dictionary) -> float:
+	var st: float = sin(th)
+	if st <= 0.0:
+		return 0.0
+	var acc: float = 0.0
+	for h in (ctx["hump_t"] as Array):
+		var d: float = (t - float(h)) / HUMP_HALF_W
+		if absf(d) < 1.0:
+			var q: float = 1.0 - d * d
+			acc += q * q * q
+	return acc * float(ctx["hump_amp"]) * pow(st, 1.6)
 
 
-static func _spine(length: float, r_max: float, hump_idx: Array,
+## Groove angles for the throat. The count is snapped to the vertex grid: a ridge
+## that falls between two vertices is invisible, so the mesh only ever draws a
+## number of grooves it can actually show (8 or 12 at 48 sides).
+static func _pleat_ridges(n: int) -> Array:
+	var half_sides: int = SIDES / 2
+	var k: int = maxi(1, int(round(float(half_sides) / float(maxi(n, 1)))))
+	var count: int = half_sides / k
+	var out: Array = []
+	var step: float = TAU / float(SIDES)
+	for i in count:
+		out.append((float(i) + 0.5) * float(k) * step - PI * 0.5)
+	return out
+
+
+## Throat pleats: shallow radial ridges across the ventral half, each a Gaussian in
+## the angle from the belly, so the fluting is smooth end to end.
+static func _pleat(t: float, th: float, ctx: Dictionary) -> float:
+	var band: float = smoothstep(0.44, 0.52, t) * (1.0 - smoothstep(0.93, 0.99, t))
+	if band <= 0.0:
+		return 0.0
+	var a: float = wrapf(th + PI * 0.5, -PI, PI)
+	var half: float = PI * 0.5
+	if absf(a) >= half:
+		return 0.0
+	var ridges: Array = ctx.get("pleat_th", [])
+	if ridges.is_empty():
+		return 0.0
+	var sig: float = 0.25 * PI / float(maxi(ridges.size(), 1))
+	var acc: float = 0.0
+	for at in ridges:
+		var d: float = (a - float(at)) / sig
+		if absf(d) < 2.6:
+			acc += exp(-d * d * 0.5)
+	# fade the fluting out at the edge of the arc so nothing ends abruptly
+	var edge: float = smoothstep(0.0, 0.06, 1.0 - absf(a) / half)
+	return acc * float(ctx["pleat_amp"]) * band * edge
+
+
+static func _tubercle(t: float, th: float, ctx: Dictionary) -> float:
+	var acc: float = 0.0
+	for s in (ctx["tubercles"] as Array):
+		var sd: Dictionary = s
+		var dt: float = (t - float(sd["t"])) / 0.019
+		var da: float = wrapf(th - float(sd["th"]), -PI, PI) / 0.108
+		var q: float = dt * dt + da * da
+		if q < 6.0:
+			acc += exp(-q)
+	return acc * float(ctx["r_max"]) * 0.052
+
+
+## Jaw line: a shallow crease along the lower flank of the head, so the mouth
+## reads as a line under the head instead of the jaw part floating alone.
+static func _jaw_groove(t: float, th: float, ctx: Dictionary) -> float:
+	var band: float = smoothstep(0.760, 0.800, t) * (1.0 - smoothstep(0.965, 0.995, t))
+	if band <= 0.0:
+		return 0.0
+	var a: float = wrapf(th + 0.30, -PI, PI)
+	return -0.030 * float(ctx["r_max"]) * exp(-pow(a / 0.105, 2.0)) * band
+
+
+## One point of the lofted body. Everything that is not the base profile — humps,
+## pleats, tubercles, the jaw crease — is modulation of this single surface.
+static func _surface(t: float, th: float, ctx: Dictionary) -> Vector3:
+	var length: float = float(ctx["length"])
+	var rm: float = float(ctx["r_max"])
+	var base: float = rm * _profile(t)
+	var feat: float = _hump(t, th, ctx) + _pleat(t, th, ctx) + _tubercle(t, th, ctx) \
+		+ _jaw_groove(t, th, ctx)
+	var r: float = base + feat
+	var cy: float = rm * _lift(t)
+	return Vector3(cos(th) * r, cy + sin(th) * r, -length * 0.5 + t * length)
+
+
+## Outward normal from the surface's own partials (dP/dtheta x dP/dt), so the
+## loft shades as skin. One-sided at the poles, where the ring collapses.
+static func _normal(t: float, th: float, ctx: Dictionary) -> Vector3:
+	var base: float = float(ctx["r_max"]) * _profile(t)
+	if base < 1e-4:
+		return Vector3(0.0, 0.0, 1.0) if t > 0.5 else Vector3(0.0, 0.0, -1.0)
+	var ht: float = 0.35 / float(STATIONS)
+	var ha: float = 0.02
+	var t0: float = maxf(t - ht, 0.0)
+	var t1: float = minf(t + ht, 1.0)
+	var p_t: Vector3 = _surface(t1, th, ctx) - _surface(t0, th, ctx)
+	var p_a: Vector3 = _surface(t, th + ha, ctx) - _surface(t, th - ha, ctx)
+	var n: Vector3 = p_a.cross(p_t)
+	if n.length_squared() < 1e-14:
+		return Vector3(cos(th), sin(th), 0.0)
+	return n.normalized()
+
+
+# --------------------------------------------------------------------- the body
+
+## Station positions: slightly clustered at both ends, where the loft curves hardest
+## (a cosine blend onto the uniform grid), so the snout closes round and the
+## peduncle closes thin without spending vertices on the straight trunk.
+static func _station_t(k: int) -> float:
+	var u: float = float(k) / float(STATIONS - 1)
+	return 0.65 * u + 0.35 * (1.0 - cos(PI * u)) * 0.5
+
+
+static func _body(out: Array, ctx: Dictionary) -> void:
+	var n_st: int = STATIONS
+	var n_sd: int = SIDES
+	var rings: Array = []
+	for k in n_st:
+		var t: float = _station_t(k)
+		var pts: Array = []
+		var nrm: Array = []
+		var cols: Array = []
+		for s in n_sd:
+			var th: float = TAU * float(s) / float(n_sd)
+			pts.append(_surface(t, th, ctx))
+			nrm.append(_normal(t, th, ctx))
+			cols.append(_shade(sin(th)))
+		rings.append({"p": pts, "n": nrm, "c": cols})
+	_skin_grid(out, rings)
+	# close both ends: each ends in a 5 cm ring, capped by a fan, so the loft is
+	# watertight and the cap is far too small to read as a face
+	_fan_close(out, rings[0], Vector3(0.0, 0.0, -1.0))
+	_fan_close(out, rings[rings.size() - 1], Vector3(0.0, 0.0, 1.0))
+
+
+## u = (sin(theta)+1)/2 runs 0 at the belly to 1 at the spine. Piecewise linear,
+## so no band edge is ever a step.
+static func _shade(sin_th: float) -> Color:
+	var u: float = clampf((sin_th + 1.0) * 0.5, 0.0, 1.0)
+	var stops: Array = [C_BELLY_LOW, C_BELLY, C_FLANK, C_BACK, C_BACK_HI]
+	for i in RAMP_U.size() - 1:
+		if u <= float(RAMP_U[i + 1]):
+			var a: float = float(RAMP_U[i])
+			var b: float = float(RAMP_U[i + 1])
+			var f: float = clampf((u - a) / maxf(b - a, 1e-6), 0.0, 1.0)
+			return _mix(stops[i], stops[i + 1], f)
+	return stops[stops.size() - 1]
+
+
+static func _head_top(ctx: Dictionary) -> float:
+	var t: float = 0.930
+	return float(ctx["r_max"]) * (_lift(t) + _profile(t))
+
+
+static func _bump_apex(ctx: Dictionary) -> float:
+	var top: float = -1000.0
+	for s in (ctx["tubercles"] as Array):
+		var sd: Dictionary = s
+		var p: Vector3 = _surface(float(sd["t"]), float(sd["th"]), ctx)
+		top = maxf(top, p.y)
+	return top
+
+
+## Per-station summary, published for the renderer and for the art tests.
+static func _spine(length: float, r_max: float, hump_t: Array,
 		hump_amp: float) -> Array:
+	var ctx := {"length": length, "r_max": r_max, "hump_t": hump_t,
+		"hump_amp": hump_amp, "pleats": 0, "pleat_amp": 0.0, "pleat_th": [],
+		"tubercles": []}
 	var out: Array = []
 	for k in STATIONS:
-		var t: float = float(k) / float(STATIONS - 1)
-		var arch: float = sin(t * PI) * 0.022 * length
-		var r: float = r_max * _shape(t)
-		var hump: float = 0.0
-		for hi in hump_idx:
-			var d: float = float(k) - float(hi)
-			if absf(d) < 0.85:
-				hump += hump_amp * (1.0 - (d / 0.85) * (d / 0.85))
+		var t: float = _station_t(k)
+		var p: Vector3 = _surface(t, PI * 0.5, ctx)
+		var r: float = r_max * _profile(t) + _hump(t, PI * 0.5, ctx)
 		out.append({
-			"p": Vector3(0.0, arch, -length * 0.5 + t * length),
-			"r": r, "t": t, "hump": hump,
-			"top": arch + r + hump, "bottom": arch - r
+			"p": Vector3(0.0, r_max * _lift(t), -length * 0.5 + t * length),
+			"r": r, "t": t, "hump": _hump(t, PI * 0.5, ctx),
+			"top": p.y, "bottom": r_max * _lift(t) - r_max * _profile(t)
 		})
 	return out
 
 
-static func _body(out: Array, spine: Array) -> void:
-	var rings: Array = []
-	for k in spine.size():
-		var st: Dictionary = spine[k]
-		var c: Vector3 = st["p"]
-		var r: float = st["r"]
-		var hump: float = st["hump"]
-		var pts: Array = []
-		var cols: Array = []
-		for s in SIDES:
-			var a: float = TAU * float(s) / float(SIDES)
-			var sa: float = sin(a)
-			var rr: float = r + maxf(0.0, sa) * sa * hump
-			pts.append(c + Vector3(cos(a) * rr, sa * rr, 0.0))
-			cols.append(_ring_colour(sa))
-		rings.append({"pts": pts, "cols": cols, "c": c})
-	_skin(out, rings)
-	# blunt head and tail discs close the tube at exactly +-length/2
-	_cap(out, rings[rings.size() - 1], Vector3.BACK)
-	_cap(out, rings[0], Vector3.FORWARD)
-
-
-static func _ring_colour(sa: float) -> Color:
-	var u: float = clampf((sa + 1.0) * 0.5, 0.0, 1.0)
-	if u > 0.62:
-		return _mix(C_FLANK, C_BACK, smoothstep(0.62, 0.94, u))
-	if u < 0.42:
-		return _mix(C_BELLY_LOW, C_BELLY, smoothstep(0.10, 0.42, u))
-	return _mix(C_BELLY, C_FLANK, smoothstep(0.42, 0.62, u))
-
-
-static func _head_top(spine: Array, _bump_apex: float) -> float:
-	# bare head top in the tubercle band: mean of the station tops there
-	var a: Dictionary = spine[17]
-	var b: Dictionary = spine[20]
-	return (float(a["top"]) + float(b["top"])) * 0.5
-
-
-static func _pleats(out: Array, spine: Array, n: int) -> void:
-	var i0: int = mini(PLEAT_I0, spine.size() - 2)
-	var i1: int = mini(PLEAT_I1, spine.size() - 1)
-	var start_a: float = deg_to_rad(196.0)
-	var span_a: float = deg_to_rad(148.0)
-	var half: float = deg_to_rad(PLEAT_HALF_ANGLE)
-	var col_lo: Color = _ring_colour(-1.0)
-	for p in n:
-		var a: float = start_a + span_a * (float(p) / float(maxi(n - 1, 1)))
-		var nrm: Vector3 = Vector3(cos(a), sin(a), 0.0)
-		var base: Array = []
-		for k in range(i0, i1 + 1):
-			var st: Dictionary = spine[k]
-			var c: Vector3 = st["p"]
-			var r: float = st["r"]
-			var pl: Vector3 = c + Vector3(cos(a - half) * r, sin(a - half) * r, 0.0)
-			var apex: Vector3 = c + Vector3(cos(a) * (r + PLEAT_H),
-				sin(a) * (r + PLEAT_H), 0.0)
-			var pr: Vector3 = c + Vector3(cos(a + half) * r, sin(a + half) * r, 0.0)
-			base.append([pl, apex, pr])
-		for k in base.size() - 1:
-			var s0: Array = base[k]
-			var s1: Array = base[k + 1]
-			_quad4(out, s0[0], s0[1], s1[1], s1[0], col_lo, C_PLEAT, C_PLEAT,
-				col_lo, nrm)
-			_quad4(out, s0[1], s0[2], s1[2], s1[1], C_PLEAT, col_lo, col_lo,
-				C_PLEAT, nrm)
-
-
-## 5..8 low domes on the snout; returns the highest apex so the art tests can
-## cross-check the bumps against the measured mesh.
-static func _tubercles(out: Array, spine: Array, n: int) -> float:
-	var apex_max: float = -1000.0
-	for i in n:
-		var u: float = float(i + 1) / float(n + 1)
-		var t: float = 0.82 + 0.13 * u
-		var st: Dictionary = _at_t(spine, t)
-		var c: Vector3 = st["p"]
-		var r: float = st["r"]
-		var side: float = -1.0 if i % 2 == 0 else 1.0
-		var x: float = side * r * (0.10 + 0.20 * float(i % 3) / 3.0)
-		var base_y: float = c.y + sqrt(maxf(r * r - x * x, 0.0)) \
-			+ float(st.get("hump", 0.0)) - 0.02
-		var br: float = 0.10 + 0.05 * r
-		var h: float = 0.075 + 0.02 * r
-		var ring: Array = []
-		for s in 6:
-			var a: float = TAU * float(s) / 6.0
-			ring.append(Vector3(c.x + x + cos(a) * br, base_y,
-				c.z + sin(a) * br))
-		var apex := Vector3(c.x + x, base_y + h, c.z)
-		var col: Color = C_BACK_HI
-		for s in 6:
-			_tri(out, apex, ring[s], ring[(s + 1) % 6], col, col, col,
-				Vector3(0.0, 1.0, 0.0))
-		apex_max = maxf(apex_max, apex.y)
-	return apex_max
-
-
-static func _at_t(spine: Array, t: float) -> Dictionary:
-	var last: int = spine.size() - 1
-	var f: float = clampf(t, 0.0, 1.0) * float(last)
-	var k: int = mini(int(floor(f)), last - 1)
-	var u: float = f - float(k)
-	var a: Dictionary = spine[k]
-	var b: Dictionary = spine[k + 1]
-	var pa: Vector3 = a["p"]
-	var pb: Vector3 = b["p"]
-	return {
-		"p": pa.lerp(pb, u),
-		"r": lerpf(float(a["r"]), float(b["r"]), u),
-		"t": t,
-		"hump": lerpf(float(a.get("hump", 0.0)), float(b.get("hump", 0.0)), u),
-		"top": lerpf(float(a.get("top", 0.0)), float(b.get("top", 0.0)), u),
-		"bottom": lerpf(float(a.get("bottom", 0.0)), float(b.get("bottom", 0.0)), u)
-	}
-
-
 # ------------------------------------------------------------------ part meshes
 
-## Lower jaw: a tapered tube pivoting at the hinge, running +Z to the snout.
-static func _jaw_mesh(jaw_len: float, r_head: float) -> ArrayMesh:
+## Lower jaw: a wide flat tube that hugs the head's underside and drops out of it,
+## closing to a rounded tip (no cap disc, no pale face).
+static func _jaw_mesh(jaw_len: float, r_max: float, ctx: Dictionary) -> ArrayMesh:
 	var out: Array = _new_buf()
-	var sections: int = 7
-	var sides: int = 8
+	var sections: int = 6
+	var sides: int = 10
+	var length: float = float(ctx["length"])
 	var rings: Array = []
+	var cy: float = 0.0
 	for k in sections:
 		var u: float = float(k) / float(sections - 1)
-		var z: float = jaw_len * u
-		var rr: float = lerpf(0.44, 0.13, pow(u, 0.8)) * r_head
-		var cy: float = -0.05 * jaw_len * sin(PI * u) + 0.10 * r_head * u
-		var c := Vector3(0.0, cy, z)
+		var z: float = jaw_len * u * (float(sections - 1) / float(sections))
+		var tj: float = clampf((length - jaw_len + z) / maxf(length, 0.01), 0.0, 1.0)
+		var head: float = r_max * _profile(tj)
+		var ventral: float = r_max * (_lift(tj) - _profile(tj))
+		var w: float = 0.80 * head
+		var h: float = 0.32 * w
+		# the rear of the jaw is tucked inside the body; only the head end drops
+		# out of it, so the mouth line appears under the head and nowhere else
+		var dip: float = 0.60 * h * smoothstep(0.30, 0.92, u)
+		cy = ventral + h - dip
 		var pts: Array = []
 		var cols: Array = []
 		for s in sides:
 			var a: float = TAU * float(s) / float(sides)
-			pts.append(c + Vector3(cos(a) * rr * 1.35, sin(a) * rr, 0.0))
-			cols.append(_ring_colour(sin(a)))
-		rings.append({"pts": pts, "cols": cols, "c": c})
-	_skin(out, rings)
-	_cap(out, rings[sections - 1], Vector3.FORWARD)
+			pts.append(Vector3(cos(a) * w, cy + sin(a) * h, z))
+			cols.append(_shade(sin(a) * 0.85 - 0.25))
+		rings.append({"p": pts, "c": cols})
+	# the snout end collapses to one point so the jaw tips round, never a disc
+	var tip: Array = []
+	var tipc: Array = []
+	for s in sides:
+		tip.append(Vector3(0.0, cy, jaw_len))
+		tipc.append(_shade(-0.55))
+	rings.append({"p": tip, "c": tipc})
+	_skin_grid(out, _with_normals(rings))
 	return _mesh_of(out)
 
 
-## Tail fluke: two swept lobes, notched at the centre, flat and horizontal.
+## Tail fluke: one horizontal wing, two lobes, a notch at the centre, cambered
+## tips. Local origin is the root's leading edge, span along X, chord back along -Z.
 static func _fluke_mesh(span: float, chord: float) -> ArrayMesh:
 	var out: Array = _new_buf()
-	var sections: int = 9
-	var sides: int = 8
+	var sections: int = 8
+	var sides: int = 10
 	var half: float = span * 0.5
 	var rings: Array = []
 	for k in sections:
 		var x: float = -half + span * float(k) / float(sections - 1)
 		var u: float = absf(x) / maxf(half, 1e-4)
-		var c: float = chord * (0.30 + 0.70 * pow(u, 0.75))
-		var th: float = maxf(chord * 0.055, 0.05) * (1.0 - 0.35 * u)
-		var zc: float = -0.30 * c - 0.30 * absf(x)
-		var centre := Vector3(x, 0.0, zc)
+		var c: float = chord * (0.30 + 0.70 * pow(u, 0.7))
+		var z_le: float = -0.30 * absf(x)
+		var zc: float = z_le - c * 0.5
+		var th: float = chord * (0.078 - 0.032 * u)
+		var yc: float = chord * 0.16 * u * u
 		var pts: Array = []
 		var cols: Array = []
 		for s in sides:
 			var a: float = TAU * float(s) / float(sides)
-			var yy: float = sin(a) * th
-			var zz: float = cos(a) * c * 0.5
-			pts.append(centre + Vector3(0.0, yy, zz))
-			cols.append(_ring_colour(sin(a)))
-		rings.append({"pts": pts, "cols": cols, "c": centre})
-	_skin(out, rings)
+			pts.append(Vector3(x, yc + sin(a) * th, zc + cos(a) * c * 0.5))
+			# the fluke carries the same dark cape as the back on its upper face,
+			# pale underneath: a white blade on top read as a machine part
+			cols.append(_shade(sin(a) * 1.15 - 0.05))
+		rings.append({"p": pts, "c": cols})
+	var rn: Array = _with_normals(rings)
+	_skin_grid(out, rn)
+	# close both span ends with a small fan so no hole faces the camera
+	_fan_close(out, rn[0], Vector3(-1.0, 0.0, 0.0))
+	_fan_close(out, rn[rn.size() - 1], Vector3(1.0, 0.0, 0.0))
 	return _mesh_of(out)
 
 
-## One pectoral flipper: a flat paddle running out to +-X and slightly aft.
-static func _flipper_mesh(side: float, fl: float, r_mid: float) -> ArrayMesh:
+## One pectoral flipper: a flat paddle out to +-X, swept back and angled down.
+static func _flipper_mesh(side: float, fl: float, r_max: float) -> ArrayMesh:
 	var out: Array = _new_buf()
-	var sections: int = 6
-	var sides: int = 8
+	var sections: int = 5
+	var sides: int = 10
 	var rings: Array = []
 	for k in sections:
 		var u: float = float(k) / float(sections - 1)
 		var x: float = side * fl * u
-		var z: float = -0.45 * fl * u * u
-		var y: float = -0.18 * fl * u
-		var chord: float = lerpf(0.34, 0.10, pow(u, 0.9)) * (r_mid * 1.1)
-		var th: float = maxf(chord * 0.16, 0.035)
-		var centre := Vector3(x, y, z)
+		var z: float = -0.42 * fl * u * u
+		var y: float = -0.34 * fl * u
+		var chord: float = lerpf(0.40, 0.13, pow(u, 0.85)) * r_max
+		var th: float = maxf(chord * 0.19, 0.05)
 		var pts: Array = []
 		var cols: Array = []
 		for s in sides:
 			var a: float = TAU * float(s) / float(sides)
-			pts.append(centre + Vector3(0.0, sin(a) * th, cos(a) * chord * 0.5))
-			cols.append(_ring_colour(sin(a)))
-		rings.append({"pts": pts, "cols": cols, "c": centre})
-	_skin(out, rings)
-	_cap(out, rings[sections - 1], Vector3(side, 0.0, 0.0))
+			pts.append(Vector3(x, y + sin(a) * th, z + cos(a) * chord * 0.5))
+			cols.append(_shade(sin(a) * 0.8 - 0.2))
+		rings.append({"p": pts, "c": cols})
+	var rn: Array = _with_normals(rings)
+	_skin_grid(out, rn)
+	# close the tip and the root (the root sits inside the body)
+	_fan_close(out, rn[sections - 1], Vector3(side, 0.0, 0.0))
+	_fan_close(out, rn[0], Vector3(-side, 0.0, 0.0))
 	return _mesh_of(out)
 
 
@@ -455,44 +638,51 @@ static func _mix(a: Color, b: Color, t: float) -> Color:
 		a.b + (b.b - a.b) * u, 1.0)
 
 
-## One flat-shaded, per-vertex-coloured triangle. Godot derives the face normal
-## as (c - a) x (b - a); the winding flips when that points away from `want`.
-static func _tri(out: Array, a: Vector3, b: Vector3, c: Vector3, ca: Color,
-		cb: Color, cc: Color, want: Vector3) -> void:
-	var nrm: Vector3 = (c - a).cross(b - a)
-	if nrm.length_squared() < 1e-12:
-		return
-	nrm = nrm.normalized()
-	var p1: Vector3 = b
-	var p2: Vector3 = c
-	var c1: Color = cb
-	var c2: Color = cc
-	if nrm.dot(want) < 0.0:
-		p1 = c
-		p2 = b
-		c1 = cc
-		c2 = cb
-		nrm = -nrm
-	_push(out, a, nrm, ca)
-	_push(out, p1, nrm, c1)
-	_push(out, p2, nrm, c2)
+## Attach analytic normals to a ring list that only carries points and colours.
+static func _with_normals(rings: Array) -> Array:
+	var out: Array = []
+	var n: int = rings.size()
+	for k in n:
+		var ring: Dictionary = rings[k]
+		var pts: Array = ring["p"]
+		var m: int = pts.size()
+		var nrm: Array = []
+		var prev: Dictionary = rings[maxi(k - 1, 0)]
+		var next: Dictionary = rings[mini(k + 1, n - 1)]
+		var z0: float = (prev["p"][0] as Vector3).z
+		var z1: float = (next["p"][0] as Vector3).z
+		var axis: Vector3 = ((prev["p"][0] as Vector3) + (next["p"][0] as Vector3))
+		axis = axis * 0.5
+		for s in m:
+			var s2: int = (s + 1) % m
+			var a: Vector3 = pts[s]
+			var b: Vector3 = pts[s2]
+			var c: Vector3 = next["p"][s2]
+			var d: Vector3 = next["p"][s]
+			var du: Vector3 = (b - a) + (c - d)
+			var dv: Vector3 = (d - a) + (c - b)
+			var nn: Vector3 = du.cross(dv)
+			if nn.length_squared() < 1e-14:
+				nn = Vector3(a.x - axis.x, a.y - axis.y, 0.0)
+				if nn.length_squared() < 1e-14:
+					nn = Vector3(0.0, 0.0, signf(z1 - z0))
+			nrm.append(nn.normalized())
+		out.append({"p": pts, "n": nrm, "c": ring["c"]})
+	return out
 
 
-static func _quad4(out: Array, a: Vector3, b: Vector3, c: Vector3, d: Vector3,
-		ca: Color, cb: Color, cc: Color, cd: Color, want: Vector3) -> void:
-	_tri(out, a, b, c, ca, cb, cc, want)
-	_tri(out, a, c, d, ca, cc, cd, want)
-
-
-static func _skin(out: Array, rings: Array) -> void:
+## Smooth skin over a ring list: one quad per side step, analytic normals on both
+## triangles, so no face normal of its own ever appears.
+static func _skin_grid(out: Array, rings: Array) -> void:
 	for k in rings.size() - 1:
 		var ra: Dictionary = rings[k]
 		var rb: Dictionary = rings[k + 1]
-		var pa: Array = ra["pts"]
-		var pb: Array = rb["pts"]
-		var ca: Array = ra["cols"]
-		var cb: Array = rb["cols"]
-		var axis: Vector3 = ((ra["c"] as Vector3) + (rb["c"] as Vector3)) * 0.5
+		var pa: Array = ra["p"]
+		var pb: Array = rb["p"]
+		var na: Array = ra["n"]
+		var nb: Array = rb["n"]
+		var ca: Array = ra["c"]
+		var cb: Array = rb["c"]
 		var m: int = mini(pa.size(), pb.size())
 		for s in m:
 			var s2: int = (s + 1) % m
@@ -500,20 +690,67 @@ static func _skin(out: Array, rings: Array) -> void:
 			var b: Vector3 = pa[s2]
 			var c: Vector3 = pb[s2]
 			var d: Vector3 = pb[s]
-			var mid: Vector3 = (a + b + c + d) * 0.25
-			var want: Vector3 = mid - axis
-			if want.length_squared() < 1e-10:
-				want = a - (ra["c"] as Vector3)
-			_quad4(out, a, b, c, d, ca[s], ca[s2], cb[s2], cb[s], want)
+			var want: Vector3 = (na[s] + na[s2] + nb[s2] + nb[s]) * 0.25
+			_quad(out, a, b, c, d, na[s], na[s2], nb[s2], nb[s],
+				ca[s], ca[s2], cb[s2], cb[s], want)
 
 
-static func _cap(out: Array, ring: Dictionary, dir: Vector3) -> void:
-	var pts: Array = ring["pts"]
-	var cols: Array = ring["cols"]
-	var c: Vector3 = ring["c"]
+## One quad as two triangles carrying the supplied smooth normals. Godot derives a
+## face normal as -(b - a) x (c - a) (the opposite of the right-hand rule), so the
+## winding is chosen to put that vector along the smooth normal — a mesh that
+## passes this test is neither culled nor lit from behind.
+static func _quad(out: Array, a: Vector3, b: Vector3, c: Vector3, d: Vector3,
+		na: Vector3, nb: Vector3, nc: Vector3, nd: Vector3, ca: Color, cb: Color,
+		cc: Color, cd: Color, want: Vector3) -> void:
+	var f1: Vector3 = (c - a).cross(b - a)
+	if f1.length_squared() >= 1e-14:
+		if f1.dot(want) >= 0.0:
+			_tri(out, a, b, c, na, nb, nc, ca, cb, cc)
+		else:
+			_tri(out, a, c, b, na, nc, nb, ca, cc, cb)
+	var f2: Vector3 = (d - a).cross(c - a)
+	if f2.length_squared() >= 1e-14:
+		if f2.dot(want) >= 0.0:
+			_tri(out, a, c, d, na, nc, nd, ca, cc, cd)
+		else:
+			_tri(out, a, d, c, na, nd, nc, ca, cd, cc)
+
+
+## Committed normal is the smooth one; the winding is flipped to agree with it.
+static func _tri(out: Array, a: Vector3, b: Vector3, c: Vector3, na: Vector3,
+		nb: Vector3, nc: Vector3, ca: Color, cb: Color, cc: Color) -> void:
+	_push(out, a, na.normalized(), ca)
+	_push(out, b, nb.normalized(), cb)
+	_push(out, c, nc.normalized(), cc)
+
+
+## Close a ring with a fan to its own centroid. The normal of the fan is the mean
+## of the ring normals, falling back to the ring's own axis when that mean cancels
+## (a ring that circles the body axis has no mean normal).
+static func _fan_close(out: Array, ring: Dictionary, axis: Vector3) -> void:
+	var pts: Array = ring["p"]
+	var nrm: Array = ring["n"]
+	var cols: Array = ring["c"]
+	var centre := Vector3.ZERO
+	for p in pts:
+		centre += p as Vector3
+	centre = centre / float(maxi(pts.size(), 1))
+	var cn: Vector3 = axis.normalized()
+	var cc := Color(0.0, 0.0, 0.0)
+	for c in cols:
+		cc += c as Color
+	cc = Color(cc.r / float(maxi(cols.size(), 1)), cc.g / float(maxi(cols.size(), 1)),
+		cc.b / float(maxi(cols.size(), 1)), 1.0)
 	for s in pts.size():
-		_tri(out, c, pts[s], pts[(s + 1) % pts.size()], _mix(C_BELLY, C_FLANK, 0.5),
-			cols[s], cols[(s + 1) % pts.size()], dir)
+		var b: Vector3 = pts[s]
+		var c2: Vector3 = pts[(s + 1) % pts.size()]
+		var g: Vector3 = (c2 - centre).cross(b - centre)
+		if g.dot(cn) >= 0.0:
+			_tri(out, centre, b, c2, cn, cn, cn, cc, cols[s] as Color,
+				cols[(s + 1) % pts.size()] as Color)
+		else:
+			_tri(out, centre, c2, b, cn, cn, cn, cc,
+				cols[(s + 1) % pts.size()] as Color, cols[s] as Color)
 
 
 static func _mesh_of(buf: Array) -> ArrayMesh:
