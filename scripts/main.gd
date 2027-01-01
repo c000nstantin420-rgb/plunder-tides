@@ -14,6 +14,8 @@ const PortTown = preload("res://scripts/render/port_town.gd")
 const ShipSim = preload("res://scripts/combat/ship_sim.gd")
 const Boarding = preload("res://scripts/combat/boarding.gd")
 const Duel = preload("res://scripts/combat/duel.gd")
+const ShipRide = preload("res://scripts/render/ship_ride.gd")
+const Ocean = preload("res://scripts/render/ocean.gd")
 const CombatScreen = preload("res://scripts/ui/combat_screen.gd")
 const PirateFlag = preload("res://scripts/render/pirate_flag.gd")
 const PiratesMod = preload("res://scripts/ai/pirates.gd")
@@ -107,6 +109,7 @@ var _last_heading: float = 0.0
 var _luff_log_t: float = -50.0
 var _wind_cache: Dictionary = {}
 var _course_step_cache: Dictionary = {}
+var _ride_len: float = 0.0  # hull length, cached from the player mesh AABB
 var _wind_cache_t: float = -1.0
 
 # combat feedback (scripts/render/combat_fx.gd) + sinking wrecks
@@ -430,9 +433,24 @@ func _physics_process(delta: float) -> void:
 	_refresh_focus()
 	var node := _player_node()
 	if node != null and is_instance_valid(node):
-		node.position = Vector3(sim.ship.pos.x, sin(world_time * 1.6) * 0.09, sim.ship.pos.y)
+		# the hull rides the actual swell: heave from the water height under the centre,
+		# pitch from bow/stern difference, roll from the cross slope (see ship_ride.gd).
+		if _ride_len <= 0.0:
+			var hull_mi := node.find_child("Hull", true, false)
+			if hull_mi != null and hull_mi is MeshInstance3D and (hull_mi as MeshInstance3D).mesh != null:
+				_ride_len = (hull_mi as MeshInstance3D).mesh.get_aabb().size.z
+			if _ride_len < 6.0:
+				_ride_len = 14.0
+		var ride_wind: float = float(Game.player.get("wind_speed", 10.0))
+		var hpos: Dictionary = ShipRide.pose(
+			func(off: Vector2, tt: float, ww: float) -> float:
+				return Ocean.height(sim.ship.pos + off, tt, ww),
+			ride_wind, world_time * 1.0, _ride_len)
+		node.position = Vector3(sim.ship.pos.x, float(hpos["heave"]), sim.ship.pos.y)
 		node.rotation.y = PI * 0.5 - float(sim.ship.heading)
-		node.rotation.z = -clampf(float(sim.ship.speed) * 0.03, -0.18, 0.18)
+		# pose pitches about x (bow up/down along the hull) and rolls about z (beam).
+		node.rotation.x = deg_to_rad(float(hpos["pitch"]))
+		node.rotation.z = deg_to_rad(float(hpos["roll"]))
 		var sails := node.get_node_or_null("Sails")
 		if sails != null:
 			var dismasted: bool = float(sim.ship.sail_hp) < DISMAST_SAIL
