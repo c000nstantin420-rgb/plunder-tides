@@ -447,6 +447,15 @@ func _physics_process(delta: float) -> void:
 				return Ocean.height(sim.ship.pos + off, tt, ww),
 			ride_wind, world_time * 1.0, _ride_len)
 		node.position = Vector3(sim.ship.pos.x, float(hpos["heave"]), sim.ship.pos.y)
+		# dry deck: if pitch/roll clamps leave bow or stern under a crest, lift the whole hull
+		# by the worst penetration so no vertex sits below the surface.
+		var hp: Array = ShipRide.hull_points(_ride_len)
+		var clear: float = ShipRide.min_clearance(hpos,
+			func(off: Vector2, tt: float, ww: float) -> float:
+				return Ocean.height(sim.ship.pos + off, tt, ww),
+			ride_wind, world_time * 1.0, hp)
+		if clear < 0.0:
+			node.position.y -= clear
 		node.rotation.y = PI * 0.5 - float(sim.ship.heading)
 		# pose pitches about x (bow up/down along the hull) and rolls about z (beam).
 		node.rotation.x = deg_to_rad(float(hpos["pitch"]))
