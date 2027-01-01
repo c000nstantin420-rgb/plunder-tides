@@ -610,7 +610,7 @@ func _check_tutorial_live_state() -> Dictionary:
 		"course_port": TYPE_STRING, "crew_open": TYPE_BOOL, "rations": TYPE_FLOAT,
 		"water": TYPE_FLOAT, "crew_living": TYPE_INT, "enemy_id": TYPE_STRING,
 		"enemy_dist_m": TYPE_FLOAT, "engaged": TYPE_BOOL, "shots_fired": TYPE_INT,
-		"boarding": TYPE_BOOL, "prize_taken": TYPE_BOOL, "struck": TYPE_BOOL,
+		"boarding": TYPE_BOOL, "boarding_won": TYPE_BOOL, "prize_taken": TYPE_BOOL, "struck": TYPE_BOOL,
 		"dt": TYPE_FLOAT,
 	}
 	var miss: Array = []
@@ -706,6 +706,11 @@ func _check_tutorial() -> void:
 	ok(float(main._tutorial_ctx(DT)["enemy_dist_m"]) < 400.0,
 		"the tutorial foe is inside the 400 m engage range",
 		"%.0f m" % float(main._tutorial_ctx(DT)["enemy_dist_m"]))
+	# step 8 wants a DECIDED deck fight: a grapple in progress never passes it, so the
+	# glue drives the boarding to the result the module reads as `boarding_won`
+	ok(not bool(main._tutorial_ctx(DT)["boarding_won"]), "no deck fight is won yet")
+	main._tut_boarding_won = true
+	ok(bool(main._tutorial_ctx(DT)["boarding_won"]), "a won deck fight is published to the ctx")
 	for i in 10:
 		main._tutorial_step(1.0)
 		main._shots_fired += 1

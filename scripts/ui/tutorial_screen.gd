@@ -134,6 +134,20 @@ static func reward_text(rw) -> String:
 	return " ".join(PackedStringArray(parts))
 
 
+## Header line the card draws for a state. `ack` is the flash the game shows for
+## HOLD_ACK_S after a step is earned, so the player sees the step they just finished
+## instead of the next one.
+static func header_text(st) -> String:
+	if typeof(st) != TYPE_DICTIONARY:
+		return "TUTORIAL"
+	var d: Dictionary = st
+	if bool(d.get("ack", false)):
+		return "STEP %d COMPLETE" % int(d.get("step", 1))
+	if bool(d.get("done", false)):
+		return "TUTORIAL COMPLETE"
+	return "TUTORIAL %d / %d" % [int(d.get("step", 1)), int(d.get("total", 8))]
+
+
 ## Screen-space layout for a viewport size. Pure geometry so tests can check touch sizes
 ## and safe placement without a rendered frame.
 func layout_for(sz: Vector2) -> Dictionary:
@@ -189,6 +203,7 @@ func state() -> Dictionary:
 		"target": String(_state.get("target", "")),
 		"reward": rw,
 		"done": bool(_state.get("done", false)),
+		"ack": bool(_state.get("ack", false)),
 		"meter": _meter,
 		"close_rect": [close_r.position.x, close_r.position.y, close_r.size.x, close_r.size.y],
 		"panel_rect": [panel.position.x, panel.position.y, panel.size.x, panel.size.y],
@@ -259,6 +274,7 @@ func _draw_card() -> void:
 	var target: Rect2 = L["target"]
 	var meter: Rect2 = L["meter"]
 	var done: bool = bool(_state.get("done", false))
+	var ack: bool = bool(_state.get("ack", false))
 	# card: drop shadow, plate, gold edge, gold spine
 	c.draw_rect(Rect2(panel.position + Vector2(3.0, 4.0), panel.size), Color(0, 0, 0, 0.35))
 	c.draw_rect(panel, C_CARD)
@@ -267,10 +283,9 @@ func _draw_card() -> void:
 	# header: "TUTORIAL n / 8" left, " +10 GOLD" right, inside the space left of HIDE
 	var head_x: float = header.position.x + 8.0
 	var head_w: float = header.size.x - 8.0
-	var head_txt: String = "TUTORIAL COMPLETE" if done else "TUTORIAL %d / %d" % [
-		int(_state.get("step", 1)), int(_state.get("total", 8))]
+	var head_txt: String = header_text(_state)
 	c.draw_string(_font_bold, Vector2(head_x, header.position.y + 18.0), head_txt,
-		HORIZONTAL_ALIGNMENT_LEFT, head_w, FS_HEADER, C_DONE if done else C_GOLD)
+		HORIZONTAL_ALIGNMENT_LEFT, head_w, FS_HEADER, C_DONE if (done or ack) else C_GOLD)
 	var rw_txt: String = "" if done else reward_text(_state.get("reward", {}))
 	if rw_txt != "" and head_w >= REWARD_MIN_HEADER_W:
 		c.draw_string(_font, Vector2(head_x, header.position.y + 18.0), rw_txt,

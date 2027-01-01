@@ -706,6 +706,23 @@ func _draw_hud() -> void:
 	for i in logs.size():
 		c.draw_string(_font, Vector2(16, sz.y - 270 - i * 18), String(logs[i]), HORIZONTAL_ALIGNMENT_LEFT, 620, 14, Color(0.92, 0.9, 0.8, 0.85))
 
+	# --- one-line tip (14 px): in irons, or AUTO-HELM fighting the step-6 chase. Parent
+	#     publishes hud_state()["tip"]; it is drawn under the top bar, or under the tutorial
+	#     card when the card owns that corner.
+	var tip_txt: String = String(st.get("tip", ""))
+	if tip_txt != "" and dialog.is_empty():
+		var tw: float = 440.0
+		var tx: float = sz.x * 0.5 - tw * 0.5
+		var ty: float = 132.0
+		if main != null and main.has_method("tutorial_card_open") and bool(main.call("tutorial_card_open")):
+			tx = 12.0
+			ty = 306.0
+		c.draw_rect(Rect2(tx, ty, tw, 24.0), Color(0.10, 0.07, 0.05, 0.92))
+		c.draw_rect(Rect2(tx, ty, 3.0, 24.0), C_DANGER)
+		c.draw_rect(Rect2(tx, ty, tw, 24.0), Color(0.85, 0.45, 0.3, 0.6), false, 1.0)
+		c.draw_string(_font_bold, Vector2(tx + 10, ty + 17.0), tip_txt,
+			HORIZONTAL_ALIGNMENT_LEFT, tw - 20.0, 14, Color(0.95, 0.86, 0.62))
+
 	# --- dock button only while a harbour is in reach and no dialog is open
 	var dock_btn := get_node_or_null("DockBtn")
 	if dock_btn != null:

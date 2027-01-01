@@ -178,6 +178,11 @@ var settings_screen = null
 var _settings: Dictionary = {}
 
 # --- tutorial (scripts/quest/tutorial.gd + scripts/ui/tutorial_screen.gd) -------
+const TUT_ACK_S := 0.8                # the completed step stays on the card this long
+const TUT_FOE_SPEED := 0.2            # m/s hull speed of the lesson hull: she is limping,
+                                      # a fraction of the player's 4.8 m/s, so a full-sail
+                                      # run-down closes 350 m -> 70 m in about a minute
+const IRONS_LOG_GAP := 7.0            # seconds between "in irons" log lines
 var _tut = null
 var tutorial_screen = null
 var _tut_ctx: Dictionary = {}
@@ -186,7 +191,12 @@ var _tut_card_step: int = -1          # last step the card was opened for; HIDE 
 var _tut_close_t: float = -1.0        # world_time to close the "complete" card at
 var _shots_fired: int = 0             # sea broadsides; the duel counts its own
 var _tut_prize: bool = false          # a prize was actually taken this session
+var _tut_boarding_won: bool = false   # a boarding party took a deck this session
 var _tut_foe_spawned: bool = false
+var _tut_ack_i: int = -1              # step just earned, flashed on the card for TUT_ACK_S
+var _tut_ack_until: float = -1.0
+var _tip: String = ""                 # one-line HUD cue: irons, autopilot holding the chase
+var _irons_log_t: float = -99.0
 
 func _ready() -> void:
 	_rng.seed = 20261231
@@ -481,6 +491,7 @@ func _physics_process(delta: float) -> void:
 	_gore_tick(delta)
 	_update_wrecks(delta)
 	_dock_logic()
+	_update_tip()
 	_recover_corpse()
 	_tick_days(delta)
 	_heat_tick(delta)
@@ -689,6 +700,13 @@ func _drive_player(delta: float) -> void:
 		Game.player["wind_speed"] = float(wf.get("speed", 0.0))
 		Game.player["point_of_sail"] = pos_name
 		Game.player["drift"] = (cur + drift).length()
+		# In irons is a dead end with no explanation: the hull hangs at walking pace and
+		# nothing says why. Say it, at most once every IRONS_LOG_GAP seconds.
+		if pos_name == "in_irons" and absf(float(sim.ship.speed)) < 1.5 \
+				and world_time - _irons_log_t > IRONS_LOG_GAP:
+			_irons_log_t = world_time
+			_add_log("In irons — the wind is dead ahead. Fall off to fill the sails.",
+				Color(0.9, 0.7, 0.4))
 	wake.push(sim.ship.pos - dir * 3.5, absf(float(sim.ship.speed)))
 	wake.tick(delta)
 	if hud.fire_flags.get("pump", false):
@@ -1232,6 +1250,9 @@ func _boarding_step(delta: float) -> void:
 	if not bool(res.get("active", true)):
 		var winner: String = String(res.get("winner", ""))
 		if winner == "attacker":
+			# the tutorial counts a DECIDED deck fight, never a grapple in progress and
+			# never a repulse: this latch is what step 8 reads as `boarding_won`
+			_tut_boarding_won = true
 			_plunder(_boarding_target)
 		else:
 			_add_log("Repulsed — the deck is ours no longer", Color(0.85, 0.35, 0.3))
@@ -2656,6 +2677,10 @@ func _fresh_game() -> void:
 
 
 ## REPLAY TUTORIAL from the settings panel: re-arm the mission and let the card open.
+## A replay is a fresh lesson: the session latches (prize, won boarding), the step-6 foe
+## flag and the card flash all go back to zero, and a new lesson hull is spawned — the old
+## one is long plundered, and without this step 6 retargeted whatever ambient hull was
+## nearest (measured: a galleon at 480 m that could kill the player).
 func clear_onboarded() -> void:
 	Game.player["onboarded"] = false
 	var flags: Dictionary = _player_flags()
@@ -2666,6 +2691,13 @@ func clear_onboarded() -> void:
 		_tut.reset()
 	_tut_close_t = -1.0
 	_tut_card_step = -1
+	_tut_prize = false
+	_tut_boarding_won = false
+	_tut_ack_i = -1
+	_tut_ack_until = -1.0
+	_tip = ""
+	_tut_foe_spawned = false
+	_spawn_tutorial_foe()
 	if tutorial_screen != null and tutorial_screen.is_open():
 		tutorial_screen.close()
 
@@ -2699,18 +2731,34 @@ func _player_flags() -> Dictionary:
 
 
 ## Step 6 ("close and engage") needs a hull to close on, and a new captain has none: one
-## weak merchant waits 330..370 m off at boot. She is a lesson, not a fight — light hull,
-## so a broadside and a boarding party finish her without costing the player a crew.
+## weak merchant waits 320..350 m off at boot. She is a lesson, not a fight — light hull,
+## a two-hand crew a boarding party can take, and a hull speed of 0.2 m/s against the
+## player's 4.8, so a full-sail run-down closes 350 m in about a minute. Measured with the
+## stock fisher (5.4 m/s, faster than the skiff): 343.6 m -> 67 m took 252.8 s of wall
+## clock, and the 4-pdr round shot does no sail damage, so shooting her could not help.
 func _spawn_tutorial_foe() -> void:
 	if _tut_foe_spawned:
 		return
+	# a replay spawns a fresh lesson: the previous one is sent down instead of sailing
+	# beside the new one, so step 6 can never retarget a second lesson hull
+	for old in enemies:
+		var o: Dictionary = old
+		if bool(o.get("tutorial_foe", false)) and not bool(o.get("dead", false)):
+			o["dead"] = true
+			_release_ship_node(o)
 	_tut_foe_spawned = true
 	var before: int = enemies.size()
-	_spawn_ship("merchant", "fisher", _spawn_point_around(330.0, 370.0))
+	_spawn_ship("merchant", "fisher", _spawn_point_around(320.0, 350.0))
 	for i in range(before, enemies.size()):
 		var e: Dictionary = enemies[i]
 		e.sim.ship["hull"] = minf(float(e.sim.ship.get("hull", 42.0)), 42.0)
 		e.sim.ship["hull_max"] = minf(float(e.sim.ship.get("hull_max", 42.0)), 42.0)
+		# _enemy_move reads this per frame as her top speed, and the merchant brain runs
+		# her at 0.85..1.0 of it: a limping hull the player can run down.
+		e["speed"] = TUT_FOE_SPEED
+		# three hands against three is a coin flip; the lesson hull carries two, so the
+		# 75% gate still passes on a retry after a repulse.
+		e.sim.ship["crew"] = (e.sim.crew_alive() as Array).slice(0, 2)
 		e["tutorial_foe"] = true
 
 
@@ -2722,6 +2770,13 @@ func _tutorial_step(delta: float) -> void:
 	var ctx: Dictionary = _tutorial_ctx(delta)
 	_tut_ctx = ctx
 	var res: Dictionary = _tut.poll(ctx)
+	# hold the step the player just earned on the card for TUT_ACK_S before the next one
+	# opens, so a pass is acknowledged instead of being overwritten on its own frame
+	var adv: Array = res.get("advanced", []) as Array
+	if not adv.is_empty():
+		var ids: Array = _tut.step_ids()
+		_tut_ack_i = ids.find(String(adv[adv.size() - 1]))
+		_tut_ack_until = world_time + TUT_ACK_S
 	for ev in (res.get("rewards", []) as Array):
 		if not (ev is Dictionary):
 			continue
@@ -2759,6 +2814,14 @@ func _reward_line(applied: Dictionary) -> String:
 func _tut_sync_card() -> void:
 	if tutorial_screen == null or _tut == null:
 		return
+	# the pass frame keeps the COMPLETED step on screen for TUT_ACK_S; the next step opens
+	# after that, so the player always sees the step they earned before the new one
+	if _tut_ack_i >= 0:
+		if world_time < _tut_ack_until:
+			if tutorial_screen.is_open():
+				tutorial_screen.refresh(_tut_ack_state(), 1.0)
+			return
+		_tut_ack_i = -1
 	var st: Dictionary = _tut.state()
 	if _tut.done():
 		if _tut_close_t < 0.0:
@@ -2777,6 +2840,33 @@ func _tut_sync_card() -> void:
 		tutorial_screen.open(st, float(_tut.meter(_tut_ctx)))
 	elif tutorial_screen.is_open():
 		tutorial_screen.sync(_tut, _tut_ctx)
+
+
+## The card state for the step the player just earned: what the 0.8 s flash draws.
+func _tut_ack_state() -> Dictionary:
+	if _tut == null or _tut_ack_i < 0:
+		return {}
+	var steps: Array = _tut.steps()
+	if _tut_ack_i >= steps.size():
+		return {}
+	var s: Dictionary = steps[_tut_ack_i]
+	var rw: Dictionary = {}
+	if s.get("reward", null) is Dictionary:
+		rw = (s["reward"] as Dictionary).duplicate(true)
+	return {
+		"step": _tut_ack_i + 1,
+		"index": _tut_ack_i,
+		"total": _tut.total(),
+		"id": String(s.get("id", "")),
+		"title": String(s.get("title", "")),
+		"text": String(s.get("text", "")),
+		"target": String(s.get("target", "")),
+		"reward": rw,
+		"done": false,
+		"ack": true,
+		"rewards_claimed": _tut.rewards_claimed(),
+		"reward_total": _tut.reward_total(),
+	}
 
 
 ## The live state the mission reads. Every key the module documents is here; the ones a
@@ -2814,6 +2904,7 @@ func _tutorial_ctx(delta: float) -> Dictionary:
 		"engaged": duel != null or _boarding != null,
 		"shots_fired": _shots_fired + _duel_broadsides(dstate),
 		"boarding": _boarding != null,
+		"boarding_won": _tut_boarding_won,
 		"prize_taken": _tut_prize or bool(dstate.get("prize", false)),
 		"struck": bool(dstate.get("strikes", false)),
 	}
@@ -3084,6 +3175,28 @@ func _dock_logic() -> void:
 	if not best.is_empty():
 		_near_port = best
 		_prompt = "DOCK  ·  %s" % String(best["name"])
+
+
+## One line of on-screen guidance for the two states a new captain has no way to read:
+## in irons (she will not go and nothing says why) and a chase the AUTO-HELM is fighting
+## (the wheel owns the course, so the stick only nudges and the range never closes —
+## measured 130 s at 323 m with AUTO on). Drawn by the HUD at 14 px from hud_state()["tip"].
+func _update_tip() -> void:
+	_tip = ""
+	if sim == null or sim.ship.is_empty():
+		return
+	if String(Game.player.get("point_of_sail", "")) == "in_irons":
+		_tip = "IN IRONS  ·  wind dead ahead — fall off the wind"
+		return
+	if _tut == null or not _tut_active or _tut.done():
+		return
+	if String(_tut.current().get("id", "")) != "engage":
+		return
+	if not bool(Game.player.get("course_on", false)):
+		return
+	var d: float = float(_tut_ctx.get("enemy_dist_m", -1.0))
+	if d < 0.0 or d > 120.0:
+		_tip = "AUTO-HELM  ·  tap it off to steer at the enemy"
 
 func on_dock_pressed() -> void:
 	if _near_port.is_empty():
@@ -4397,6 +4510,7 @@ func hud_state() -> Dictionary:
 		"whale_hint_dist": _whale_hint_dist,
 		"whale_hint_id": _whale_hint_id,
 		"harpoon_range": HARPOON_RANGE_M,
+		"tip": _tip,
 		"tutorial_step": int(_tut.index() + 1) if _tut != null else 0,
 		"tutorial_done": bool(_tut.done()) if _tut != null else true,
 	}

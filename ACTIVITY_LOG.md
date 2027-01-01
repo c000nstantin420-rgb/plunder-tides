@@ -384,3 +384,47 @@ Screenshots inspected (vision, defects named not scored):
   contract.md`): A = parabola trajectories + log plate (`combat_screen.gd`), B = foam that
   reads (`ocean.gd`/`water.gdshader`/`ocean_band.gd`). Both defects come from frames I
   looked at, not from the children's self-report.
+
+## 2027-01-01 — tutorial playtest fixes (steps 6-8, replay, in irons, pass frame)
+
+Playtest 1 (`notes/playtest_1.md`) found three HIGH defects in the hand-played tutorial; all
+five defects plus the two cheap ones are fixed and re-played with the driver
+(`tools/playtest_tutorial.gd`, `--headless --fixed-fps 60` for the numbers, real display for the
+frames).
+
+- **Step 8 now wants a FINISHED deck fight.** `tutorial.gd` accepts `prize_taken`, `struck` or
+  the new `boarding_won`; `boarding` (grappling in progress) is progress only (meter 0.6) and a
+  repulsed board never passes. `main.gd` latches `_tut_boarding_won` from the boarding result in
+  `_boarding_step` (winner "attacker" only) and publishes it in the live ctx.
+  Replayed: the grapple opened on step 6 resolved on its own after 1716 frames (28.6 s) and the
+  step closed on `boarding=false boarding_won=true prize_taken=true struck=false` — no tap
+  between step 7 and the pass.
+- **Step 6 is a run-down, not a four-minute race.** The lesson hull (spawned at 320..350 m) now
+  carries `speed 0.20 m/s` (she is limping) and a two-hand crew; `_enemy_move` reads that field as
+  her top speed. Replayed: **350.9 m → 68.0 m in 52.4 s of game time = 5.40 m/s closing**
+  (player 4.8..5.1 m/s under full canvas, lesson hull 0.09..0.20 m/s, heading error 1°).
+  Was 343.6 m → 67 m in 252.8 s wall / ~1.09 m/s.
+  Measurement note: at 2 fps llvmpipe Godot runs at most 8 physics steps per frame, so wall
+  seconds overstate the chase ~3-4x; both clocks are printed and the game clock is the one quoted.
+- **Step 6's card says what the check wants.** Text now reads "She is limping, so you are the
+  faster hull: tap AUTO-HELM off, hold full canvas and run her down. Inside 70 metres press BOARD,
+  or beat her guns until she strikes." Target "AUTO-HELM off · close to 70 m". The check still
+  requires an enemy under 400 m, and it now wants a joined fight (grapple / won boarding / prize /
+  strike) instead of a duel merely being open.
+- **AUTO-HELM can no longer fight the chase silently.** The card and the target name the hand-off,
+  and `main._update_tip()` publishes `hud_state()["tip"]` — "AUTO-HELM IS HOLDING HER OFF — tap
+  AUTO-HELM off to steer at the enemy" — for as long as the engage step runs with `course_on`.
+  Drawn by the HUD at 14 px, and stepped under the card when the card owns the corner.
+- **REPLAY TUTORIAL re-arms the lesson.** `clear_onboarded()` clears `_tut_foe_spawned`, the
+  prize/boarding latches and the card flash, then respawns a fresh lesson hull (any previous
+  lesson hull is sent down first, so there is never a second one).
+- **In irons is no longer silent.** `main._drive_player` writes "In irons — the wind is dead
+  ahead. Fall off to fill the sails." at most every `IRONS_LOG_GAP` 7 s, and `_update_tip()`
+  raises "IN IRONS — the wind is dead ahead: fall off to fill the sails" (14 px chip).
+- **The pass frame acknowledges the step.** `_tutorial_step` latches the step just earned and
+  `_tut_sync_card` holds that card (header "STEP n COMPLETE", full meter) for `TUT_ACK_S` 0.8 s
+  before the next step opens.
+- Tests: `tests/test_tutorial.gd` 229 → 286 assertion sites, **346 passed, 0 failed** (new
+  `_test_card_text_matches_check` and a booted-scene `_test_main_wiring` that drives 1..5 live,
+  checks the lesson hull, both boarding outcomes, the 0.8 s flash, both tips and the replay).
+  `tests/test_main_glue.gd` 131 passed. Tree `ALL SUITES OK`.

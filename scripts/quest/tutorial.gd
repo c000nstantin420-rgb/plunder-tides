@@ -22,7 +22,8 @@ extends RefCounted
 ##   enemy_dist_m    float        metres to that enemy (-1 when none)
 ##   engaged         bool         duel open, battle screen up, or a boarding under way
 ##   shots_fired     int          broadsides fired so far (sea guns + duel broadsides)
-##   boarding        bool         grappling / boarding started
+##   boarding        bool         grappling / boarding STARTED (not a win)
+##   boarding_won    bool         a boarding party took her deck (latched by the game)
 ##   prize_taken     bool         enemy captured or plundered
 ##   struck           bool        enemy struck her colours in a duel
 ##   dt              float        seconds since the previous poll (the only clock, capped 1 s)
@@ -31,6 +32,11 @@ extends RefCounted
 ## poll(): the wind step accumulates seconds sailed on a fast point of sail, the chart
 ## step remembers the chart was opened, the provisions step remembers the crew screen was
 ## opened, and the broadside step counts shots fired after the engage step first passed.
+##
+## Step 6 and step 8 both demand something the player DID, not a flag that is already
+## true: step 6 needs a fight that was actually joined (a grapple, a won boarding, a
+## prize or a strike) inside 400 m, and step 8 needs the boarding to be FINISHED — a
+## live deck fight or a repulsed board never passes it.
 ##
 ## Rewards are emitted exactly once per step in poll()["rewards"] as {id, reward}; apply
 ## them to the player with apply_reward(player, reward). state() publishes
@@ -90,8 +96,8 @@ const STEPS: Array = [
 	{
 		"id": "engage",
 		"title": "Close and engage",
-		"text": "Bring an enemy hull inside 400 metres and engage her with BOARD or your guns. At that range your broadside bears and a boarding party can reach her deck.",
-		"target": "Enemy inside 400 m, engaged",
+		"text": "She is limping, so you are the faster hull: tap AUTO-HELM off, hold full canvas and run her down. Inside 70 metres press BOARD, or beat her guns until she strikes.",
+		"target": "AUTO-HELM off · close to 70 m",
 		"reward": {"gold": 25},
 	},
 	{
@@ -104,8 +110,8 @@ const STEPS: Array = [
 	{
 		"id": "prize",
 		"title": "Grapple and board",
-		"text": "Grappling irons reach a hull within 70 metres: close in and press BOARD to storm her deck. Or beat her in a duel until she strikes, then take the prize.",
-		"target": "Board her or take the prize",
+		"text": "Grappling irons bite at 70 metres: press BOARD and win the deck fight — a repulsed board takes nothing. Beat her in a duel instead and TAKE the prize.",
+		"target": "Win the deck fight or take her",
 		"reward": {"gold": 50, "renown": 20},
 	},
 ]
@@ -243,15 +249,23 @@ func check_step(id: String, ctx: Dictionary) -> bool:
 				and _int(ctx, "crew_living", 0) >= PROV_CREW
 		"engage":
 			var dist: float = _float(ctx, "enemy_dist_m", -1.0)
+			# A live duel or a grapple that just started is not an engagement: the step
+			# wants a fight that was joined and went somewhere. A grapple under way, a won
+			# boarding, a prize or a strike all prove it; `engaged` alone does not.
 			return _str(ctx, "enemy_id", "") != "" \
 				and dist >= 0.0 and dist < ENGAGE_RANGE_M \
-				and _bool(ctx, "engaged", false)
+				and (_bool(ctx, "boarding", false) \
+					or _bool(ctx, "boarding_won", false) \
+					or _bool(ctx, "prize_taken", false) \
+					or _bool(ctx, "struck", false))
 		"broadside":
 			return _int(ctx, "shots_fired", 0) > _shot_base
 		"prize":
-			return _bool(ctx, "boarding", false) \
-				or _bool(ctx, "prize_taken", false) \
-				or _bool(ctx, "struck", false)
+			# The deck fight has to be FINISHED. `boarding` (grappling in progress) and a
+			# repulsed board must never pass this: only a win, a prize or a strike does.
+			return _bool(ctx, "prize_taken", false) \
+				or _bool(ctx, "struck", false) \
+				or _bool(ctx, "boarding_won", false)
 	return false
 
 
@@ -289,13 +303,18 @@ func meter(ctx: Dictionary) -> float:
 			var dist: float = _float(ctx, "enemy_dist_m", -1.0)
 			if _str(ctx, "enemy_id", "") != "" and dist >= 0.0:
 				if dist < ENGAGE_RANGE_M:
-					m = 1.0 if _bool(ctx, "engaged", false) else 0.8
+					m = 1.0 if check(ctx) else 0.8
 				else:
 					m = 0.8 * clampf(1.0 - (dist - ENGAGE_RANGE_M) / ENGAGE_RANGE_M, 0.0, 1.0)
 		"broadside":
 			m = clampf(float(_int(ctx, "shots_fired", 0) - _shot_base), 0.0, 1.0)
 		"prize":
-			m = 1.0 if (check(ctx)) else 0.0
+			# A grapple under way is progress, not a pass: the bar stops at 0.6 until the
+			# deck fight is decided, so the card never reads "done" on a live boarding.
+			if check(ctx):
+				m = 1.0
+			elif _bool(ctx, "boarding", false):
+				m = 0.6
 	return clampf(m, 0.0, 1.0)
 
 
