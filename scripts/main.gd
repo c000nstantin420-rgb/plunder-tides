@@ -41,6 +41,13 @@ const Layout = preload("res://scripts/ship/layout.gd")
 const RepMod = preload("res://scripts/econ/rep.gd")
 const RegionEventsMod = preload("res://scripts/events/region_events.gd")
 const EventResolve = preload("res://scripts/events/event_resolve.gd")
+const WhaleSpawner = preload("res://scripts/world/whale_spawner.gd")
+const Whaling = preload("res://scripts/combat/whaling.gd")
+const WhaleMesh = preload("res://scripts/render/whale.gd")
+const HarpoonFX = preload("res://scripts/render/harpoon_fx.gd")
+const SettingsScreen = preload("res://scripts/ui/settings_screen.gd")
+const Tutorial = preload("res://scripts/quest/tutorial.gd")
+const TutorialScreen = preload("res://scripts/ui/tutorial_screen.gd")
 
 const GAME_MINUTES_PER_SEC := 1.0
 
@@ -138,6 +145,49 @@ const DISMAST_FACTOR := 0.5
 const DISMAST_TILT := 1.05
 var _dismast_log_t: float = -100.0
 
+# --- whaling (scripts/world/whale_spawner.gd + scripts/combat/whaling.gd) --------
+## The sea half of the loop: one pod manager, one MeshInstance3D per animal, one
+## whaling.gd fight per whale that has an iron in her, and one visible iron + tow line
+## per shot. Nothing here is decorative: the HUD hint, the HARPOON key and the cargo
+## all read the same live state.
+const WHALE_RECT := 4800.0            # the bound rect stepped around the ship, metres
+const WHALE_HINT_DIST := 120.0        # surfaced whale within this range raises the hint
+const HARPOON_RANGE_M := 25.0         # a boat iron is a two-man shot at 25 m
+const HARPOON_SPEED_KN := 4.0         # faster than that and she sounds instead
+const KN_PER_MS := 1.9438
+const MAX_HARPOONS_DRAWN := 6         # irons on screen at once (three per animal max)
+## The tow line is drawn three times a hand's width. A 3.5 cm hemp line is correct and
+## invisible: at chart distance (50 m) it projects to well under a pixel, so the player
+## sees an iron with no line and reads it as a bug. 10 cm still reads as rope up close.
+const HARPOON_LINE_WIDTH := 0.105
+var _whale_sea = null                 # WhaleSpawner
+var _whale_views: Dictionary = {}     # whale id -> {node, parts, built, length, scale}
+var _whale_fights: Dictionary = {}    # whale id -> Whaling (created on the first iron)
+var _harpoons: Array = []             # [{id, state, node, rope, index, damage}]
+var _whale_hint: String = ""
+var _whale_hint_id: String = ""
+var _whale_hint_dist: float = -1.0
+var _whale_body_mat: StandardMaterial3D = null
+var _iron_mat: StandardMaterial3D = null
+var _tow_mat: StandardMaterial3D = null
+var _iron_meshes: Dictionary = {}     # seed -> ArrayMesh (the iron only varies by seed)
+
+# --- settings (scripts/ui/settings_screen.gd) -----------------------------------
+const CAM_BASE_DIST := 120.0          # CameraRig default, before the zoom preference
+var settings_screen = null
+var _settings: Dictionary = {}
+
+# --- tutorial (scripts/quest/tutorial.gd + scripts/ui/tutorial_screen.gd) -------
+var _tut = null
+var tutorial_screen = null
+var _tut_ctx: Dictionary = {}
+var _tut_active: bool = false         # a save that already finished the mission stays finished
+var _tut_card_step: int = -1          # last step the card was opened for; HIDE sticks
+var _tut_close_t: float = -1.0        # world_time to close the "complete" card at
+var _shots_fired: int = 0             # sea broadsides; the duel counts its own
+var _tut_prize: bool = false          # a prize was actually taken this session
+var _tut_foe_spawned: bool = false
+
 func _ready() -> void:
 	_rng.seed = 20261231
 	_crew_gen = CrewGenScript.new(Game.seed_value)
@@ -208,6 +258,9 @@ func _ready() -> void:
 	if world != null:
 		ports = world.ports()
 	_sync_ports()
+	_setup_whaling()
+	_setup_settings()
+	_setup_tutorial()
 
 func _setup_env() -> void:
 	var rig: Dictionary = Lighting.build("golden_hour")
@@ -377,12 +430,16 @@ func _unhandled_input(event: InputEvent) -> void:
 			KEY_E:
 				on_dock_pressed()
 			KEY_ESCAPE:
-				if crew_screen != null and crew_screen.is_open():
+				if settings_screen != null and settings_screen.is_open():
+					settings_screen.close()
+				elif crew_screen != null and crew_screen.is_open():
 					crew_screen.close()
 				elif chart != null and chart.is_open():
 					chart.hide_chart()
 				elif hud != null and not hud.dialog.is_empty():
 					hud.set_dialog({})
+			KEY_H:
+				_whale_harpoon()
 			KEY_M:
 				_toggle_chart()
 			KEY_C:
@@ -404,6 +461,9 @@ func _physics_process(delta: float) -> void:
 	if sim == null or sim.ship.is_empty():
 		return
 	world_time += delta
+	# The mission reads live state every frame, so it gets to see the frame the duel
+	# freezes the map on; it runs before that early-out on purpose.
+	_tutorial_step(delta)
 	# A duel owns both ships while the side-view fight is up: the sea map freezes so the
 	# two clocks cannot fight over the same sims (duel.step() steps them itself).
 	if _combat_open(delta):
@@ -413,6 +473,7 @@ func _physics_process(delta: float) -> void:
 	sim.step(delta)
 	_ai_step(delta)
 	_beast_step(delta)
+	_whale_step(delta)
 	_spawn_enemies(delta)
 	_update_projectiles(delta)
 	_update_sinkers(delta)
@@ -684,7 +745,9 @@ func _fire_side(side: String) -> void:
 	if target == null:
 		# no hull in range: the shot goes at whatever is breaking the water
 		_hit_beast(sim.ship.pos, rad_to_deg(float(sim.ship.heading)) + (90.0 if side == "port" else -90.0), idx_list.size())
-	cam_rig.add_shake(0.55)
+	_shake(0.55)
+	# one broadside, not one gun: the tutorial counts volleys the player has fired
+	_shots_fired += 1
 	_add_log("Port guns fired" if side == "port" else "Starboard guns fired", Color(0.9, 0.85, 0.7))
 
 func _best_target():
@@ -1128,6 +1191,7 @@ func _apply_prize(haul: Dictionary) -> void:
 			continue
 		taken += int(Cargo.add(sim.ship, float(shipdef.get("cargo", 6)), gid, qty))
 	if taken > 0:
+		_note_prize()
 		_add_log("Cargo taken: %d units" % taken, Color(0.9, 0.82, 0.5))
 	var pris: Array = haul.get("crew_taken", [])
 	if pris.size() > 0:
@@ -1187,6 +1251,7 @@ func _plunder(e) -> void:
 	_recent_loot = minf(500.0, _recent_loot + float(split.get("to_purse", 0.0)) * 0.6)
 	Game.player["renown"] = int(Game.player.get("renown", 0)) + 4
 	Game.player["wanted"] = clampf(float(Game.player.get("wanted", 0.0)) + 9.0, 0.0, 100.0)
+	_note_prize()
 	var cargo: Dictionary = {}
 	var goods: Dictionary = DB.section("goods")
 	var ids: Array = goods.keys()
@@ -1682,7 +1747,7 @@ func _beast_step(delta: float) -> void:
 			sim.apply_hit(5.0, "round", sim.ship.pos, {"leak_chance": 0.5})
 			_hit_fx(sim.ship.pos, "grape")
 			_splash(sim.ship.pos)
-			cam_rig.add_shake(0.85)
+			_shake(0.85)
 			_add_log("Tentacles smash the hull — 5 damage", Color(0.9, 0.5, 0.4))
 		# siren: pulls at the helm and takes the weak-willed over the side
 		if mode == "lure":
@@ -1816,6 +1881,967 @@ func _siren_deserter() -> void:
 	if crew_screen != null and crew_screen.is_open():
 		crew_screen.refresh(crew, sim.ship, _crew_state())
 	_add_log("%s walked into the water, eyes open, smiling" % String(pick.get("name", "A hand")), Color(0.7, 0.6, 0.85))
+
+# ------------------------------------------------------------------ whaling
+
+## The sea half of the whaling loop, driven from here: the pod manager decides where
+## the animals are and when they come up, this file draws them, takes the harpoon, runs
+## the fight against whaling.gd and books the oil. Everything is stepped from
+## _physics_process so the harpoon, the tow line and the cargo all read one state.
+
+func _setup_whaling() -> void:
+	var seed_v: int = Game.seed_value + 31
+	_whale_sea = WhaleSpawner.new(seed_v)
+	_whale_sea.setup({
+		"seed": seed_v,
+		"renown": float(Game.player.get("renown", 0.0)),
+		"ports": ports,
+		"max_pods": 3,
+		# a whale is never placed on land: the pod manager asks the world
+		"is_water": func(pt: Vector2) -> bool:
+			return world != null and not world.is_land(pt.x, pt.y),
+	})
+	# vertex-coloured meshes need one material per part kind; the whale is a single
+	# vertex-coloured soup, so one body material covers body, jaw, fluke and flippers
+	_whale_body_mat = StandardMaterial3D.new()
+	_whale_body_mat.vertex_color_use_as_albedo = true
+	_whale_body_mat.roughness = 0.72
+	_whale_body_mat.metallic = 0.0
+	_iron_mat = StandardMaterial3D.new()
+	_iron_mat.vertex_color_use_as_albedo = true
+	_iron_mat.roughness = 0.5
+	_iron_mat.metallic = 0.4
+	_tow_mat = StandardMaterial3D.new()
+	_tow_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_tow_mat.albedo_color = Color(0.46, 0.36, 0.22)
+	_tow_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+
+
+## Per frame: step the sea, then follow it with the views, the fights, the irons and
+## the hint. One call, so a scene that pauses the map pauses the whaling too.
+func _whale_step(delta: float) -> void:
+	if _whale_sea == null or sim == null or sim.ship.is_empty():
+		return
+	var pos: Vector2 = sim.ship.pos
+	var kn: float = absf(float(sim.ship.speed)) * KN_PER_MS
+	# The sea speaks m/s (wind.field() is 0..22 m/s, a fresh breeze is 8..12). The pod
+	# manager's gale gate reads 16, which only means "foul weather" when it is fed the
+	# sea's own unit: handed knots it would call every ordinary day a gale and put every
+	# surfaced whale down. So the shell passes m/s and only a real gale (>= 16 m/s,
+	# i.e. ~31 kn) sends her under.
+	var wind_kn: float = float(Game.player.get("wind_speed", 8.0))
+	var rect := Rect2(pos - Vector2(WHALE_RECT, WHALE_RECT) * 0.5,
+		Vector2(WHALE_RECT, WHALE_RECT))
+	var events: Array = _whale_sea.step(delta, pos, kn, wind_kn, rect)
+	for e in events:
+		if e is Dictionary:
+			_whale_event(e)
+	_whale_sync_views(delta)
+	_whale_sync_fights(delta)
+	_whale_sync_harpoons()
+	_whale_sync_hint()
+
+
+## One transition of the sea half: a spout, a splash, a line of log, or a clean-up.
+func _whale_event(e: Dictionary) -> void:
+	var kind: String = String(e.get("type", ""))
+	var at: Vector2 = e.get("pos", Vector2.ZERO)
+	var dist: float = float(e.get("dist", -1.0))
+	var length: float = float(e.get("length", 16.0))
+	match kind:
+		"surfaced":
+			_spout(at, length)
+			if dist >= 0.0:
+				# the range and the bearing: at 1200 m she is off the minimap, so the log
+				# line is the only thing that tells the player which way to sail
+				_add_log("A whale breaks the surface — %d m %s" % [int(dist), _bearing_name(sim.ship.pos, at)],
+					Color(0.74, 0.86, 0.92))
+		"dive":
+			# the sound she takes after a surface: foam where she went down
+			_splash(at)
+		"flee":
+			_spout(at, length)
+			_add_log("She is off — the boat came in too fast", Color(0.9, 0.66, 0.42))
+		"escaped":
+			_whale_gone(String(e.get("id", "")), "The whale shook the irons and went down for good")
+		"dead":
+			_whale_gone(String(e.get("id", "")), "")
+
+
+## The spout of a surfaced animal: a tall splash at her head plus the body of spray.
+## Kept cheap — it is a puff, not a water simulation.
+func _spout(at: Vector2, length: float) -> void:
+	if fx == null:
+		return
+	var r: float = clampf(length * 0.12, 1.2, 3.2)
+	fx.splash(fx_pool, at)
+	fx.splash(fx_pool, at + Vector2(_rng.randf_range(-r, r), _rng.randf_range(-r, r)))
+	_fx_grow_views()
+
+
+func _whale_sync_views(delta: float) -> void:
+	var live: Dictionary = {}
+	for pod in _whale_sea.pods():
+		if not (pod is Dictionary):
+			continue
+		for w in (pod as Dictionary).get("whales", []):
+			if not (w is Dictionary):
+				continue
+			var ww: Dictionary = w
+			var id: String = String(ww.get("id", ""))
+			if id == "":
+				continue
+			live[id] = true
+			var view: Dictionary = _whale_view(id, ww)
+			if view.is_empty():
+				continue
+			_place_whale(view, ww, delta)
+	for id in _whale_views.keys():
+		if not live.has(id):
+			_whale_free_view(String(id))
+
+
+## Build the animal once, the first time the sea reports her. The mesh library draws a
+## 12..22 m whale of its own; the pod's length (which grew with renown) is applied as a
+## uniform scale, so a 20 m mother and a 7 m calf come from one mesh. Parts are the
+## jaw, the fluke and the two flippers, each pivoting at its own offset.
+func _whale_view(id: String, w: Dictionary) -> Dictionary:
+	if _whale_views.has(id):
+		return _whale_views[id]
+	var length: float = float(w.get("length", 16.0))
+	var built: Dictionary = WhaleMesh.build(absi(("whale_" + id).hash()) % 2147483647 + 1)
+	if built.is_empty():
+		return {}
+	var node := Node3D.new()
+	node.name = "Whale_" + id
+	var body := MeshInstance3D.new()
+	body.name = "Body"
+	body.mesh = built["mesh"]
+	body.material_override = _whale_body_mat
+	node.add_child(body)
+	var parts: Array = []
+	for pd in built.get("parts", []):
+		if not (pd is Dictionary):
+			continue
+		var spec: Dictionary = pd
+		var mi := MeshInstance3D.new()
+		mi.name = String(spec.get("name", "part"))
+		mi.mesh = spec.get("mesh", null)
+		mi.material_override = _whale_body_mat
+		mi.position = spec.get("offset", Vector3.ZERO)
+		node.add_child(mi)
+		parts.append({
+			"node": mi,
+			"name": String(spec.get("name", "")),
+			"phase": float(spec.get("phase", 0.0)),
+			"amp": float(spec.get("amp", 0.2)),
+			"speed": float(spec.get("speed", 1.0)),
+		})
+	# scale = the pod's length over the length the mesh was built at
+	var s: float = clampf(length / maxf(float(built.get("length", 16.0)), 1.0), 0.15, 3.0)
+	node.scale = Vector3(s, s, s)
+	add_child(node)
+	var view: Dictionary = {
+		"node": node, "parts": parts, "built": built, "length": length, "scale": s,
+		"calf": bool(w.get("calf", false)),
+	}
+	_whale_views[id] = view
+	return view
+
+
+func _place_whale(view: Dictionary, w: Dictionary, _delta: float) -> void:
+	var node: Node3D = view["node"]
+	if node == null or not is_instance_valid(node):
+		return
+	var chapter: String = String(w.get("chapter", "cruise"))
+	var p: Vector2 = w.get("pos", Vector2.ZERO)
+	var heading: float = float(w.get("heading", 0.0))
+	var t: float = world_time
+	# she is genuinely under the water while cruising and gone while sounding; only a
+	# surfaced animal (or one fast to the boat) breaks the surface
+	var draft: float = 1.4 if chapter == "cruise" else 0.0
+	node.visible = chapter != "dive"
+	node.position = Vector3(p.x, _whale_surface(p) - draft + sin(t * 1.1 + p.x * 0.05) * 0.10, p.y)
+	# the mesh runs head-first down +Z, the world heading runs +X at zero, so the same
+	# quarter-turn the ships use puts her bow where she is swimming
+	node.rotation.y = PI * 0.5 - heading
+	node.rotation.x = sin(t * 0.9 + p.y * 0.07) * 0.05
+	var phase: float = 1.0 if String(w.get("state", "")) == "flee" else 0.0
+	for part in view["parts"]:
+		var pn: Node3D = (part as Dictionary)["node"]
+		if pn == null or not is_instance_valid(pn):
+			continue
+		var ph: float = t * float(part["speed"]) + float(part["phase"]) + phase
+		var amp: float = float(part["amp"])
+		match String(part["name"]):
+			"fluke":
+				pn.rotation.y = sin(ph) * amp
+			"jaw":
+				pn.rotation.x = 0.12 + sin(ph * 0.5) * amp * 0.35
+			_:
+				var side: float = -1.0 if String(part["name"]).ends_with("_l") else 1.0
+				pn.rotation.z = sin(ph) * amp * side
+
+
+func _whale_free_view(id: String) -> void:
+	if not _whale_views.has(id):
+		return
+	var view: Dictionary = _whale_views[id]
+	var node: Variant = view.get("node", null)
+	if node != null and is_instance_valid(node):
+		node.queue_free()
+	_whale_views.erase(id)
+
+
+## Drop everything that belonged to one animal: her body, her fight and her irons.
+func _whale_gone(id: String, line: String) -> void:
+	if id == "":
+		return
+	_whale_free_view(id)
+	_whale_fights.erase(id)
+	_whale_harpoons_drop(id)
+	if line != "":
+		_add_log(line, Color(0.85, 0.7, 0.45))
+
+
+# ------------------------------------------------------------------- the fight
+
+## The whaling model for one animal. It starts in cruise with a 60..180 s surfacing
+## clock, but the player can only reach a whale that is already up, so her clock is run
+## forward once, on the first iron, until she surfaces. From then on it is the model
+## that owns her: harpoons, soundings, the strike and the yield.
+func _whale_fight(id: String, w: Dictionary):
+	if _whale_fights.has(id):
+		return _whale_fights[id]
+	var f = Whaling.new(absi(("fight_" + id).hash()) % 2147483647 + 1)
+	f.setup({
+		"length": float(w.get("length", 16.0)),
+		"speed_kn": maxf(float(w.get("speed_kn", 2.0)), 1.0),
+		"tryworks": Whaling.tryworks_level(sim.ship),
+	})
+	var guard: int = 0
+	while f.state() == Whaling.CRUISE and guard < 400:
+		f.step(1.0)
+		guard += 1
+	_whale_fights[id] = f
+	return f
+
+
+func _whale_sync_fights(delta: float) -> void:
+	for id in _whale_fights.keys():
+		var f = _whale_fights[id]
+		if f == null:
+			_whale_fights.erase(id)
+			continue
+		var events: Array = f.step(delta)
+		for e in events:
+			if e is Dictionary:
+				_whale_fight_event(String(id), e, f)
+		# Fast to the boat she lashes back. strike() carries its own cooldown and queues
+		# the hit as an event, so the damage lands through the same event path as the
+		# harpoon: never twice for one blow.
+		if f.attached() > 0:
+			f.strike()
+		# A verb can end her between steps (the last iron kills her in _whale_harpoon),
+		# so the end of the fight is read off the model every frame, not off a transition.
+		if bool(f.dead()):
+			_whale_land(String(id), f)
+			continue
+		if bool(f.escaped()):
+			_whale_release(String(id))
+
+
+## She worked the last iron out: the whale keeps swimming, the boat loses the fight and
+## the lines. Nothing is harvested.
+func _whale_release(id: String) -> void:
+	if not _whale_fights.has(id):
+		return
+	_whale_fights.erase(id)
+	_whale_harpoons_drop(id)
+	_add_log("She worked the irons out and went down", Color(0.9, 0.6, 0.4))
+
+
+func _whale_fight_event(id: String, e: Dictionary, f) -> void:
+	var kind: String = String(e.get("type", ""))
+	var w: Dictionary = _whale_sea.whale(id)
+	var at: Vector2 = w.get("pos", sim.ship.pos) if not w.is_empty() else sim.ship.pos
+	match kind:
+		"harpoon":
+			_hit_fx(at, "round")
+			_splash(at)
+			_add_log("The iron is home — %d in her" % int(e.get("attached", f.attached())),
+				Color(0.95, 0.78, 0.42))
+		"lance":
+			_hit_fx(at, "round")
+			_add_log("The lance goes in — she is finished", Color(0.95, 0.7, 0.4))
+		"strike":
+			_whale_strike_hit(id, e)
+		"shake":
+			_add_log("She shakes an iron out and sounds", Color(0.9, 0.6, 0.4))
+			# the iron she worked loose keeps its place in her flank but stops being the
+			# one the line is made fast to
+			for i in range(_harpoons.size() - 1, -1, -1):
+				var hp: Dictionary = _harpoons[i]
+				if String(hp.get("id", "")) != id:
+					continue
+				hp["state"] = HarpoonFX.with_lost(hp["state"],
+					world_time - float((hp["state"] as Dictionary).get("born", 0.0)))
+				break
+		"lost":
+			_add_log("The irons are all out — she is free", Color(0.9, 0.5, 0.35))
+		"escape":
+			# she got clear of the boat: the fight ends, the whale goes on swimming
+			_whale_release(id)
+
+
+## A fastened whale strikes back: hull damage, leaks and wounded hands, exactly as the
+## model rolled them.
+func _whale_strike_hit(id: String, e: Dictionary) -> void:
+	if not bool(e.get("hit", false)):
+		_add_log("The whale lashes — the boat gets clear", Color(0.85, 0.8, 0.6))
+		return
+	var hull: int = int(e.get("hull", 0))
+	var crew_n: int = int(e.get("crew", 0))
+	sim.apply_hit(float(hull), "round", sim.ship.pos, {"leak_chance": 0.6})
+	_hit_fx(sim.ship.pos, "round")
+	_shake(0.7)
+	_whale_hurt_crew(crew_n)
+	_add_log("The whale breaks across the boat — %d hull, %d hurt" % [hull, crew_n],
+		Color(0.92, 0.42, 0.32))
+
+
+## Hands the whale broke across the rail. The ship's roster is the one the fight and the
+## muster screen read (ShipSim copies it out of Game.player at setup), so the injury is
+## written there and mirrored back onto the same person in the player's roster by id.
+func _whale_hurt_crew(n: int) -> void:
+	if n <= 0 or sim == null:
+		return
+	var roster: Array = sim.ship.get("crew", [])
+	var hurt: int = 0
+	for m in roster:
+		if hurt >= n:
+			break
+		if not (m is Dictionary):
+			continue
+		var member: Dictionary = m
+		if float(member.get("health", 0.0)) <= 0.05:
+			continue
+		member["health"] = maxf(0.0, float(member.get("health", 1.0)) - _rng.randf_range(0.25, 0.45))
+		_mirror_crew_health(String(member.get("id", "")), float(member["health"]))
+		hurt += 1
+	if hurt > 0 and crew_screen != null and crew_screen.is_open():
+		crew_screen.refresh(roster, sim.ship, _crew_state())
+
+
+## Keep the two rosters telling the same story: a hurt hand is hurt in both.
+func _mirror_crew_health(id: String, health: float) -> void:
+	if id == "":
+		return
+	var crew: Array = Game.player.get("crew", [])
+	for m in crew:
+		if m is Dictionary and String((m as Dictionary).get("id", "")) == id:
+			(m as Dictionary)["health"] = health
+			return
+
+
+## She is dead: the tryworks scale the yield, the hold takes what it can, and the sea
+## forgets her. HOLD_FLOOR is 12 units, so a skiff of 8 always leaves some behind.
+func _whale_land(id: String, f) -> void:
+	var res: Dictionary = f.processing(Whaling.tryworks_level(sim.ship))
+	var level: int = int(res.get("tryworks", 0))
+	var cap: int = int(sim.ship.get("cargo_cap", 8))
+	var goods: Dictionary = res.get("goods", {})
+	var ids: Array = [Whaling.GOOD_OIL, Whaling.GOOD_BALEEN, Whaling.GOOD_BONE, Whaling.GOOD_MEAT]
+	var taken: int = 0
+	var left: int = 0
+	for gid in ids:
+		var qty: int = int(goods.get(gid, 0))
+		if qty <= 0:
+			continue
+		var put: int = Cargo.add(sim.ship.cargo, cap, String(gid), qty)
+		taken += put
+		left += qty - put
+	_add_log("Whale landed — %d units of oil, bone and baleen" % taken, Color(0.95, 0.85, 0.5))
+	if level > 0:
+		_add_log("Tryworks %d: the yield is %d%% richer" % [level, int(round(float(Whaling.TRYWORKS_MULT[level]) * 100.0) - 100)],
+			Color(0.9, 0.8, 0.55))
+	if left > 0:
+		_add_log("Hold full — %d units left in the water" % left, Color(0.9, 0.6, 0.4))
+	Game.player["renown"] = int(Game.player.get("renown", 0)) + 8
+	_whale_sea.kill(id)
+	_whale_free_view(id)
+	_whale_fights.erase(id)
+	_whale_harpoons_drop(id)
+
+
+# ------------------------------------------------------------------- harpooning
+
+## HARPOON: one iron at the nearest whale inside 25 m, and only at 4 kn or less — a
+## faster approach sounds her instead of fastening her.
+func _whale_harpoon() -> void:
+	if sim == null or sim.ship.is_empty() or _whale_sea == null:
+		return
+	var target: Dictionary = {}
+	var best_d: float = HARPOON_RANGE_M
+	for pod in _whale_sea.pods():
+		if not (pod is Dictionary):
+			continue
+		for w in (pod as Dictionary).get("whales", []):
+			if not (w is Dictionary):
+				continue
+			var ww: Dictionary = w
+			var d: float = sim.ship.pos.distance_to(ww.get("pos", sim.ship.pos))
+			if d < best_d:
+				best_d = d
+				target = ww
+	if target.is_empty():
+		_add_log("No whale within 25 m — a boat iron does not reach further",
+			Color(0.8, 0.8, 0.7))
+		return
+	var id: String = String(target.get("id", ""))
+	var f = _whale_fight(id, target)
+	if f == null:
+		return
+	var kn: float = absf(float(sim.ship.speed)) * KN_PER_MS
+	var res: Dictionary = f.harpoon(best_d, kn)
+	if not bool(res.get("ok", false)):
+		match String(res.get("reason", "")):
+			"too_fast":
+				_splash(target.get("pos", sim.ship.pos))
+				_add_log("Too fast — she sounds and runs (%d kn over ground)" % int(round(kn)),
+					Color(0.9, 0.55, 0.35))
+			"reloading":
+				_add_log("The iron is not back in the rack yet", Color(0.85, 0.82, 0.7))
+			"sounding":
+				_add_log("She is under — wait for the spout", Color(0.8, 0.8, 0.7))
+			"submerged":
+				_add_log("Nothing to hit — she is deep", Color(0.8, 0.8, 0.7))
+			"out_of_range":
+				_add_log("She is past the reach of an iron", Color(0.8, 0.8, 0.7))
+			_:
+				_add_log("No shot: %s" % String(res.get("reason", "blocked")),
+					Color(0.85, 0.8, 0.7))
+		return
+	# fast to the boat: the sea half hears about it, the iron goes in, the line pays out
+	_whale_sea.struck(id)
+	_launch_harpoon(id, target, float(res.get("damage", 0.0)))
+	_shake(0.35)
+	_add_log("Harpoon in! %d in her — she runs" % int(res.get("harpoons", 1)),
+		Color(0.98, 0.82, 0.45))
+
+
+func _launch_harpoon(id: String, w: Dictionary, damage: float) -> void:
+	var boat: Vector3 = _whale_boat_anchor()
+	var whale: Vector3 = _whale_world(w)
+	var index: int = _harpoons_for(id).size() + 1
+	var st: Dictionary = HarpoonFX.launch(boat, whale, world_time, {
+		"whale_radius": clampf(float(w.get("length", 16.0)) * 0.14, 1.5, 3.2),
+		"index": index,
+	})
+	var mi := MeshInstance3D.new()
+	mi.name = "Harpoon"
+	mi.mesh = _iron_mesh(int(st.get("seed", 1)))
+	mi.material_override = _iron_mat
+	mi.top_level = true
+	mi.transform = HarpoonFX.xform_at(st, 0.0)
+	add_child(mi)
+	# the line: one ImmediateMesh rebuilt every frame, so the rope is always exactly
+	# boat-to-iron instead of a cached arc that drifts
+	var rope := MeshInstance3D.new()
+	rope.name = "TowLine"
+	var im := ImmediateMesh.new()
+	rope.mesh = im
+	rope.material_override = _tow_mat
+	rope.top_level = true
+	rope.visible = false
+	add_child(rope)
+	_harpoons.append({"id": id, "state": st, "node": mi, "rope": rope, "index": index,
+		"damage": damage})
+	if _harpoons.size() > MAX_HARPOONS_DRAWN:
+		var old: Dictionary = _harpoons.pop_front()
+		_free_harpoon(old)
+
+
+## Irons differ only in the length the seed draws, so one mesh per seed is enough.
+func _iron_mesh(seed_v: int) -> ArrayMesh:
+	if _iron_meshes.has(seed_v):
+		return _iron_meshes[seed_v]
+	var m: ArrayMesh = HarpoonFX.mesh(seed_v)
+	_iron_meshes[seed_v] = m
+	return m
+
+
+func _whale_boat_anchor() -> Vector3:
+	return Vector3(sim.ship.pos.x, 1.05, sim.ship.pos.y)
+
+
+## Compass point from one place to another, in the game's own heading convention
+## (0 = north, +X = east): "NE 45°", the same words the helm panel uses.
+func _bearing_name(from: Vector2, to: Vector2) -> String:
+	var d: Vector2 = to - from
+	if d.length_squared() < 1.0:
+		return ""
+	return _course_name(atan2(d.x, -d.y))
+
+
+## Where the sea is under a whale, so the body, the iron and the line all agree about
+## which wave she is lying in.
+func _whale_surface(p: Vector2) -> float:
+	return Ocean.height(p, world_time * 1.0, float(Game.player.get("wind_speed", 10.0)))
+
+
+func _whale_world(w: Dictionary) -> Vector3:
+	var p: Vector2 = w.get("pos", Vector2.ZERO)
+	return Vector3(p.x, _whale_surface(p), p.y)
+
+
+## An embedded iron rides her flank: every frame the anchors are re-derived from where
+## the boat and the whale actually are, so the shaft sits on her skin and the tow line
+## runs from the boat to the lashing instead of to a stale point in the water.
+func _harpoon_follow(st: Dictionary, boat: Vector3, whale: Vector3) -> void:
+	var flat := Vector3(whale.x - boat.x, 0.0, whale.z - boat.z)
+	if flat.length_squared() < 1e-6:
+		return
+	var dir: Vector3 = flat / flat.length()
+	var body_r: float = clampf(float(st.get("whale_radius", HarpoonFX.FLANK_RADIUS)), 0.0, HarpoonFX.FLANK_MAX)
+	var flank: float = clampf(body_r - HarpoonFX.FLANK_PENETRATION, 0.15, HarpoonFX.FLANK_MAX)
+	st["boat"] = boat
+	st["whale"] = whale
+	st["dir"] = dir
+	st["impact"] = whale - dir * flank + Vector3.UP * HarpoonFX.FLANK_UP
+	st["dist"] = flat.length()
+	var bow: Variant = st.get("bow", null)
+	if bow is Vector3:
+		st["chord"] = (st["impact"] as Vector3) - (bow as Vector3)
+
+
+func _whale_sync_harpoons() -> void:
+	for i in range(_harpoons.size() - 1, -1, -1):
+		var hp: Dictionary = _harpoons[i]
+		var id: String = String(hp.get("id", ""))
+		var w: Dictionary = _whale_sea.whale(id)
+		if w.is_empty() or not _whale_views.has(id):
+			_free_harpoon(hp)
+			_harpoons.remove_at(i)
+			continue
+		var st: Dictionary = hp["state"]
+		var born: float = float(st.get("born", 0.0))
+		var age: float = maxf(world_time - born, 0.0)
+		var flight: float = maxf(float(st.get("flight", 0.4)), 0.01)
+		var boat: Vector3 = _whale_boat_anchor()
+		var whale: Vector3 = _whale_world(w)
+		# in flight the iron keeps the arc it was thrown on; once it is home it rides her
+		if age >= flight:
+			_harpoon_follow(st, boat, whale)
+		var node: Variant = hp.get("node", null)
+		if node != null and is_instance_valid(node):
+			(node as Node3D).transform = HarpoonFX.xform_at(st, age)
+		var rope: Variant = hp.get("rope", null)
+		if rope == null or not is_instance_valid(rope):
+			continue
+		var rn: MeshInstance3D = rope
+		if age < flight:
+			rn.visible = false
+			continue
+		# the line is dead straight while she is sounding under the tow, slack at the top
+		var sag: float = HarpoonFX.sag_for(String(w.get("chapter", "")))
+		var anchor: Vector3 = HarpoonFX.line_anchor(st)
+		rn.visible = _fill_rope(rn, boat, anchor, sag)
+
+
+func _fill_rope(rn: MeshInstance3D, from: Vector3, to: Vector3, sag: float) -> bool:
+	var im: ImmediateMesh = rn.mesh as ImmediateMesh
+	if im == null:
+		return false
+	im.clear_surfaces()
+	var pts: PackedVector3Array = HarpoonFX.rope_ribbon_points(from, to, sag, world_time,
+		HARPOON_LINE_WIDTH)
+	if pts.size() < 3:
+		return false
+	# A heavy tow line lies on the sea, and the sea is not flat: every vertex is lifted
+	# onto the swell (the same Ocean.height the hull rides) plus a hand's width, so the
+	# line neither dips into a wave trough nor hangs in the air over a crest.
+	var wind: float = float(Game.player.get("wind_speed", 10.0))
+	for i in pts.size():
+		var wp := Vector2(pts[i].x, pts[i].z)
+		var surface: float = Ocean.height(wp, world_time * 1.0, wind) + 0.06
+		if pts[i].y < surface:
+			pts[i].y = surface
+	im.surface_begin(Mesh.PRIMITIVE_TRIANGLES)
+	for p in pts:
+		im.surface_add_vertex(p)
+	im.surface_end()
+	return true
+
+
+func _free_harpoon(hp: Dictionary) -> void:
+	for key in ["node", "rope"]:
+		var n: Variant = hp.get(key, null)
+		if n != null and is_instance_valid(n):
+			n.queue_free()
+
+
+func _whale_harpoons_drop(id: String) -> void:
+	for i in range(_harpoons.size() - 1, -1, -1):
+		if String((_harpoons[i] as Dictionary).get("id", "")) == id:
+			_free_harpoon(_harpoons[i])
+			_harpoons.remove_at(i)
+
+
+func _harpoons_for(id: String) -> Array:
+	var out: Array = []
+	for hp in _harpoons:
+		if String((hp as Dictionary).get("id", "")) == id:
+			out.append(hp)
+	return out
+
+
+# ------------------------------------------------------------------- the hint
+
+## The HUD line: a surfaced whale inside 120 m and the key that sends an iron in her.
+func _whale_sync_hint() -> void:
+	var best: Dictionary = {}
+	var best_d: float = WHALE_HINT_DIST
+	for pod in _whale_sea.pods():
+		if not (pod is Dictionary):
+			continue
+		for w in (pod as Dictionary).get("whales", []):
+			if not (w is Dictionary):
+				continue
+			var ww: Dictionary = w
+			if String(ww.get("chapter", "")) != "surface":
+				continue
+			var d: float = sim.ship.pos.distance_to(ww.get("pos", sim.ship.pos))
+			if d < best_d:
+				best_d = d
+				best = ww
+	if best.is_empty():
+		_whale_hint = ""
+		_whale_hint_id = ""
+		_whale_hint_dist = -1.0
+		return
+	_whale_hint_id = String(best.get("id", ""))
+	_whale_hint_dist = best_d
+	_whale_hint = "WHALE %d m · HARPOON [H]" % int(round(best_d))
+
+
+## The hint the HUD draws, in one string: the HUD's button visibility is state, not
+## paint, and is synced every frame rather than inside the draw pass.
+func whale_hint() -> String:
+	return _whale_hint
+
+
+## True while the mission's card is on screen: the HUD steps its cues around it instead
+## of drawing under it.
+func tutorial_card_open() -> bool:
+	return tutorial_screen != null and tutorial_screen.is_open()
+
+
+## Read side for the web bridge and the headless glue tests: one callable snapshot of
+## everything the whaling half is doing right now.
+func whale_state() -> Dictionary:
+	var pods: Array = []
+	var whales: Array = []
+	if _whale_sea != null:
+		for pod in _whale_sea.pods():
+			pods.append(String((pod as Dictionary).get("id", "")))
+			for w in (pod as Dictionary).get("whales", []):
+				var ww: Dictionary = w
+				whales.append({
+					"id": String(ww.get("id", "")),
+					"chapter": String(ww.get("chapter", "")),
+					"length": float(ww.get("length", 0.0)),
+					"calf": bool(ww.get("calf", false)),
+				})
+	return {
+		"pods": pods,
+		"whales": whales,
+		"views": _whale_views.size(),
+		"fights": _whale_fights.size(),
+		"harpoons": _harpoons.size(),
+		"hint": _whale_hint,
+		"hint_dist": _whale_hint_dist,
+		"hint_id": _whale_hint_id,
+	}
+
+
+# ------------------------------------------------------------------ settings
+
+## Boot the settings panel and the one preference that outlives the session: the camera
+## zoom. The panel owns its own buttons and its own two-step RESET gate; this side only
+## answers reset_game(), apply_settings() and clear_onboarded().
+func _setup_settings() -> void:
+	settings_screen = SettingsScreen.new()
+	settings_screen.main = self
+	add_child(settings_screen)
+	settings_screen.close()
+	_settings = SettingsScreen.load_settings(settings_screen.settings_path)
+	_apply_boot_zoom()
+
+
+## The stored zoom applies to the camera at boot; afterwards a change scales whatever
+## the player has zoomed to, so the +/- buttons keep meaning what they said.
+func _apply_boot_zoom() -> void:
+	if cam_rig == null:
+		return
+	cam_rig.dist = clampf(CAM_BASE_DIST * settings_zoom(), cam_rig.zoom_min, cam_rig.zoom_max)
+
+
+func settings_shake() -> bool:
+	return bool(_settings.get("shake", true))
+
+
+func settings_zoom() -> float:
+	return clampf(float(_settings.get("zoom", 1.0)), 0.6, 1.6)
+
+
+## Every impact in the game goes through here, so SCREEN SHAKE OFF is honoured by the
+## guns and by the kraken alike.
+func _shake(amount: float) -> void:
+	if not settings_shake():
+		return
+	if cam_rig != null and is_instance_valid(cam_rig):
+		cam_rig.add_shake(amount)
+
+
+## Called by the panel whenever a control is committed.
+func apply_settings(d: Dictionary) -> void:
+	if d.is_empty():
+		return
+	var old_zoom: float = settings_zoom()
+	_settings = SettingsScreen.normalize(d)
+	var new_zoom: float = settings_zoom()
+	if absf(new_zoom - old_zoom) < 0.001 or cam_rig == null:
+		return
+	cam_rig.dist = clampf(cam_rig.dist * (new_zoom / maxf(old_zoom, 0.01)),
+		cam_rig.zoom_min, cam_rig.zoom_max)
+
+
+func _toggle_settings() -> void:
+	if settings_screen == null:
+		return
+	if settings_screen.is_open():
+		settings_screen.close()
+		return
+	settings_screen.open(_settings)
+
+
+## RESET GAME: the save goes, a fresh captain on the same seed is written, and the scene
+## is reloaded so the sea, the whale pods and the tutorial all start from nothing again.
+func reset_game() -> void:
+	_wipe_save()
+	_fresh_game()
+	if is_inside_tree() and get_tree().current_scene == self:
+		get_tree().reload_current_scene()
+
+
+## Delete the save file. A missing file is already wiped, so that reads as success.
+func _wipe_save() -> bool:
+	var path: String = String(Game.SAVE_PATH)
+	if path == "" or not FileAccess.file_exists(path):
+		return true
+	return DirAccess.remove_absolute(ProjectSettings.globalize_path(path)) == OK
+
+
+## A brand-new game on the same seed, written straight back to disk.
+func _fresh_game() -> void:
+	Game.new_game(Game.seed_value)
+	Game.save_game()
+
+
+## REPLAY TUTORIAL from the settings panel: re-arm the mission and let the card open.
+func clear_onboarded() -> void:
+	Game.player["onboarded"] = false
+	var flags: Dictionary = _player_flags()
+	flags.erase("onboarded")
+	flags.erase("tutorial_done")
+	_tut_active = true
+	if _tut != null:
+		_tut.reset()
+	_tut_close_t = -1.0
+	_tut_card_step = -1
+	if tutorial_screen != null and tutorial_screen.is_open():
+		tutorial_screen.close()
+
+
+# ------------------------------------------------------------------ tutorial
+
+## The eight-step mission and the card that presents it. Nothing here holds a script of
+## its own: every frame the live state is packed into the ctx the module asks for, and
+## the module advances itself. Rewards are paid through Tutorial.apply_reward once per
+## step; completion is written to player.flags.tutorial_done so it survives the save.
+func _setup_tutorial() -> void:
+	_tut = Tutorial.new()
+	tutorial_screen = TutorialScreen.new()
+	add_child(tutorial_screen)
+	tutorial_screen.close()
+	# a save that already carries the flag keeps it: the mission is not polled, so no
+	# reward can be paid twice and the card does not come back over a finished game
+	_tut_active = not bool(_player_flags().get("tutorial_done", false))
+	if not _tut_active:
+		return
+	_spawn_tutorial_foe()
+
+
+func _player_flags() -> Dictionary:
+	var f: Variant = Game.player.get("flags", null)
+	if f is Dictionary:
+		return f
+	var fresh: Dictionary = {}
+	Game.player["flags"] = fresh
+	return fresh
+
+
+## Step 6 ("close and engage") needs a hull to close on, and a new captain has none: one
+## weak merchant waits 330..370 m off at boot. She is a lesson, not a fight — light hull,
+## so a broadside and a boarding party finish her without costing the player a crew.
+func _spawn_tutorial_foe() -> void:
+	if _tut_foe_spawned:
+		return
+	_tut_foe_spawned = true
+	var before: int = enemies.size()
+	_spawn_ship("merchant", "fisher", _spawn_point_around(330.0, 370.0))
+	for i in range(before, enemies.size()):
+		var e: Dictionary = enemies[i]
+		e.sim.ship["hull"] = minf(float(e.sim.ship.get("hull", 42.0)), 42.0)
+		e.sim.ship["hull_max"] = minf(float(e.sim.ship.get("hull_max", 42.0)), 42.0)
+		e["tutorial_foe"] = true
+
+
+## One poll per frame, called right after the clock advances and before the duel freezes
+## the map: the mission must see the frames the duel eats.
+func _tutorial_step(delta: float) -> void:
+	if _tut == null or not _tut_active or sim == null or sim.ship.is_empty():
+		return
+	var ctx: Dictionary = _tutorial_ctx(delta)
+	_tut_ctx = ctx
+	var res: Dictionary = _tut.poll(ctx)
+	for ev in (res.get("rewards", []) as Array):
+		if not (ev is Dictionary):
+			continue
+		var reward: Dictionary = (ev as Dictionary).get("reward", {})
+		var applied: Dictionary = Tutorial.apply_reward(Game.player, reward)
+		if applied.is_empty():
+			continue
+		_add_log("Tutorial: %s" % _reward_line(applied), Color(0.92, 0.86, 0.55))
+	var done: bool = bool(res.get("done", false))
+	if done and not bool(_player_flags().get("tutorial_done", false)):
+		var flags: Dictionary = _player_flags()
+		flags["tutorial_done"] = true
+		flags["tutorial_rewards"] = _tut.reward_total()
+		flags["tutorial_day"] = Game.day
+		_add_log("Tutorial complete — the sea is yours", Color(0.95, 0.85, 0.5))
+	_tut_sync_card()
+
+
+func _reward_line(applied: Dictionary) -> String:
+	var parts: Array = []
+	for k in ["gold", "renown", "rations", "water"]:
+		if not applied.has(k):
+			continue
+		var v: Variant = applied[k]
+		if typeof(v) != TYPE_INT and typeof(v) != TYPE_FLOAT:
+			continue
+		if float(v) == 0.0:
+			continue
+		parts.append("%+d %s" % [int(round(float(v))), String(k).to_upper()])
+	return "  ".join(PackedStringArray(parts))
+
+
+## The card follows the mission without ever driving it: a new step opens the card, the
+## step after that refreshes it, and HIDE stays hidden until the next step.
+func _tut_sync_card() -> void:
+	if tutorial_screen == null or _tut == null:
+		return
+	var st: Dictionary = _tut.state()
+	if _tut.done():
+		if _tut_close_t < 0.0:
+			_tut_close_t = world_time + 8.0
+		if tutorial_screen.is_open() and world_time >= _tut_close_t:
+			tutorial_screen.close()
+			return
+		if tutorial_screen.is_open():
+			tutorial_screen.refresh(st, 1.0)
+		else:
+			tutorial_screen.open(st, 1.0)
+		return
+	var step_i: int = int(st.get("step", 1))
+	if step_i != _tut_card_step:
+		_tut_card_step = step_i
+		tutorial_screen.open(st, float(_tut.meter(_tut_ctx)))
+	elif tutorial_screen.is_open():
+		tutorial_screen.sync(_tut, _tut_ctx)
+
+
+## The live state the mission reads. Every key the module documents is here; the ones a
+## single instant cannot carry (the hold on a fast point of sail, the chart being opened,
+## the crew screen being opened) are latched inside tutorial.gd from this same dict.
+func _tutorial_ctx(delta: float) -> Dictionary:
+	var kn: float = absf(float(sim.ship.speed)) * KN_PER_MS
+	var course_on: bool = bool(Game.player.get("course_on", false))
+	var helm_err: float = 0.0
+	if course_on:
+		var want: float = float(Game.player.get("course", sim.ship.heading))
+		helm_err = rad_to_deg(absf(angle_difference(float(sim.ship.heading), want)))
+	var enemy_id: String = ""
+	var enemy_d: float = -1.0
+	var enemy = _closest_enemy(1.0e9)
+	if enemy != null:
+		enemy_id = String(enemy.get("def_id", ""))
+		enemy_d = sim.ship.pos.distance_to(enemy.sim.ship.pos)
+	var dstate: Dictionary = duel.state() if duel != null else {}
+	return {
+		"dt": clampf(delta, 0.0, 1.0),
+		"throttle": float(sim.ship.get("sail_open", 0.0)),
+		"speed_kn": kn,
+		"course_on": course_on,
+		"helm_err_deg": helm_err,
+		"point_of_sail": String(Game.player.get("point_of_sail", "")),
+		"chart_open": chart != null and chart.is_open(),
+		"course_port": _course_port_id(),
+		"crew_open": crew_screen != null and crew_screen.is_open(),
+		"rations": float(Game.player.get("rations", 0.0)),
+		"water": float(Game.player.get("water", 0.0)),
+		"crew_living": (sim.crew_alive() as Array).size(),
+		"enemy_id": enemy_id,
+		"enemy_dist_m": enemy_d,
+		"engaged": duel != null or _boarding != null,
+		"shots_fired": _shots_fired + _duel_broadsides(dstate),
+		"boarding": _boarding != null,
+		"prize_taken": _tut_prize or bool(dstate.get("prize", false)),
+		"struck": bool(dstate.get("strikes", false)),
+	}
+
+
+## The id of the port a plotted course ends at, "" when the helm has no target.
+func _course_port_id() -> String:
+	if course == null or not course.has_target():
+		return ""
+	var tgt: Vector2 = course.target()
+	var best: String = ""
+	var best_d: float = 240.0
+	for p in ports:
+		var d: float = tgt.distance_to(p.get("pos", Vector2.INF))
+		if d < best_d:
+			best_d = d
+			best = String(p.get("id", ""))
+	return best
+
+
+## The duel keeps its own log; a player broadside always writes one line, so the count
+## of those lines is the count of volleys the player has fired in this action.
+func _duel_broadsides(state: Dictionary) -> int:
+	var n: int = 0
+	for line in (state.get("log", []) as Array):
+		if String(line).begins_with("Broadside lands"):
+			n += 1
+	return n
+
+
+## A prize taken this session: plunder, a captured hull, or a duel won at the rail.
+func _note_prize() -> void:
+	_tut_prize = true
+
 
 # ------------------------------------------------------------------ spawning
 
@@ -2782,12 +3808,60 @@ func _yard_screen(p: Dictionary) -> void:
 	if rc > 0.5:
 		options.append({"label": "Repair  %dg" % int(rc), "cb": func(): _repair_ship(p, rc)})
 	options.append({"label": "Fit-out", "cb": func(): _fitout_screen(p)})
+	options.append({"label": "Refits", "cb": func(): _upgrades_screen(p)})
 	if options.size() < 2:
 		options.append({"label": "Nothing in the yard", "cb": func(): _open_port_dialog(p)})
 	options.append({"label": "Back", "cb": func(): _open_port_dialog(p)})
 	hud.set_dialog({"title": "Shipyard — " + String(p["name"]),
 		"text": "The yard swings its cranes over half-finished ribs of oak. A bigger hull means more guns, more berths — and more mouths to feed.",
 		"options": options})
+
+
+## Refits: the chandlery row of the yard (galley, tryworks, and whatever the data adds).
+## The Tryworks is what the whaling loop reads — `Whaling.tryworks_level(sim.ship)` — so
+## without this screen the whole yield bonus was unreachable.
+func _upgrades_screen(p: Dictionary) -> void:
+	Game.player["ship"] = sim.ship
+	var defs: Dictionary = DB.section("upgrades")
+	var fitted: Array = sim.ship.get("upgrades", [])
+	var options: Array = []
+	for id in defs.keys():
+		var def: Variant = defs[id]
+		if not (def is Dictionary):
+			continue
+		var gid: String = String(id)
+		if String((def as Dictionary).get("applies", "ship")) != "ship":
+			continue
+		if fitted.has(gid):
+			continue
+		var cost: int = int(_yard_m.upgrade_price(gid))
+		var label: String = "%s  %dg" % [String((def as Dictionary).get("name", gid)), cost]
+		options.append({"label": label, "cb": func(): _install_upgrade(p, gid)})
+		if options.size() >= 4:
+			break
+	if options.is_empty():
+		options.append({"label": "Nothing left to fit", "cb": func(): _yard_screen(p)})
+	options.append({"label": "Back", "cb": func(): _yard_screen(p)})
+	hud.set_dialog({"title": "Refits — " + String(p["name"]),
+		"text": "A chandlery of refits: a tryworks aft renders blubber at sea instead of rotting it in the hold, a galley makes salt pork edible. Each is fitted once, for good.",
+		"options": options})
+
+
+func _install_upgrade(p: Dictionary, id: String) -> void:
+	Game.player["ship"] = sim.ship
+	var r: Dictionary = _yard_m.install_upgrade(Game.player, id, p)
+	if not bool(r.get("ok", false)):
+		_add_log(String(r.get("error", "No refit here")), Color(0.9, 0.5, 0.4))
+		_upgrades_screen(p)
+		return
+	var name: String = String((DB.section("upgrades").get(id, {}) as Dictionary).get("name", id))
+	_add_log("Fitted: %s (%.0fg)" % [name, float(r.get("cost", 0.0))], Color(0.85, 0.85, 0.7))
+	var level: int = Whaling.tryworks_level(sim.ship)
+	if level > 0:
+		_add_log("Tryworks %d — blubber renders at sea: whale yield +%d%%" % [
+			level, int(round((float(Whaling.TRYWORKS_MULT[level]) - 1.0) * 100.0))],
+			Color(0.9, 0.82, 0.5))
+	_upgrades_screen(p)
 
 func _buy_ship_econ(p: Dictionary, sid: String, sname: String) -> void:
 	Game.player["ship"] = sim.ship
@@ -3245,6 +4319,25 @@ func hud_state() -> Dictionary:
 		var relb: Vector2 = (b["pos"] - s.pos) / 700.0
 		if absf(relb.x) < 1.0 and absf(relb.y) < 1.0:
 			blips.append({"p": relb, "c": Color(0.62, 0.45, 0.85), "r": 4.5})
+	# whales on the minimap: a surfaced animal is a pale dot, a cruising one a dim one,
+	# so the hint and the blip agree about where she is
+	if _whale_sea != null:
+		for pod in _whale_sea.pods():
+			if not (pod is Dictionary):
+				continue
+			for w in (pod as Dictionary).get("whales", []):
+				if not (w is Dictionary):
+					continue
+				var ww: Dictionary = w
+				var relw: Vector2 = (ww.get("pos", s.pos) - s.pos) / 700.0
+				if absf(relw.x) >= 1.0 or absf(relw.y) >= 1.0:
+					continue
+				var surfaced: bool = String(ww.get("chapter", "")) == "surface"
+				blips.append({
+					"p": relw,
+					"c": Color(0.86, 0.90, 0.93) if surfaced else Color(0.42, 0.52, 0.58),
+					"r": 3.2 if surfaced else 2.2,
+				})
 	Game.player["ship_def"] = String(shipdef.get("id", "skiff"))
 	var psize: Dictionary = shipdef.get("size", {})
 	blips.append({"p": Vector2.ZERO, "c": Color(0.9, 0.95, 0.9), "r": 3.0, "tri": true,
@@ -3294,4 +4387,10 @@ func hud_state() -> Dictionary:
 		"vmg": float(_course_step_cache.get("vmg", 0.0)),
 		"target_dist": _course_target_dist(),
 		"rep_here": RepMod.rep_of(Game.player, String(_near_port.get("id", "port"))) if not _near_port.is_empty() else -999.0,
+		"whale_hint": _whale_hint,
+		"whale_hint_dist": _whale_hint_dist,
+		"whale_hint_id": _whale_hint_id,
+		"harpoon_range": HARPOON_RANGE_M,
+		"tutorial_step": int(_tut.index() + 1) if _tut != null else 0,
+		"tutorial_done": bool(_tut.done()) if _tut != null else true,
 	}

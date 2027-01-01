@@ -71,6 +71,15 @@ func _ready() -> void:
 	_auto_onboarding()
 
 func _process(_delta: float) -> void:
+	# Button visibility is state, not paint: a headless or occluded frame still has to
+	# put the HARPOON control where the whale is. Reading one string is cheap enough to
+	# do every frame instead of inside the draw pass.
+	var iron := get_node_or_null("HarpoonBtn")
+	if iron != null:
+		var in_reach: bool = false
+		if main != null and main.has_method("whale_hint"):
+			in_reach = String(main.whale_hint()) != ""
+		iron.visible = in_reach and dialog.is_empty()
 	if root_ctl != null:
 		root_ctl.queue_redraw()
 	if joy != null:
@@ -312,6 +321,39 @@ func _make_buttons() -> void:
 	b_help.tooltip_text = "How to play"
 	b_help.pressed.connect(_on_help_pressed)
 	add_child(b_help)
+	# Wave 12: the settings panel gets the same finger-sized control as the help card.
+	# It sits under the region strip and left of the minimap, where nothing else draws.
+	var b_settings := Button.new()
+	b_settings.text = "MENU"
+	b_settings.name = "SettingsBtn"
+	b_settings.anchor_left = 1.0
+	b_settings.anchor_top = 0.0
+	b_settings.anchor_right = 1.0
+	b_settings.offset_left = -208.0
+	b_settings.offset_top = 126.0
+	b_settings.offset_right = -152.0
+	b_settings.offset_bottom = 182.0
+	b_settings.focus_mode = Control.FOCUS_NONE
+	b_settings.add_theme_stylebox_override("normal", hsb)
+	b_settings.add_theme_stylebox_override("hover", hsbh)
+	b_settings.add_theme_stylebox_override("pressed", hsbh)
+	b_settings.add_theme_color_override("font_color", C_GOLD)
+	b_settings.add_theme_font_size_override("font_size", 15)
+	b_settings.tooltip_text = "Settings and save"
+	b_settings.pressed.connect(func():
+		if main != null and main.has_method("_toggle_settings"):
+			main.call("_toggle_settings"))
+	add_child(b_settings)
+	# Whaling: the iron is thrown with H on a keyboard, but there is no keyboard on a
+	# tablet — this appears only while a whale is close enough to reach, and it is as
+	# big as every other action button.
+	var b_harpoon := _mk_btn("IRON [H]", -158, -366, -76, -292, true)
+	b_harpoon.name = "HarpoonBtn"
+	b_harpoon.visible = false
+	b_harpoon.add_theme_font_size_override("font_size", 14)
+	b_harpoon.pressed.connect(func():
+		if main != null and main.has_method("_whale_harpoon"):
+			main.call("_whale_harpoon"))
 	b_port.button_down.connect(func(): fire_flags["port"] = true)
 	b_port.button_up.connect(func(): fire_flags["port"] = false)
 	b_stbd.button_down.connect(func(): fire_flags["stbd"] = true)
@@ -338,6 +380,7 @@ func _make_buttons() -> void:
 	_touch_btns = {"port": b_port, "stbd": b_stbd, "board": b_board, "pump": b_pump,
 		"dock": b_dock, "crew": b_crew, "chart": b_chart, "dig": b_dig, "helm": b_helm,
 		"zoom_in": b_zoom_in, "zoom_out": b_zoom_out, "help": b_help,
+		"settings": b_settings, "harpoon": b_harpoon,
 		"course_left5": b_cl5, "course_left1": b_cl1, "course_right1": b_cr1,
 		"course_right5": b_cr5, "auto": b_auto, "set_course": b_set}
 
@@ -672,6 +715,24 @@ func _draw_hud() -> void:
 		dig_btn.visible = bool(st.get("dig_ready", false)) and dialog.is_empty()
 	if bool(st.get("dig_ready", false)) and dialog.is_empty():
 		c.draw_string(_font_bold, Vector2(sz.x * 0.5 - 150, sz.y * 0.5 + 120), "X marks the sand — DIG [F]", HORIZONTAL_ALIGNMENT_CENTER, 300, 16, Color(0.95, 0.85, 0.45))
+
+	# --- whaling: a surfaced whale in reach, the range she is at, and the iron. The
+	#     button and the strip appear together and vanish when she sounds.
+	var whale_txt: String = String(st.get("whale_hint", ""))
+	if whale_txt != "" and dialog.is_empty() and not bool(st.get("in_combat", false)):
+		var hw: float = 380.0
+		var hx: float = sz.x * 0.5 - hw * 0.5
+		# just under the top bar, where the sea is far from the ship; while the tutorial
+		# card owns the top-left the cue steps under the card, clear of every panel
+		var hy: float = 96.0
+		if main != null and main.has_method("tutorial_card_open") and bool(main.call("tutorial_card_open")):
+			hx = 12.0
+			hy = 278.0
+		c.draw_rect(Rect2(hx, hy, hw, 26.0), Color(0.05, 0.11, 0.14, 0.9))
+		c.draw_rect(Rect2(hx, hy, 3.0, 26.0), C_GOLD)
+		c.draw_rect(Rect2(hx, hy, hw, 26.0), Color(0.85, 0.69, 0.29, 0.5), false, 1.0)
+		c.draw_string(_font_bold, Vector2(hx + 10, hy + 18.0), whale_txt,
+			HORIZONTAL_ALIGNMENT_CENTER, hw - 20.0, 15, C_GOLD)
 
 	# --- dialog box
 	if not dialog.is_empty():
