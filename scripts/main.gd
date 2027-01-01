@@ -1905,7 +1905,8 @@ func _setup_whaling() -> void:
 	# vertex-coloured soup, so one body material covers body, jaw, fluke and flippers
 	_whale_body_mat = StandardMaterial3D.new()
 	_whale_body_mat.vertex_color_use_as_albedo = true
-	_whale_body_mat.roughness = 0.72
+	_whale_body_mat.albedo_color = Color(0.42, 0.46, 0.52)  # blue-grey tint, kills the tan wash
+	_whale_body_mat.roughness = 0.88
 	_whale_body_mat.metallic = 0.0
 	_iron_mat = StandardMaterial3D.new()
 	_iron_mat.vertex_color_use_as_albedo = true
