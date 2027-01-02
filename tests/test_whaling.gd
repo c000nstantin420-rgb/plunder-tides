@@ -157,7 +157,10 @@ func _run() -> void:
 		and st.has("harpooned") and st.has("sound") and st.has("dead"),
 		"state names are cruise/surface/dive/harpooned/sound/dead", str(st))
 	ok(int(Whaling.HOLD_FLOOR) == 12, "full whale beats a skiff hold (>= 12)")
-	ok(near(float(Whaling.HARPOON_RANGE), 25.0, 0.0001), "harpoon range is 25 m")
+	# The pod manager's dead-spook ring is 60 m: an iron has to reach past it, or a
+	# boat that parks in range makes her run before it can throw.
+	ok(near(float(Whaling.HARPOON_RANGE), 90.0, 0.0001), "harpoon range is 90 m (past the 60 m dead ring)")
+	ok(float(Whaling.HARPOON_RANGE) > 60.0, "and so a boat can iron a surfaced whale without spooking her")
 	ok(near(float(Whaling.HARPOON_SPEED_MAX), 4.0, 0.0001),
 		"harpoon needs <= 4 kn")
 	ok(near(float(Whaling.TOW_PER_HARPOON), 0.25, 0.0001)
@@ -230,8 +233,9 @@ func _run() -> void:
 	var g = fresh(31)
 	ok(wait_surface(g), "she surfaces for the gate test")
 	ok(bool(g.can_harpoon(25.0, 4.0)["ok"]), "25 m at 4 kn is a shot")
-	ok(str(g.can_harpoon(25.01, 3.0)["reason"]) == "out_of_range",
-		"25.01 m is out of range", str(g.can_harpoon(25.01, 3.0)))
+	ok(bool(g.can_harpoon(float(Whaling.HARPOON_RANGE), 4.0)["ok"]), "the full 90 m is a shot")
+	ok(str(g.can_harpoon(float(Whaling.HARPOON_RANGE) + 0.01, 3.0)["reason"]) == "out_of_range",
+		"90.01 m is out of range", str(g.can_harpoon(float(Whaling.HARPOON_RANGE) + 0.01, 3.0)))
 	ok(str(g.can_harpoon(10.0, 4.01)["reason"]) == "too_fast",
 		"4.01 kn is too fast", str(g.can_harpoon(10.0, 4.01)))
 	ok(bool(g.can_harpoon(10.0, 3.0)["ok"]), "10 m at 3 kn is a shot")

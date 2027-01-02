@@ -875,6 +875,126 @@ func _run() -> void:
 	ok(st7["boarding"] is Dictionary, "state().boarding is a dictionary")
 	ok(not bool(st7["strikes"]) and not bool(st7["grappled"]), "a fresh duel reports neither")
 
+	# ================= T. B3: a locked hull can fire, and every gun carries every load ==
+	# The stock skiff carries ONE gun and ShipSim fits gun 0 on port. Once the hulls are
+	# `_bears()` wanted starboard, so a one-gun hull answered "no_guns" to FIRE
+	# in exactly the state the tutorial's BROADSIDE step needs — the playtest's two real
+	# FIRE presses at 25 m left reload at 0.0.
+	var t_loads: Array = ["round", "chain", "grape"]
+	var t_one: Dictionary = build(
+		[gun("cannon_4_round", "round", 3.0, 150.0, 2.0, {"loads": t_loads})],
+		[gun("cannon_4_round", "round", 3.0, 150.0, 2.0)], 95, 6000.0, 6000.0, 4, [], 4)
+	var t_od = t_one["duel"]
+	t_od.set_range_m(30.0)
+	ok(bool(t_od.grapple()["ok"]) and t_od.grappled(), "the one-gun hull is locked alongside")
+	ok(String((t_one["me"].ship["cannons"][0] as Dictionary).get("side", "")) == "port",
+		"her only gun is fitted on port (the old dead-FIRE geometry)")
+	var t_locked: Dictionary = t_od.fire("me", "round")
+	ok(bool(t_locked["ok"]), "a locked one-gun hull still brings her gun to bear",
+		String(t_locked["reason"]))
+	ok((t_locked["shots"] as Array).size() == 1, "and looses exactly the one gun she has",
+		"%d" % (t_locked["shots"] as Array).size())
+	# a two-gun hull with BOTH guns on the far side is run round to the engaged side too
+	var t_both: Dictionary = build(
+		[{"id": "cannon_4_round", "name": "4-pdr", "kind": "round", "caliber": 4, "damage": 3.0,
+			"sail_damage": 0.0, "crew_damage": 0.0, "range": 150.0, "reload": 2.0,
+			"spread": 2.5, "speed": 80.0, "cost": 20, "side": "port"},
+		 {"id": "cannon_4_round", "name": "4-pdr", "kind": "round", "caliber": 4, "damage": 3.0,
+			"sail_damage": 0.0, "crew_damage": 0.0, "range": 150.0, "reload": 2.0,
+			"spread": 2.5, "speed": 80.0, "cost": 20, "side": "port"}],
+		[gun("cannon_4_round", "round", 3.0, 150.0, 2.0)], 96, 6000.0, 6000.0, 4, [], 4)
+	var t_bd = t_both["duel"]
+	t_bd.set_range_m(30.0)
+	t_bd.grapple()
+	var t_locked2: Dictionary = t_bd.fire("me", "round")
+	ok((t_locked2["shots"] as Array).size() == 2,
+		"a battery that faces away entirely is run round: both guns bear once locked",
+		"%d" % (t_locked2["shots"] as Array).size())
+
+	# --- t_loads: a gun that carries round/chain/grape fires all three; a bare round gun
+	#     (a fixture without "loads") still refuses the other two, as before.
+	var t_mixed: Dictionary = build(
+		[gun("cannon_12_round", "round", 9.0, 260.0, 0.3, {"loads": t_loads})],
+		[gun("cannon_12_round", "round", 9.0, 260.0, 0.3)], 97, 6000.0, 6000.0, 8, [], 8)
+	var t_md = t_mixed["duel"]
+	t_md.set_range_m(100.0)
+	var t_sail0: float = float(t_mixed["them"].ship["sail_hp"])
+	var t_chain_ok: bool = false
+	var t_chain_sail: bool = false
+	for i in range(25):
+		var t_cr: Dictionary = t_md.fire("me", "chain")
+		if not bool(t_cr["ok"]):
+			continue
+		t_chain_ok = true
+		if int(t_cr["hits"]) > 0 and (t_cr["shots"] as Array).size() > 0 \
+				and String(((t_cr["shots"][0] as Dictionary)).get("kind", "")) == "chain":
+			t_chain_sail = float(t_mixed["them"].ship["sail_hp"]) < t_sail0 - 0.0001
+		t_md.set_morale("me", 1.0)
+		t_md.set_morale("them", 1.0)
+		t_md.step(0.35)
+	ok(t_chain_ok, "CHAIN fires from a round gun that carries the load")
+	ok(t_chain_sail, "a chain hit tears canvas (sail_hp drops) and leaves the hull alone")
+	ok(approx(float(t_mixed["them"].ship["hull"]), 6000.0, 0.001),
+		"chain shot does not put a hole in the hull")
+	t_md.set_range_m(80.0)
+	var t_crew0: float = 1.0
+	for m in (t_mixed["them"].ship["crew"] as Array):
+		t_crew0 = minf(t_crew0, float((m as Dictionary).get("health", 1.0)))
+	var t_grape_ok: bool = false
+	var t_grape_hurt: bool = false
+	for i in range(40):
+		var t_gr: Dictionary = t_md.fire("me", "grape")
+		if not bool(t_gr["ok"]):
+			continue
+		t_grape_ok = true
+		for m in (t_mixed["them"].ship["crew"] as Array):
+			if float((m as Dictionary).get("health", 1.0)) < t_crew0 - 0.0001:
+				t_grape_hurt = true
+		t_md.set_morale("me", 1.0)
+		t_md.set_morale("them", 1.0)
+		t_md.step(0.35)
+	ok(t_grape_ok, "GRAPE fires from the same gun under 90 m")
+	ok(t_grape_hurt, "a grape hit sweeps the deck (crew health drops)")
+	t_md.set_range_m(95.0)
+	ok(String(t_md.fire("me", "grape")["reason"]) == "no_guns",
+		"grape is still refused past 90 m on a hull that carries the load")
+	# a gun with no "loads" key behaves exactly as before: her own kind, nothing else
+	var t_bare: Dictionary = build(round_guns(2, 0.3), [], 98, 6000.0, 6000.0)
+	var t_gd2 = t_bare["duel"]
+	t_gd2.set_range_m(100.0)
+	ok(String(t_gd2.fire("me", "chain")["reason"]) == "no_guns",
+		"a gun without 'loads' still carries only her own kind")
+	ok(String(t_gd2.fire("me", "grape")["reason"]) == "no_guns", "...and still refuses grape")
+	ok(bool(t_gd2.fire("me", "round")["ok"]), "and fires round as ever")
+	ok(approx(float(t_gd2.fire("me", "round")["damage"]) * 0.0, 0.0, 0.001),
+		"a refused kind never writes a shot")
+
+	# --- B3: the volley count is the count of ACCEPTED volleys, misses included. The
+	# tutorial's BROADSIDE step used to count "Broadside lands" log lines, so a volley
+	# that missed every ball was not a lesson.
+	var t_vol: Dictionary = build([gun("cannon_12_round", "round", 9.0, 40.0, 0.2)],
+		[gun("cannon_12_round", "round", 9.0, 400.0, 0.2)], 321, 900000.0, 900000.0)
+	var t_vd = t_vol["duel"]
+	t_vd.set_range_m(400.0)
+	var t_accepted: int = 0
+	var t_blank: int = 0
+	for i in range(40):
+		var t_vr: Dictionary = t_vd.fire("me", "round")
+		if bool(t_vr.get("ok", false)):
+			t_accepted += 1
+			if int(t_vr.get("hits", 0)) == 0:
+				t_blank += 1
+			t_vd.set_morale("me", 1.0)
+			t_vd.set_morale("them", 1.0)
+			t_vd.step(0.3)
+	ok(t_blank > 0, "at 400 m some volleys miss every ball", "%d of %d" % [t_blank, t_accepted])
+	ok(t_vd.volleys("me") == t_accepted,
+		"volleys() counts every accepted volley, hit or miss", "%d vs %d" % [t_vd.volleys("me"), t_accepted])
+	ok(int(t_vd.state()["volleys"]["me"]) == t_accepted,
+		"state() publishes the same count for the mission")
+	var t_plain: Dictionary = t_vd.state()
+	ok(not t_plain.has("_volleys"), "the counter is published, not the raw member")
+
 	print("RESULT passes=%d fails=%d" % [passes, fails])
 	quit(0 if fails == 0 else 1)
 

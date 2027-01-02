@@ -1212,6 +1212,11 @@ func _test_main_wiring() -> void:
 	main.sim.ship["sail_open"] = 1.0
 	main.sim.ship["speed"] = 3.0
 	main.tutorial_screen.open(main._tut.state(), 0.0)
+	# The lesson pays for a HAND on the controls: the autopilot's own canvas and way
+	# close nothing (W6). Drive the real throttle path, then tick the mission.
+	main.hud.joy_vec = Vector2(0.0, -1.0)
+	main._drive_player(0.05)
+	main.hud.joy_vec = Vector2.ZERO
 	_live_tick(0.05)
 	ok(main._tut.index() == 1, "wiring: a live sailing state advances step 1", "index=%d" % main._tut.index())
 	var ack_st: Dictionary = main.tutorial_screen.state()
@@ -1235,11 +1240,16 @@ func _test_main_wiring() -> void:
 		String(e6["target"]))
 	ok(String(e6["text"]).to_lower().find("auto-helm") != -1, "wiring: the step-6 card says to let the helm go")
 	# drive 2..5 through the real loop so the tip is read on the real step 6
+	# Step 2 needs a course the player TRIMMED (AUTO-HELM alone is not an act) and
+	# step 3 a hand on the helm while she is on a fast point of sail (W6).
 	game.player["course_on"] = true
 	game.player["course"] = float(main.sim.ship.heading)
+	main._course_nudge(0.0)
 	_live_tick(0.1)
 	game.player["point_of_sail"] = "broad_reach"
-	for i in 8:
+	for i in 12:
+		main._course_nudge(0.0)
+		game.player["point_of_sail"] = "broad_reach"
 		_live_tick(0.5)
 	ok(main._tut.index() == 3, "wiring: steps 1-3 pass against live state", "index=%d" % main._tut.index())
 	# BUG 3 — the chart step only closes on REAL arrival. main.hud_state() publishes that

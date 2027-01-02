@@ -90,6 +90,8 @@ func fleet_for(player_renown: float, region_heat: float, tiers: Dictionary) -> A
 	if table.is_empty():
 		return []
 	# A hot region commits hulls early: up to 120 renown, never a different identity.
+	# The bottom tier (renown 0) sails one small hull, so a fresh captain is worth
+	# a rival's attention from the first minute instead of waiting out 200 renown.
 	var effective: float = player_renown + clampf(region_heat, 0.0, 1.0) * TIER_PULL
 	var best_key: String = ""
 	var best_min: float = -INF
@@ -139,12 +141,19 @@ func fleet_for(player_renown: float, region_heat: float, tiers: Dictionary) -> A
 
 
 ## The tier table used when the caller hands nothing in. Index for the tests:
-## renown 0 -> none, 200 -> one sloop, 600 -> sloop + brig, 1200 -> brig + sloop,
-## 2500 -> a frigate escort.
+## renown 0 -> one beachcomber hull, 200 -> one sloop, 600 -> sloop + brig,
+## 1200 -> brig + sloop, 2500 -> a frigate escort.
+##
+## The bottom tier is NOT an empty roster. A table whose first entry ships nothing
+## hands `fleet_for(0, ...)` an empty array, and the spawner's whole rival-pirate
+## branch then returned every five seconds for the first two hundred renown — the
+## AI-initiated fight was unreachable in a fresh game (measured: 0 pirates in 100 s,
+## kinds [merchant]). The starter hull is a fisher: one gun and three hands against
+## the player's one gun and three hands, a fight a new captain can actually win.
 func default_tiers() -> Dictionary:
 	return {
 		"beachcomber": {
-			"label": "Beachcombers", "renown_min": 0.0, "ships": [], "count": 0
+			"label": "Beachcombers", "renown_min": 0.0, "ships": ["fisher"], "count": 1
 		},
 		"sloop_wolf": {
 			"label": "Sloop Wolf", "renown_min": 200.0, "ships": ["sloop"], "count": 1

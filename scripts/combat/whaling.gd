@@ -18,8 +18,13 @@ extends RefCounted
 ##   dead                         killed, ready for processing()
 ##
 ## Harpoon (historically a two-man irons-and-line shot from a whaleboat):
-##   lands only inside 25 m and only from a boat doing <= 4 kn. A faster
-##   approach spooks her: she sounds at once and runs at 1.35x speed.
+##   lands only inside HARPOON_RANGE (90 m) and only from a boat doing <= 4 kn.
+##   A faster approach spooks her: she sounds at once and runs at 1.35x speed.
+##   90 m and not 25 m: the sea-side pod manager keeps a whale in flee whenever a
+##   boat is inside 60 m (SPOOK_DEAD_DIST), whatever the speed, so a 25 m shot could
+##   never be reached by a boat without spooking her first (measured: 761 s at 40 m,
+##   ironed=false). 90 m puts the shot outside the 60 m dead ring and inside the
+##   140 m band a slow approach (<= 4 kn) does not spook.
 ##   Each harpoon deals damage and adds 0.25 of tow drag (capped at 3 harpoons,
 ##   so the penalty never exceeds 0.75). She needs 3..5 harpoons, or 2 lance
 ##   thrusts once fast to her. A fastened whale fights back: strike() rolls
@@ -28,7 +33,8 @@ extends RefCounted
 ##
 ## Cutting the lines (the way out of a fight that has gone wrong): once an iron is
 ## in her the boat is tied to a two-ton animal that tows it and strikes back, so
-## the crew can take an axe to the line instead of waiting her out.
+## the crew can take an axe to the line instead of waiting her out. Reachable from
+## the game: CUT [X] (every line) and CUT ONE [V] (the newest iron) in main.gd.
 ##   cut_line()  cuts every iron, she sounds, and the boat pays for it: the gear
 ##               and the hands are all over the deck, so speed_factor drops to
 ##               CUT_PENALTY_FLOOR (0.15) and works back to 1.0 linearly over
@@ -65,7 +71,9 @@ const SOUND_MIN := 10.0
 const SOUND_MAX := 18.0
 
 # --- harpoon ----------------------------------------------------------------
-const HARPOON_RANGE := 25.0
+## 90 m, not 25 m: the pod manager's dead-spook ring is 60 m at any speed, so a 25 m
+## shot was unreachable (see the file header).
+const HARPOON_RANGE := 90.0
 const HARPOON_SPEED_MAX := 4.0
 const HARPOON_CD := 6.5
 const FLEE_MULT := 1.35

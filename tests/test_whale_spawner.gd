@@ -603,9 +603,21 @@ func _behaviour() -> void:
 		t2 += 0.5
 	var wind_ev: Array = []
 	for i in range(6):
-		wind_ev.append_array(sp.step(0.5, Vector2.ZERO, 4.0, 20.0, RECT))
-	ok(not of_type(wind_ev, "dive").is_empty(), "a gale sends a surfaced whale down",
+		wind_ev.append_array(sp.step(0.5, Vector2.ZERO, 4.0, 40.0, RECT))
+	ok(not of_type(wind_ev, "dive").is_empty(), "a gale (>= 32 kn) sends a surfaced whale down",
 		str(types(wind_ev)))
+	# an ordinary fresh breeze (15..23 kn, the wind field's normal day) must NOT:
+	# the gate used to read 16 in the shell's m/s and every ordinary day was a gale
+	var breeze_sp = pod_spawner(63)
+	var breeze_t: float = 0.0
+	while breeze_t < 200.0 and String(breeze_sp.nearest(Vector2.ZERO).get("chapter", "")) != "surface":
+		breeze_sp.step(0.5, Vector2.ZERO, 4.0, 10.0, RECT)
+		breeze_t += 0.5
+	var breeze_ev: Array = []
+	for i in range(6):
+		breeze_ev.append_array(breeze_sp.step(0.5, Vector2.ZERO, 4.0, 23.0, RECT))
+	ok(of_type(breeze_ev, "dive").is_empty(), "23 kn (12 m/s) leaves a surfaced whale up",
+		str(types(breeze_ev)))
 
 	# flee on a fast close approach
 	var slow_sp = pod_spawner(62)

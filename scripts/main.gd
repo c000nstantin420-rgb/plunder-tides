@@ -48,6 +48,7 @@ const HarpoonFX = preload("res://scripts/render/harpoon_fx.gd")
 const SettingsScreen = preload("res://scripts/ui/settings_screen.gd")
 const Tutorial = preload("res://scripts/quest/tutorial.gd")
 const TutorialScreen = preload("res://scripts/ui/tutorial_screen.gd")
+const TitleMenu = preload("res://scripts/ui/title_menu.gd")
 
 const GAME_MINUTES_PER_SEC := 1.0
 
@@ -200,7 +201,14 @@ var _dismast_log_t: float = -100.0
 ## all read the same live state.
 const WHALE_RECT := 4800.0            # the bound rect stepped around the ship, metres
 const WHALE_HINT_DIST := 120.0        # surfaced whale within this range raises the hint
-const HARPOON_RANGE_M := 25.0         # a boat iron is a two-man shot at 25 m
+## How far a boat iron reaches. It used to be 25 m, which could NEVER be reached: the pod
+## manager spooks a whale for ever whenever the boat is inside 60 m (SPOOK_DEAD_DIST),
+## whatever the speed, so parking in iron range meant parking inside the radius that
+## makes her run — measured 761 s at 40 m, hint '', ironed=false. 90 m is past the 60 m
+## dead ring and inside the 140 m band where a slow approach (<= 4 kn) does not spook
+## her, so a boat can close under the spook speed, slow down and throw. Measured: from
+## 120 m at 4.8 kn, easing to 3.5 kn at 87 m, the iron is home in ~13 s (test_main_glue).
+const HARPOON_RANGE_M := 90.0
 const HARPOON_SPEED_KN := 4.0         # faster than that and she sounds instead
 const KN_PER_MS := 1.9438
 const MAX_HARPOONS_DRAWN := 6         # irons on screen at once (three per animal max)
@@ -225,6 +233,24 @@ const CAM_BASE_DIST := 120.0          # CameraRig default, before the zoom prefe
 var settings_screen = null
 var _settings: Dictionary = {}
 
+# --- title menu (scripts/ui/title_menu.gd, playtest 2 B1) ------------------------
+## The entry point. The NAME `title_menu` is part of the contract: onboarding's modal
+## probe reads `main.title_menu` and treats an open title as a modal, so it is not
+## renamed. It is a plain Node that owns its own CanvasLayer at layer 50.
+var title_menu = null
+## True when the boot read a save off disk (the menu then offers CONTINUE).
+var _loaded_save: bool = false
+## False while the title is the entry point: the sea does not move and the mission does
+## not poll until one of CONTINUE / NEW VOYAGE is picked.
+var _voyage_started: bool = false
+## SETTINGS was picked from the title: closing the panel returns to the menu instead of
+## the sea, because no voyage has started yet.
+var _title_pending_settings: bool = false
+## Dock radius from `_dock_logic`: the ship is "in" a port inside this, and sailing out
+## of it is the leaving-a-port checkpoint the save is written on.
+const DOCK_RADIUS_M := 80.0
+var _was_in_port: bool = false
+
 # --- tutorial (scripts/quest/tutorial.gd + scripts/ui/tutorial_screen.gd) -------
 const TUT_ACK_S := 0.8                # the completed step stays on the card this long
 const TUT_FOE_SPEED := 0.2            # m/s hull speed of the lesson hull: she is limping,
@@ -242,12 +268,34 @@ var _tut_prize: bool = false          # a prize was actually taken this session
 var _tut_boarding_won: bool = false   # a boarding party took a deck this session
 var _tut_break_off: bool = false      # a BREAK OFF happened this session (the escape proof)
 var _tut_foe_spawned: bool = false
+## Player acts this step: the mission's first three steps used to close on state the
+## autopilot delivered by itself (step 3 passed with ZERO input on the boot point of
+## sail; step 1's 2.0 kn came from the helm's own 0.8 throttle; step 2 closed the
+## frame AUTO-HELM was tapped). The lesson is paid for a real act by a hand on the
+## controls, so main latches these here and publishes them through the ctx keys the
+## module already reads (throttle / course_on / point_of_sail). They reset whenever
+## the step changes.
+var _tut_act_step: String = ""
+var _tut_act_throttle: float = 0.0
+var _tut_act_helm: bool = false
+var _tut_act_helm_trim: bool = false
+var _tut_act_has_target: bool = false
+var _tut_act_target: Vector2 = Vector2.ZERO
 var _tut_ack_i: int = -1              # step just earned, flashed on the card for TUT_ACK_S
 var _tut_ack_until: float = -1.0
 var _tip: String = ""                 # one-line HUD cue: irons, autopilot holding the chase
 var _irons_log_t: float = -99.0
 
 func _ready() -> void:
+	# ONE entry point, and the save is read BEFORE anything on this scene is built: the
+	# seed, the world, the crew and the purse all come from the save on disk, exactly as
+	# a fresh boot builds them when there is none (playtest 2, B1: the save was ignored).
+	_loaded_save = Game.load_game()
+	if not _loaded_save:
+		Game.new_game(Game.seed_value)
+	# The purse summary (TitleMenu.summarize) reads the day off the player, and the save
+	# carries both: keep the player's day honest for the whole session.
+	Game.player["day"] = Game.day
 	_rng.seed = 20261231
 	_crew_gen = CrewGenScript.new(Game.seed_value)
 	_director = DirectorAI.new(Game.seed_value)
@@ -319,6 +367,15 @@ func _ready() -> void:
 	_sync_ports()
 	_setup_whaling()
 	_setup_settings()
+	# The title is the entry point and owns the screen from here on: the sea behind it
+	# has already been built (it must be, so CONTINUE can land in the right world), but
+	# nothing moves and no card opens until a row is picked. `title_menu` is the name the
+	# onboarding modal probe reads.
+	title_menu = TitleMenu.new()
+	title_menu.main = self
+	add_child(title_menu)
+	title_menu.picked.connect(_on_title_picked)
+	_show_title(_loaded_save)
 	_setup_tutorial()
 
 func _setup_env() -> void:
@@ -335,14 +392,26 @@ func _setup_env() -> void:
 # ------------------------------------------------------------------ player
 
 func _boot_player() -> void:
+	# A rebuild (NEW VOYAGE after a load) must not leave the old hull in the tree.
+	_drop_player_visual()
 	var crew: Array = Game.player.get("crew", [])
 	if crew.is_empty():
 		for i in 3:
 			crew.append(_crew_gen.make(_rng, "deckhand", {"gender": "m" if i != 1 else "f"}))
 		Game.player["crew"] = crew
-	shipdef = _ship_def("skiff")
+	# The save carries the whole live ship dict (def_id, name, pos, hull, cargo): build
+	# THIS hull and THIS berth, not always a stock skiff at the spawn point. A save with
+	# no ship (an old file, or a fresh captain) builds the stock skiff as before.
+	var saved: Dictionary = _saved_ship()
+	var def_id: String = String(saved.get("def_id", "skiff"))
+	if (DB.ship(def_id) as Dictionary).is_empty():
+		def_id = "skiff"
+	shipdef = _ship_def(def_id)
+	var ship_name: String = String(saved.get("name", "Black Wake"))
+	if ship_name == "":
+		ship_name = "Black Wake"
 	sim = ShipSim.new(Game.seed_value)
-	sim.setup(shipdef, "Black Wake", crew)
+	sim.setup(shipdef, ship_name, crew)
 	var gun_ids := _guns_for(shipdef)
 	if not gun_ids.is_empty():
 		sim.equip_cannons(gun_ids)
@@ -350,8 +419,68 @@ func _boot_player() -> void:
 	sim.ship.heading = 0.0
 	sim.ship.sail_open = 0.0
 	sim.ship["cargo_cap"] = int(shipdef.get("cargo", 8))
+	_restore_ship(saved)
 	Game.player["ship"] = sim.ship
 	_spawn_player_visual()
+
+
+## The ship dictionary the save restored, or {} for a fresh captain.
+func _saved_ship() -> Dictionary:
+	var s: Variant = Game.player.get("ship", null)
+	if s is Dictionary:
+		return s
+	return {}
+
+
+## Lay a restored ship dict over a freshly set-up sim. Only fields that are actually in
+## the save are touched, and everything is clamped, so an old or odd file cannot hand the
+## player a negative hull or an infinite position. `pos` is the one that matters most: a
+## captain who quits in a harbour must load back into that harbour.
+func _restore_ship(saved: Dictionary) -> void:
+	if saved.is_empty():
+		return
+	var p: Variant = saved.get("pos", null)
+	if p is Vector2:
+		var pos: Vector2 = p
+		if is_finite(pos.x) and is_finite(pos.y) and world != null and not world.is_land(pos.x, pos.y):
+			sim.ship.pos = pos
+	var hdg: float = float(saved.get("heading", sim.ship.get("heading", 0.0)))
+	if is_finite(hdg):
+		sim.ship.heading = wrapf(hdg, -PI, PI)
+	var sail: float = float(saved.get("sail_open", 0.0))
+	sim.ship.sail_open = clampf(sail, 0.0, 1.0)
+	var sail_hp: float = float(saved.get("sail_hp", 1.0))
+	sim.ship["sail_hp"] = clampf(sail_hp, 0.0, 1.0)
+	var hmax: float = float(saved.get("hull_max", sim.ship.get("hull_max", 0.0)))
+	if hmax > 0.0:
+		sim.ship["hull_max"] = hmax
+		sim.ship["hull"] = clampf(float(saved.get("hull", hmax)), 0.0, hmax)
+	else:
+		sim.ship["hull"] = clampf(float(saved.get("hull", sim.ship.get("hull", 0.0))), 0.0,
+			float(sim.ship.get("hull_max", 0.0)))
+	var cap: Variant = saved.get("cargo_cap", null)
+	if cap != null and int(cap) > 0:
+		sim.ship["cargo_cap"] = int(cap)
+	var cargo: Variant = saved.get("cargo", null)
+	if cargo is Dictionary:
+		sim.ship["cargo"] = (cargo as Dictionary).duplicate(true)
+	# a hull that was already going down must not load back as a fight waiting to happen
+	if float(sim.ship.get("hull", 0.0)) <= 0.0:
+		sim.ship["hull"] = maxf(1.0, float(sim.ship.get("hull_max", 1.0)) * 0.25)
+
+
+## Free the live hull mesh (a NEW VOYAGE rebuilds PlayerShip and must not leave the old
+## one floating beside the new one). Called before the sim is replaced.
+func _drop_player_visual() -> void:
+	if sim == null or sim.ship.is_empty():
+		return
+	var old = sim.ship.get("node", null)
+	if old != null and is_instance_valid(old):
+		var parent = old.get_parent()
+		if parent != null:
+			parent.remove_child(old)
+		old.queue_free()
+	crew_root = null
 
 func _guns_for(def: Dictionary) -> Array:
 	var out: Array = []
@@ -366,7 +495,13 @@ func _guns_for(def: Dictionary) -> Array:
 	if cd.is_empty():
 		return out
 	for i in slots:
-		out.append(cd.duplicate(true))
+		var gun: Dictionary = cd.duplicate(true)
+		# Every gun on every hull carries the round, chain and grape loads in her
+		# locker (duel._eligible_guns reads `loads`). Without it CHAIN and GRAPE
+		# answered "no_guns" on every player hull: the only gun dict equipped was
+		# cannon_<n>_round and a round gun only served round shot.
+		gun["loads"] = ["round", "chain", "grape"]
+		out.append(gun)
 	return out
 
 func _ship_def(id: String) -> Dictionary:
@@ -513,6 +648,11 @@ func _ride_hull(node: Node3D) -> Dictionary:
 # ------------------------------------------------------------------ input
 
 func _unhandled_input(event: InputEvent) -> void:
+	# The entry point owns the keyboard before the pick (the title itself, or the settings
+	# panel opened from it): a stray M, E or ESC behind it must not move the game that
+	# has not started yet.
+	if not _voyage_started:
+		return
 	if event is InputEventKey and event.pressed and not event.echo:
 		match event.keycode:
 			KEY_E:
@@ -528,6 +668,10 @@ func _unhandled_input(event: InputEvent) -> void:
 					hud.set_dialog({})
 			KEY_H:
 				_whale_harpoon()
+			KEY_X:
+				_whale_cut(false)
+			KEY_V:
+				_whale_cut(true)
 			KEY_M:
 				_toggle_chart()
 			KEY_C:
@@ -553,11 +697,34 @@ func _unhandled_input(event: InputEvent) -> void:
 func _process(_delta: float) -> void:
 	if sim == null or sim.ship.is_empty():
 		return
+	# SETTINGS picked from the title: no voyage has started, so closing the panel goes
+	# back to the menu with a fresh summary instead of dropping the player into the sea.
+	if _title_pending_settings:
+		if settings_screen == null or not settings_screen.is_open():
+			_title_pending_settings = false
+			_show_title(_save_exists())
+	# The entry point owns the screen before the pick: no town streams behind it, and the
+	# HUD's own 0.75 s auto-onboarding timer must not leave the six-card overlay open
+	# under it. The pick path opens onboarding on purpose (hud.show_onboarding_if_needed()).
+	if not _voyage_started:
+		if hud != null and hud.onboarding_open():
+			hud.onboarding.close()
+		return
 	_sync_towns()
 	_refresh_focus()
 
 func _physics_process(delta: float) -> void:
 	if sim == null or sim.ship.is_empty():
+		return
+	# Nothing moves while the title is up: the clock does not tick, the mission does not
+	# poll and a held throttle cannot put the hull under way. The title's own
+	# `_unhandled_input` still works (it is a Node, not a paused subtree). The gate is on
+	# the LIVE loop only: a headless suite that took the node out of the engine's physics
+	# loop and steps the sea by hand asked for that seam, so it is not frozen by the menu.
+	if not _voyage_started and is_physics_processing():
+		# The web bridge still gets its snapshot while the entry point is up (it needs
+		# the title's rows to press one), but the voyage itself is frozen.
+		_web_publish(delta)
 		return
 	world_time += delta
 	# The mission reads live state every frame, so it gets to see the frame the duel
@@ -670,6 +837,7 @@ func _web_publish(delta: float) -> void:
 	var st: Dictionary = hud_state()
 	var d: Dictionary = {
 		"booted": true,
+		"title": title_menu != null and title_menu.is_open(),
 		"t": float(world_time),
 		"fps": float(Engine.get_frames_per_second()),
 		"viewport": [vp.x, vp.y], "window": [ws.x, ws.y],
@@ -720,6 +888,12 @@ func _drive_player(delta: float) -> void:
 	var course_on: bool = bool(Game.player.get("course_on", false)) and course != null
 	var thr_pushed: bool = absf(joy_thr) > THRUST_DEADZONE
 	var turn_pushed: bool = absf(turn_in) > HELM_DEADZONE
+	# A hand on the controls, for the mission's first three steps: the helm's own
+	# throttle and the course it holds are not acts by the player.
+	if thr_pushed:
+		_tut_act_throttle = maxf(_tut_act_throttle, clampf(joy_thr, 0.0, 1.0))
+	if turn_pushed:
+		_tut_act_helm = true
 	var hdg: float = float(sim.ship.heading)
 	var wf: Dictionary = _wind_field()
 	var force: float = 1.0
@@ -931,9 +1105,16 @@ func _prompt_target():
 
 
 ## A contact the player can actually fight, and therefore the only one the sea may
-## announce. Afloat means: not taken, not sunk, not sinking, hull left, sim alive.
-## A hulk with no hull left, a ship already going down and one that got away are all
-## "no enemy" for the prompt.
+## announce. Two gates, both required:
+##   1. afloat — not taken, not sunk, not sinking, hull left, sim alive. A hulk with
+##      no hull left, a ship already going down and one that got away are all
+##      "no enemy" for the prompt;
+##   2. HOSTILE — kind pirate/navy, or a merchant the player has provoked (the same
+##      `EngagementMod.is_hostile` the AI-initiation loop reads). A neutral,
+##      unprovoked merchant sailing past is traffic, not an enemy: testing only
+##      afloat-ness announced "ENEMY IN RANGE · ENGAGE" on tutorial step 1 for 35 of
+##      35 frames from a merchant 399 m off, and the action button then offered a
+##      fight against a hull that had done nothing.
 func _contact_is_hostile(e) -> bool:
 	if e == null or not (e is Dictionary):
 		return false
@@ -956,6 +1137,11 @@ func _contact_is_hostile(e) -> bool:
 		return false
 	# the mission's own lesson hull is scenery until step 6 asks the player to fight
 	if bool(d.get("tutorial_foe", false)) and _tut_lesson_is_scenery():
+		return false
+	# Hostility, not afloat-ness: a neutral merchant is not an enemy.
+	if _ai_engage == null:
+		return false
+	if not _ai_engage.is_hostile(String(d.get("kind", "")), bool(d.get("provoked", false))):
 		return false
 	return true
 
@@ -1815,7 +2001,7 @@ func _watch_duel(dst: Dictionary) -> void:
 	var b = dst.get("boarding", {})
 	if b is Dictionary and String((b as Dictionary).get("winner", "")) == "me":
 		_tut_boarding_won = true
-	_tut_duel_shots = maxi(_tut_duel_shots, _duel_broadsides(dst))
+	_tut_duel_shots = maxi(_tut_duel_shots, _duel_volleys(dst))
 
 
 ## BREAK OFF. The side screen ends the action and the sea view has to show the
@@ -2521,12 +2707,13 @@ func _whale_step(delta: float) -> void:
 		return
 	var pos: Vector2 = sim.ship.pos
 	var kn: float = absf(float(sim.ship.speed)) * KN_PER_MS
-	# The sea speaks m/s (wind.field() is 0..22 m/s, a fresh breeze is 8..12). The pod
-	# manager's gale gate reads 16, which only means "foul weather" when it is fed the
-	# sea's own unit: handed knots it would call every ordinary day a gale and put every
-	# surfaced whale down. So the shell passes m/s and only a real gale (>= 16 m/s,
-	# i.e. ~31 kn) sends her under.
-	var wind_kn: float = float(Game.player.get("wind_speed", 8.0))
+	# The sea speaks m/s (wind.field() is 0..22 m/s, a fresh breeze is 8..12) and the pod
+	# manager's gale gate reads KNOTS (`WIND_SPOOK_KN`, a gale at 32 kn = 16.5 m/s). The
+	# shell used to hand it the raw m/s, so the gate read 16 m/s as "16"; converting to
+	# knots without moving the threshold would have put every surfaced whale down on an
+	# ordinary day (the field runs 8..12 m/s = 15..23 kn). One conversion here, and the
+	# gate at a real gale: both ends of the hand-off now speak knots.
+	var wind_kn: float = float(Game.player.get("wind_speed", 8.0)) * KN_PER_MS
 	var rect := Rect2(pos - Vector2(WHALE_RECT, WHALE_RECT) * 0.5,
 		Vector2(WHALE_RECT, WHALE_RECT))
 	var events: Array = _whale_sea.step(delta, pos, kn, wind_kn, rect)
@@ -2786,6 +2973,18 @@ func _whale_fight_event(id: String, e: Dictionary, f) -> void:
 				break
 		"lost":
 			_add_log("The irons are all out — she is free", Color(0.9, 0.5, 0.35))
+		"cut":
+			# CUT [X]: every line is cut, she sounds and the boat pays for it
+			_splash(at)
+			_whale_harpoons_drop(id)
+			var cut_n: int = int(e.get("count", 0))
+			_add_log("The lines part — %d iron%s out of her" % [cut_n, "" if cut_n == 1 else "s"],
+				Color(0.88, 0.84, 0.6))
+		"cut_one":
+			# CUT ONE [V]: only the newest iron is cut; the rest stay fast
+			_drop_newest_harpoon(id)
+			_add_log("One line is cut — %d still fast" % int(e.get("remaining", 0)),
+				Color(0.88, 0.84, 0.6))
 		"escape":
 			# she got clear of the boat: the fight ends, the whale goes on swimming
 			_whale_release(id)
@@ -2873,8 +3072,8 @@ func _whale_land(id: String, f) -> void:
 
 # ------------------------------------------------------------------- harpooning
 
-## HARPOON: one iron at the nearest whale inside 25 m, and only at 4 kn or less — a
-## faster approach sounds her instead of fastening her.
+## HARPOON: one iron at the nearest whale inside HARPOON_RANGE_M, and only at 4 kn or
+## less — a faster approach sounds her instead of fastening her.
 func _whale_harpoon() -> void:
 	if sim == null or sim.ship.is_empty() or _whale_sea == null:
 		return
@@ -2892,7 +3091,7 @@ func _whale_harpoon() -> void:
 				best_d = d
 				target = ww
 	if target.is_empty():
-		_add_log("No whale within 25 m — a boat iron does not reach further",
+		_add_log("No whale within %d m — a boat iron does not reach further" % int(HARPOON_RANGE_M),
 			Color(0.8, 0.8, 0.7))
 		return
 	var id: String = String(target.get("id", ""))
@@ -2925,6 +3124,52 @@ func _whale_harpoon() -> void:
 	_shake(0.35)
 	_add_log("Harpoon in! %d in her — she runs" % int(res.get("harpoons", 1)),
 		Color(0.98, 0.82, 0.45))
+
+
+## CUT [X] / CUT ONE [V]: the axe. Once an iron is in her the boat is tied to a two-ton
+## animal that tows it and strikes back, and this is the way out of a fight that has gone
+## wrong. It was wired to nothing — whaling.cut_line() / cut_one() had no caller in any
+## scene file, and H was the only whaling key — so a player in a bad fight had no way to
+## take an axe to the line. One cut is logged from the model's own event
+## (_whale_fight_event) on the next step, so a cut made by either verb, or by a future
+## screen, logs exactly one line.
+func _whale_cut(one: bool) -> void:
+	if sim == null or sim.ship.is_empty() or _whale_sea == null:
+		return
+	var id: String = _whale_ironed_id()
+	if id == "":
+		_add_log("Nothing to cut — no iron is in her", Color(0.8, 0.8, 0.7))
+		return
+	var f = _whale_fights.get(id, null)
+	if f == null:
+		_add_log("Nothing to cut — the line is gone", Color(0.8, 0.8, 0.7))
+		return
+	var res: Dictionary = f.cut_one() if one else f.cut_line()
+	if not bool(res.get("ok", false)):
+		_add_log("Cannot cut: %s" % String(res.get("reason", "blocked")), Color(0.85, 0.8, 0.7))
+		return
+	_shake(0.25)
+
+
+## The whale the boat is fast to (nearest fight with at least one iron still in her),
+## "" when there is nothing to cut. Always read from the model, never from the drawn
+## irons, so a cut that already dropped them cannot be repeated off stale geometry.
+func _whale_ironed_id() -> String:
+	var best_id: String = ""
+	var best_d: float = INF
+	for key in _whale_fights.keys():
+		var f = _whale_fights[key]
+		if f == null or int(f.attached()) <= 0:
+			continue
+		var id: String = String(key)
+		var w: Dictionary = _whale_sea.whale(id)
+		if w.is_empty():
+			continue
+		var d: float = sim.ship.pos.distance_to(w.get("pos", sim.ship.pos))
+		if d < best_d:
+			best_d = d
+			best_id = id
+	return best_id
 
 
 func _launch_harpoon(id: String, w: Dictionary, damage: float) -> void:
@@ -3085,6 +3330,16 @@ func _whale_harpoons_drop(id: String) -> void:
 			_harpoons.remove_at(i)
 
 
+## CUT ONE: the newest iron drawn for this whale is the one whose line parts. The list
+## is kept in the order the irons were thrown, so the last entry for the id is the newest.
+func _drop_newest_harpoon(id: String) -> void:
+	for i in range(_harpoons.size() - 1, -1, -1):
+		if String((_harpoons[i] as Dictionary).get("id", "")) == id:
+			_free_harpoon(_harpoons[i])
+			_harpoons.remove_at(i)
+			return
+
+
 func _harpoons_for(id: String) -> Array:
 	var out: Array = []
 	for hp in _harpoons:
@@ -3095,10 +3350,15 @@ func _harpoons_for(id: String) -> Array:
 
 # ------------------------------------------------------------------- the hint
 
-## The HUD line: a surfaced whale inside 120 m and the key that sends an iron in her.
+## The HUD line. Two states, in the order the fight needs them:
+##   * a whale with an iron in her: the axe — CUT [X] / CUT ONE [V], the only way out of
+##     a fight that has gone wrong, and until this line existed reachable from no key;
+##   * a surfaced whale inside 120 m: the iron — HARPOON [H] at her.
 func _whale_sync_hint() -> void:
 	var best: Dictionary = {}
 	var best_d: float = WHALE_HINT_DIST
+	var fast_id: String = ""
+	var fast_d: float = INF
 	for pod in _whale_sea.pods():
 		if not (pod is Dictionary):
 			continue
@@ -3106,12 +3366,22 @@ func _whale_sync_hint() -> void:
 			if not (w is Dictionary):
 				continue
 			var ww: Dictionary = w
+			var id: String = String(ww.get("id", ""))
+			var d: float = sim.ship.pos.distance_to(ww.get("pos", sim.ship.pos))
+			var ff = _whale_fights.get(id, null)
+			if ff != null and int(ff.attached()) > 0 and d < fast_d:
+				fast_d = d
+				fast_id = id
 			if String(ww.get("chapter", "")) != "surface":
 				continue
-			var d: float = sim.ship.pos.distance_to(ww.get("pos", sim.ship.pos))
 			if d < best_d:
 				best_d = d
 				best = ww
+	if fast_id != "":
+		_whale_hint_id = fast_id
+		_whale_hint_dist = fast_d
+		_whale_hint = "FAST TO THE WHALE · CUT [X] / CUT ONE [V]"
+		return
 	if best.is_empty():
 		_whale_hint = ""
 		_whale_hint_id = ""
@@ -3132,6 +3402,13 @@ func whale_hint() -> String:
 ## of drawing under it.
 func tutorial_card_open() -> bool:
 	return tutorial_screen != null and tutorial_screen.is_open()
+
+
+## True while a line is fast to the boat — the CUT [X] / CUT ONE [V] touch controls the
+## HUD would build read this one predicate, so a button never offers a cut the model
+## will refuse (playtest 2: both cut verbs were keyboard-only).
+func whale_cut_ready() -> bool:
+	return _whale_ironed_id() != ""
 
 
 ## Read side for the web bridge and the headless glue tests: one callable snapshot of
@@ -3156,6 +3433,7 @@ func whale_state() -> Dictionary:
 		"views": _whale_views.size(),
 		"fights": _whale_fights.size(),
 		"harpoons": _harpoons.size(),
+		"cut_ready": whale_cut_ready(),
 		"hint": _whale_hint,
 		"hint_dist": _whale_hint_dist,
 		"hint_id": _whale_hint_id,
@@ -3223,6 +3501,150 @@ func _toggle_settings() -> void:
 	settings_screen.open(_settings)
 
 
+# ------------------------------------------------------------------ title menu
+# The entry point (playtest 2, B1). Everything here is reachable from a title row:
+# CONTINUE loads, NEW VOYAGE wipes, SETTINGS returns to the menu, QUIT leaves. The sea
+# is already built behind the menu, so a CONTINUE does not have to rebuild the world.
+
+## Show the title with the summary the disk supports: `has_save` false publishes
+## NEW VOYAGE / SETTINGS / QUIT and no CONTINUE row.
+func _show_title(has_save: bool) -> void:
+	if title_menu == null:
+		return
+	var summary: Dictionary = {}
+	if has_save:
+		summary = TitleMenu.summarize(Game.player, Game.day, _title_port_name())
+	title_menu.show(true, summary)
+
+
+## The port the captain is in, for the one-line save summary (empty at sea).
+func _title_port_name() -> String:
+	if sim == null or sim.ship.is_empty():
+		return ""
+	var best: String = ""
+	var bd: float = DOCK_RADIUS_M
+	for p in ports:
+		var d: float = sim.ship.pos.distance_to((p as Dictionary).get("pos", Vector2.ZERO))
+		if d < bd:
+			bd = d
+			best = String((p as Dictionary).get("name", ""))
+	return best
+
+
+func _save_exists() -> bool:
+	return FileAccess.file_exists(String(Game.SAVE_PATH))
+
+
+## One row press. The menu stays up until this hides it, so a picked action that cannot
+## run (no save to continue) leaves the menu exactly as it was.
+func _on_title_picked(action: String) -> void:
+	match action:
+		"continue":
+			_continue_voyage()
+		"new":
+			_new_voyage()
+		"settings":
+			_title_settings()
+		"quit":
+			get_tree().quit()
+
+
+## CONTINUE: read the save again (it is the same file the boot read, so this is the
+## captain the summary described), re-link the live hull to the restored player, then
+## hand the screen to the sea and let the six-card onboarding open for a captain who has
+## never seen it.
+func _continue_voyage() -> void:
+	if not Game.load_game():
+		Game.new_game(Game.seed_value)
+	Game.player["day"] = Game.day
+	_relink_player()
+	_dismiss_title()
+
+
+## The restored player dictionary is a fresh object after `Game.load_game()`: its "ship"
+## is the SAVE'S copy, while the running simulation is the live one. Re-link so a later
+## save writes the ship that is actually afloat, and the ship's crew is the player's.
+func _relink_player() -> void:
+	if sim == null or sim.ship.is_empty():
+		return
+	Game.player["ship"] = sim.ship
+	var crew: Variant = Game.player.get("crew", null)
+	if crew is Array and not (crew as Array).is_empty():
+		sim.ship["crew"] = crew
+
+
+## NEW VOYAGE: the save goes, a fresh captain on the same seed is built, and NOTHING is
+## written back here — the first checkpoint (a day tick, leaving a port, quitting) is
+## what creates the save.
+func _new_voyage() -> void:
+	_wipe_save()
+	Game.new_game(Game.seed_value)
+	_boot_player()
+	# A new captain gets the ten-step mission again even when the save that was loaded
+	# had already finished it: clear_onboarded resets the mission, the session latches
+	# and re-spawns the step-6 lesson hull.
+	if _tut != null:
+		clear_onboarded()
+	_dismiss_title()
+
+
+func _title_settings() -> void:
+	if settings_screen == null:
+		return
+	_title_pending_settings = true
+	if title_menu != null:
+		title_menu.show(false)
+	settings_screen.open(_settings)
+
+
+## The voyage has begun: the title goes away for good and onboarding opens for a save
+## that has never seen it (it returns false and does nothing otherwise).
+func _dismiss_title() -> void:
+	_title_pending_settings = false
+	if title_menu != null:
+		title_menu.show(false)
+	_voyage_started = true
+	if hud != null:
+		hud.show_onboarding_if_needed()
+
+
+## One checkpoint write. Called from the day tick, from leaving a port and from a quit.
+## The live hull's `node` (a Node3D) and `built` (meshes) are RUNTIME state: JSON would
+## stringify them into text (8 KB of "PlayerShip:<Node3D#...>"), so they are lifted out
+## for the write and put straight back.
+func save_checkpoint(why: String = "") -> void:
+	if Game.player.is_empty():
+		return
+	var node: Variant = null
+	var built: Variant = null
+	var ship: Dictionary = Game.player.get("ship", {}) if Game.player.get("ship") is Dictionary else {}
+	if not ship.is_empty():
+		node = ship.get("node", null)
+		built = ship.get("built", null)
+		ship.erase("node")
+		ship.erase("built")
+	Game.save_game()
+	if not ship.is_empty():
+		if node != null:
+			ship["node"] = node
+		if built != null:
+			ship["built"] = built
+	if why != "":
+		_add_log("Voyage saved — %s" % why, Color(0.75, 0.8, 0.7))
+
+
+## Window close / quit: a voyage that has actually started is written, so the next boot
+## has something to CONTINUE. Nothing is written from the title menu itself.
+func save_on_quit() -> void:
+	if _voyage_started:
+		save_checkpoint()
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_CLOSE_REQUEST:
+		save_on_quit()
+
+
 ## RESET GAME: the save goes, a fresh captain on the same seed is written, and the scene
 ## is reloaded so the sea, the whale pods and the tutorial all start from nothing again.
 func reset_game() -> void:
@@ -3264,6 +3686,12 @@ func clear_onboarded() -> void:
 	_tut_prize = false
 	_tut_boarding_won = false
 	_tut_break_off = false
+	_tut_duel_shots = 0
+	_tut_act_step = ""
+	_tut_act_throttle = 0.0
+	_tut_act_helm = false
+	_tut_act_helm_trim = false
+	_tut_act_has_target = false
 	_tut_ack_i = -1
 	_tut_ack_until = -1.0
 	_tip = ""
@@ -3385,6 +3813,12 @@ func _reward_line(applied: Dictionary) -> String:
 func _tut_sync_card() -> void:
 	if tutorial_screen == null or _tut == null:
 		return
+	# The entry point owns the screen before the pick: the card may be polled, but it
+	# does not open itself over (or behind) the title or the settings panel it opened. A
+	# card the player already has up keeps refreshing exactly as before — only the
+	# OPENING is held back.
+	if not tutorial_screen.is_open() and not _voyage_started:
+		return
 	# the pass frame keeps the COMPLETED step on screen for TUT_ACK_S; the next step opens
 	# after that, so the player always sees the step they earned before the new one
 	if _tut_ack_i >= 0:
@@ -3443,7 +3877,17 @@ func _tut_ack_state() -> Dictionary:
 ## The live state the mission reads. Every key the module documents is here; the ones a
 ## single instant cannot carry (the hold on a fast point of sail, the chart being opened,
 ## the crew screen being opened) are latched inside tutorial.gd from this same dict.
+##
+## The first three lessons are gated on an ACT BY THE PLAYER, latched here and reset
+## whenever the step changes (see `_tut_sync_acts`): the ctx `throttle` is the throttle
+## the player pushed this step (not the canvas the helm opens on her own), `course_on`
+## is a held course the player has trimmed this step (not the AUTO-HELM tap that snaps
+## to the current heading), and `point_of_sail` is the live point only while the player
+## has handled the helm or the wheel this step. The autopilot therefore cannot complete
+## a lesson for the player: with no hand on the controls all three read empty and no
+## step advances (pins in tests/test_main_glue.gd).
 func _tutorial_ctx(delta: float) -> Dictionary:
+	_tut_sync_acts()
 	var kn: float = absf(float(sim.ship.speed)) * KN_PER_MS
 	var course_on: bool = bool(Game.player.get("course_on", false))
 	var helm_err: float = 0.0
@@ -3463,11 +3907,11 @@ func _tutorial_ctx(delta: float) -> Dictionary:
 		dboard = raw_board
 	return {
 		"dt": clampf(delta, 0.0, 1.0),
-		"throttle": float(sim.ship.get("sail_open", 0.0)),
+		"throttle": clampf(_tut_act_throttle, 0.0, 1.0),
 		"speed_kn": kn,
-		"course_on": course_on,
+		"course_on": course_on and _tut_act_helm_trim,
 		"helm_err_deg": helm_err,
-		"point_of_sail": String(Game.player.get("point_of_sail", "")),
+		"point_of_sail": String(Game.player.get("point_of_sail", "")) if _tut_act_helm else "",
 		"chart_open": chart != null and chart.is_open(),
 		"course_port": _course_port_id(),
 		"crew_open": crew_screen != null and crew_screen.is_open(),
@@ -3497,6 +3941,30 @@ func _tutorial_ctx(delta: float) -> Dictionary:
 	}
 
 
+## Resets the player-act latches when the mission moves to a new step, and treats a
+## course target that has just appeared (a port tapped on the chart, or SET — the
+## chart's tap hands the target straight to course.gd) as a helm act. Called from
+## _tutorial_ctx, which every poll and every test reads through.
+func _tut_sync_acts() -> void:
+	var id: String = ""
+	if _tut != null:
+		id = String(_tut.current().get("id", ""))
+	if id != _tut_act_step:
+		_tut_act_step = id
+		_tut_act_throttle = 0.0
+		_tut_act_helm = false
+		_tut_act_helm_trim = false
+		_tut_act_has_target = false
+	var has_target: bool = course != null and course.has_target()
+	if has_target:
+		var tgt: Vector2 = course.target()
+		if not _tut_act_has_target or tgt.distance_to(_tut_act_target) > 0.5:
+			_tut_act_helm = true
+			_tut_act_helm_trim = true
+		_tut_act_target = tgt
+	_tut_act_has_target = has_target
+
+
 ## The id of the port a plotted course ends at, "" when the helm has no target.
 func _course_port_id() -> String:
 	if course == null or not course.has_target():
@@ -3512,14 +3980,15 @@ func _course_port_id() -> String:
 	return best
 
 
-## The duel keeps its own log; a player broadside always writes one line, so the count
-## of those lines is the count of volleys the player has fired in this action.
-func _duel_broadsides(state: Dictionary) -> int:
-	var n: int = 0
-	for line in (state.get("log", []) as Array):
-		if String(line).begins_with("Broadside lands"):
-			n += 1
-	return n
+## Volleys the player has loosed in this action. Counted from the duel's own counter,
+## NOT from its log: a volley that misses every ball writes no "Broadside lands" line,
+## so a log-count step only ever credited HITS (the BROADSIDE lesson stayed at 6/7
+## through two real FIRE presses at 284 m).
+func _duel_volleys(state: Dictionary) -> int:
+	var v: Variant = state.get("volleys", {})
+	if v is Dictionary:
+		return int((v as Dictionary).get("me", 0))
+	return 0
 
 
 ## A prize taken this session: plunder, a captured hull, or a duel won at the rail.
@@ -3822,7 +4291,7 @@ func _dock_logic() -> void:
 	_near_port = {}
 	_prompt = ""
 	var best: Dictionary = {}
-	var bd: float = 80.0
+	var bd: float = DOCK_RADIUS_M
 	for p in ports:
 		var d: float = sim.ship.pos.distance_to(p["pos"])
 		if d < bd:
@@ -3831,6 +4300,12 @@ func _dock_logic() -> void:
 	if not best.is_empty():
 		_near_port = best
 		_prompt = "DOCK  ·  %s" % String(best["name"])
+	# Leaving a port is a checkpoint: the purse, the day and the berth are all written,
+	# so the next boot can CONTINUE where the captain cast off.
+	var in_port: bool = not _near_port.is_empty()
+	if _was_in_port and not in_port:
+		save_checkpoint()
+	_was_in_port = in_port
 
 
 ## One line of on-screen guidance for the two states a new captain has no way to read:
@@ -4010,6 +4485,7 @@ func _tick_days(delta: float) -> void:
 		return
 	_day_t -= 60.0
 	Game.day = Game.day + 1.0 / 24.0
+	Game.player["day"] = Game.day
 	Game.player["title"] = String(RepMod.title_for(int(Game.player.get("renown", 0))).get("title", "Deckhand"))
 	var crew: Array = Game.player.get("crew", [])
 	var per_day: float = 0.12 * float(crew.size())
@@ -4026,6 +4502,9 @@ func _tick_days(delta: float) -> void:
 	if _rng.randf() < risk / 24.0:
 		_mutiny(risk)
 	_step_expeditions()
+	# The day is the checkpoint (playtest 2, B1: progress was never written during play,
+	# so a save could never be continued): one write per game day, not per frame.
+	save_checkpoint()
 
 func _mutiny(risk: float) -> void:
 	var crew: Array = Game.player.get("crew", [])
@@ -4515,8 +4994,9 @@ func _update_wrecks(delta: float) -> void:
 
 # ------------------------------------------------------------------ econ screens
 
-func _market_screen(p: Dictionary) -> void:
-	_price.begin_visit()
+func _market_screen(p: Dictionary, fresh_visit: bool = true) -> void:
+	if fresh_visit:
+		_price.begin_visit()
 	var rep: float = RepMod.rep_of(Game.player, String(p.get("id", "port")))
 	if RepMod.market_closed(rep):
 		hud.set_dialog({"title": "Market — " + String(p["name"]),
@@ -4551,6 +5031,10 @@ func _buy_good(p: Dictionary, gid: String, gname: String) -> void:
 	var r: Dictionary = _price.buy(Game.player, p, gid, 1, false)
 	if bool(r.get("ok", false)):
 		_add_log("Bought 1 %s for %d gold" % [gname, int(r.get("cost", 0))], Color(0.85, 0.85, 0.7))
+		# Rebuild the sheet the player is looking at: a purchase changes the hold, so
+		# the "Sell all cargo" row has to be there on the same screen. It used to be
+		# reachable only by closing the Market and opening it again.
+		_market_screen(p, false)
 	else:
 		_add_log(String(r.get("error", "No deal")), Color(0.85, 0.5, 0.4))
 
@@ -4570,13 +5054,21 @@ func _sell_cargo(p: Dictionary) -> void:
 	_price.sell_bonus = 1.0
 	if total > 0:
 		_add_log("Sold the lot for %d gold" % total, Color(0.85, 0.85, 0.7))
+		# The hold is empty now: the sell row goes with it (same sheet rebuild as a buy).
+		_market_screen(p, false)
 	else:
 		_add_log("Nobody is buying today", Color(0.85, 0.5, 0.4))
 
 func _yard_screen(p: Dictionary) -> void:
 	var ids: Array = _yard_m.available(DB.section("ships"), p, int(Game.player.get("renown", 0)), float(Game.player.get("gold", 0.0)))
+	var own: String = String(shipdef.get("id", ""))
 	var options: Array = []
 	for sid in ids:
+		# The yard does not sell the player her own hull back at her: "Coastal Skiff
+		# 0g" used to sit at the top of the list, a zero-priced row that replaced the
+		# ship she was already standing on.
+		if String(sid) == own:
+			continue
 		var def: Dictionary = DB.ship(String(sid))
 		if def.is_empty():
 			continue
@@ -5029,6 +5521,10 @@ func _course_nudge(delta_deg: float) -> void:
 		return
 	course.nudge_course(delta_deg)
 	course.clear_target()
+	# -1 / +1 / -5 / +5 / SET are the helm the player works: a real act for the
+	# mission's helm lessons. AUTO-HELM (and the course the helm holds) is not.
+	_tut_act_helm = true
+	_tut_act_helm_trim = true
 	Game.player["course"] = deg_to_rad(course.course_deg())
 	Game.player["course_on"] = true
 	course.set_autopilot(true)
@@ -5050,6 +5546,10 @@ func _course_autopilot(on: bool) -> void:
 func _course_set() -> void:
 	if course == null:
 		return
+	# A course the player plotted (SET, or a port tapped on the chart) is a helm act;
+	# the course the autopilot then holds is not.
+	_tut_act_helm = true
+	_tut_act_helm_trim = true
 	var tgt: Variant = Game.player.get("course_target", null)
 	if tgt is Vector2:
 		course.set_target(tgt)
@@ -5169,6 +5669,11 @@ func hud_state() -> Dictionary:
 		"drift": float(Game.player.get("drift", 0.0)),
 		"course_on": bool(Game.player.get("course_on", false)),
 		"course": _course_name(float(Game.player.get("course", sim.ship.heading))),
+		# The helm's own course as a compass angle 0..360, wrapped. course.course_deg()
+		# already wraps; this is the same figure for the HUD (hud.gd reads it instead of
+		# falling back to the player's own heading).
+		"course_deg": fposmod(course.course_deg(), 360.0) if course != null
+			else fposmod(rad_to_deg(float(Game.player.get("course", sim.ship.heading))), 360.0),
 		"rations": int(Game.player.get("rations", 0.0)),
 		"water_store": int(Game.player.get("water", 0.0)),
 		"days_food": float(Game.player.get("rations", 0.0)) / maxf(0.01, 0.12 * float(Game.player.get("crew", []).size())),

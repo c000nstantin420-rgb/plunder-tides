@@ -33,7 +33,7 @@ extends RefCounted
 ##   spawn 1 adult; 30 % of pods bring a calf at 60 % of her length, 140 m off
 ##   cruise 60..180 s -> surface 20..40 s -> dive 6 s -> cruise ...
 ##   a fast close approach (< 140 m above 5 kn) spooks her off for 20 s
-##   a gale (>= 16 kn) puts a surfaced whale down at once
+##   a gale (>= 32 kn) puts a surfaced whale down at once
 ##   a pod left more than 1600 m astern for 120 s escapes
 ##   kill()/escape() remove the whale; when the last pod goes, the next pod is
 ##   due in 240..480 s.
@@ -73,7 +73,15 @@ const FLEE_MULT := 1.35
 const SPOOK_DIST := 140.0
 const SPOOK_DEAD_DIST := 60.0
 const SPOOK_SPEED_KN := 5.0
-const WIND_SPOOK_KN := 16.0
+# --- wind ---------------------------------------------------------------
+## The gale gate is in KNOTS, the unit every other wind number in this file and in the
+## shell speaks (the shell hands knots: main._whale_step converts the sea's m/s). It
+## used to read 16, which is not a gale — 16 kn is 8.2 m/s, and the wind field's
+## ordinary days run 8..12 m/s (15..23 kn), so handed the unit the file documents the
+## gate put every surfaced whale straight back down on an ordinary day. 32 kn is
+## Beaufort 7 (16.5 m/s), just past the threshold the old 16-m/s reading really meant,
+## so the sea behaves as it did while both ends of the hand-off agree.
+const WIND_SPOOK_KN := 32.0
 const KN_TO_MPS := 0.514444
 const LEASH_DIST := 1600.0
 const LEASH_TIME := 120.0

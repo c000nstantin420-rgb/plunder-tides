@@ -67,7 +67,16 @@ func _boot() -> void:
 	hud = main.hud
 	foe = main._closest_enemy(1.0e9)
 	ok(foe != null, "a hostile hull is afloat to fight")
+	# The prompt/label rules are measured against ONE hull. The contact nearest at boot
+	# is the mission's lesson merchant, and a NEUTRAL merchant is not an enemy: the
+	# sea prompt only speaks for a hostile (B2), so the hull this suite fights with is
+	# struck first — a merchant the player has fired on is a lawful target. The other
+	# ambient contacts are dropped so the 400 m rule is measured against her alone.
 	if foe != null:
+		(foe as Dictionary)["provoked"] = true
+		(foe as Dictionary)["kind"] = "merchant"
+		main.enemies.clear()
+		main.enemies.append(foe)
 		# a fit ship: these tests move her about and must not sink her
 		main.sim.ship["hull"] = float(main.sim.ship.get("hull_max", 60.0))
 		main.sim.ship["sunk"] = false
@@ -116,6 +125,7 @@ func _run() -> void:
 	_check_sources()
 	await _check_no_sea_shot()
 	_check_ranges()
+	await _check_hostility()
 	_check_engage()
 	await _check_tutorial_ctx()
 	_check_break_off()
@@ -245,6 +255,54 @@ func _check_ranges() -> void:
 
 
 # ------------------------------------------------------------- the press itself
+
+## B2: "ENEMY IN RANGE · ENGAGE" is a claim about HOSTILITY, not about a hull being
+## afloat inside 400 m. The playtest found it on 35 of 35 tutorial step-1 frames from
+## a neutral merchant 399 m off. These pins hold the gate in the one-combat contract:
+## a merchant nobody has struck is never announced at any range, a provoked merchant
+## is, and a pirate is hostile on sight.
+func _check_hostility() -> void:
+	if foe == null:
+		return
+	var keep_provoked: bool = bool((foe as Dictionary).get("provoked", false))
+	# --- a neutral merchant inside 400 m: the button says ENGAGE, the sea says nothing
+	(foe as Dictionary)["provoked"] = false
+	(foe as Dictionary)["kind"] = "merchant"
+	ok(_place(300.0), "the ship is parked 300 m off the neutral merchant")
+	ok(main.engage_action() == "engage", "the action button still reads ENGAGE at 300 m",
+		main.engage_action())
+	ok(main._engage_prompt() == "",
+		"a neutral merchant 300 m off raises no ENEMY IN RANGE prompt",
+		"'" + main._engage_prompt() + "'")
+	ok(float(main._enemy_dist_m()) < 0.0,
+		"and the live range readout has no enemy to report", "%.1f m" % float(main._enemy_dist_m()))
+	ok(String(main.hud_state().get("engage_prompt", "")) == "",
+		"the HUD's own line is empty too", String(main.hud_state().get("engage_prompt", "")))
+	ok(not main._contact_is_hostile(foe),
+		"_contact_is_hostile() refuses a merchant the player has not struck")
+	# --- struck: she becomes a lawful target
+	(foe as Dictionary)["provoked"] = true
+	ok(main._contact_is_hostile(foe), "a merchant the player has struck IS hostile")
+	ok(main._engage_prompt().find("ENEMY IN RANGE") != -1,
+		"and only then does the prompt name her at 300 m", "'" + main._engage_prompt() + "'")
+	ok(float(main._enemy_dist_m()) > 0.0, "the range readout reports her again",
+		"%.1f m" % float(main._enemy_dist_m()))
+	(foe as Dictionary)["provoked"] = keep_provoked
+	# --- a pirate is hostile on sight, whatever `provoked` says
+	(foe as Dictionary)["dead"] = true
+	var before: int = main.enemies.size()
+	main._spawn_ship("pirate", "sloop_a", main.sim.ship.pos + Vector2(0.0, -300.0))
+	var pirate: Dictionary = {}
+	if main.enemies.size() > before:
+		pirate = main.enemies[main.enemies.size() - 1]
+	ok(not pirate.is_empty(), "a pirate was spawned 300 m off")
+	if not pirate.is_empty():
+		(pirate as Dictionary)["provoked"] = false
+		ok(main._contact_is_hostile(pirate), "a pirate is hostile without being provoked")
+		ok(main._engage_prompt().find("ENEMY IN RANGE") != -1,
+			"and is announced at 300 m", "'" + main._engage_prompt() + "'")
+		main.enemies.erase(pirate)
+	(foe as Dictionary)["dead"] = false
 
 func _check_engage() -> void:
 	# 401 m: the press says why nothing happens and opens nothing

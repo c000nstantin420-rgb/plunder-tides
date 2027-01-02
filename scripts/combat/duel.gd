@@ -26,8 +26,12 @@ extends RefCounted
 ##   so the screen can stagger the balls down the gun deck. The damage is still
 ##   applied when fire() is called — the delay is presentation, not a clock.
 ##   A grapple (<= GRAPPLE_RANGE, both ships afloat) locks the hulls alongside
-##   and hauls them to BOARD_RANGE: only the guns on the engaged side bear, so a
-##   six-gun ship brings three to bear until the irons are cleared.
+##   and hauls them to BOARD_RANGE: the guns on the engaged side bear — and if the
+##   whole battery faces the other way (a one-gun skiff), her crew runs that gun
+##   round to the engaged side, so a locked action is never a dead FIRE.
+##   Every hull's guns carry round, chain and grape loads (main._guns_for sets
+##   "loads"); a gun run out with a load she was not built for keeps her barrel
+##   and takes that load's fraction of hull damage (chain 0.25, grape 0.15).
 ##   The melee reuses scripts/combat/boarding.gd for the push meter and runs it
 ##   at BOARD_RATE; the round lands its own close-quarters casualties on both
 ##   sides (focused, not spread) so both crews thin out inside twenty seconds.
@@ -95,6 +99,16 @@ const FLEE_RATE: float = 0.05
 const GRAPE_MAX_RANGE: float = 90.0
 const CHAIN_MIN_RANGE: float = 60.0
 
+# --- loads a hull's own guns can be run out with ---------------------------
+## A round gun serving chain or grape keeps her barrel and takes a fraction of the
+## hull damage: chain must not sink a ship (it is a rigging shot) and grape is a
+## deck sweater, so both are priced off the gun's own damage rather than a second
+## set of stats invented here.
+const LOAD_CHAIN_DMG: float = 0.25
+const LOAD_CHAIN_SAIL_MIN: float = 0.12
+const LOAD_GRAPE_DMG: float = 0.15
+const LOAD_GRAPE_CREW_MIN: float = 0.12
+
 # --- enemy gunner -----------------------------------------------------------
 const AI_INTERVAL: float = 1.0
 const AI_GRAPE_CHANCE: float = 0.30
@@ -159,6 +173,10 @@ var _board_t: float = 0.0
 var _board_win: String = ""
 var _board_wound_t: float = 0.0
 var _wound_cursor: Dictionary = {SIDE_ME: 0, SIDE_THEM: 0}
+## Volleys each side has loosed this action, counted per fire() accepted — hits or not.
+## The tutorial's BROADSIDE step reads this (through main) instead of counting log lines,
+## because a volley that misses writes no "Broadside lands" line at all.
+var _volleys: Dictionary = {SIDE_ME: 0, SIDE_THEM: 0}
 
 
 func _init(p_seed: int = 7717) -> void:
@@ -191,6 +209,7 @@ func setup(p_me_def: Dictionary, p_me_sim, p_them_def: Dictionary, p_them_sim) -
 	_board_win = ""
 	_board_wound_t = 0.0
 	_wound_cursor = {SIDE_ME: 0, SIDE_THEM: 0}
+	_volleys = {SIDE_ME: 0, SIDE_THEM: 0}
 	_timer_list(SIDE_ME)
 	_timer_list(SIDE_THEM)
 	_log_push("Action stations — %s closes on %s." % [_name(SIDE_ME), _name(SIDE_THEM)])
@@ -272,6 +291,7 @@ func fire(side: String, kind: String = "round") -> Dictionary:
 		res["reason"] = "reloading"
 		return res
 	var volley: Dictionary = _volley(side, kind, ready)
+	_volleys[side] = int(_volleys.get(side, 0)) + 1
 	res["ok"] = true
 	res["reason"] = ""
 	res["shots"] = volley["shots"]
@@ -292,7 +312,9 @@ func _volley(side: String, kind: String, idx: Array) -> Dictionary:
 	for i in idx:
 		var sim = _sim(side)
 		var foe = _sim(foe_side)
-		var stats: Dictionary = _gun_stats(sim, i)
+		var raw_stats: Dictionary = _gun_stats(sim, i)
+		var own_kind: String = _route_kind(String(raw_stats.get("kind", "round")))
+		var stats: Dictionary = _loaded_stats(raw_stats, kind)
 		var reload: float = maxf(float(stats.get("reload", 4.0)), 0.05)
 		_timers[side][i] = reload
 		var cannons: Array = sim.ship.get("cannons", [])
@@ -300,7 +322,7 @@ func _volley(side: String, kind: String, idx: Array) -> Dictionary:
 			var cannon: Dictionary = cannons[i]
 			cannon["cooldown"] = reload
 			cannon["loaded"] = false
-		var shot_kind: String = _route_kind(String(stats.get("kind", "round")))
+		var shot_kind: String = own_kind if own_kind == kind else _route_kind(kind)
 		# Volley stagger: the first ball leaves at once, the rest follow down
 		# the deck, the last within STAGGER_TOTAL. Damage is already applied.
 		var delay: float = 0.0
@@ -391,9 +413,38 @@ func _kind_matches(def_kind: String, want: String) -> bool:
 	return def_kind == want
 
 
+## The stats a gun fires with under a chosen load. A gun run out with the shot she
+## was built for keeps her own def (round, heated, mortar, swivel, a dedicated chain
+## or grape gun). A gun carrying another load in her locker (see `_has_load`) keeps
+## her barrel — range, reload, spread — and takes that load's effect: chain costs a
+## quarter of the hull damage and tears canvas instead, grape a sixth and sweeps the
+## deck. Without this a stock hull's round guns could never serve CHAIN or GRAPE,
+## and both buttons answered "no_guns" on every player hull.
+func _loaded_stats(stats: Dictionary, kind: String) -> Dictionary:
+	if kind != "chain" and kind != "grape":
+		return stats
+	var base_dmg: float = float(stats.get("damage", 0.0))
+	var out: Dictionary = stats.duplicate()
+	match kind:
+		"chain":
+			out["damage"] = base_dmg * LOAD_CHAIN_DMG
+			out["sail_damage"] = maxf(float(stats.get("sail_damage", 0.0)), LOAD_CHAIN_SAIL_MIN)
+			out["crew_damage"] = 0.0
+		"grape":
+			out["damage"] = base_dmg * LOAD_GRAPE_DMG
+			out["crew_damage"] = maxf(float(stats.get("crew_damage", 0.0)), LOAD_GRAPE_CREW_MIN)
+			out["sail_damage"] = 0.0
+	return out
+
+
 ## True when gun `index` on `side` can bear on the enemy. With no grapple
 ## every gun bears; once the ships are locked the irons sit on our starboard
-## side and their port side, so only those gunports can be run out.
+## side and their port side, so those gunports are the ones run out — with one
+## exception: a hull whose entire battery faces the OTHER way has nothing to
+## run out, and her crew walks the gun round to the engaged side. Without that
+## fallback a one-gun skiff (ShipSim alternates sides from port, so gun 0 is
+## port) had no gun that could bear the moment the hulls locked, and FIRE was
+## dead in exactly the state the tutorial's BROADSIDE step needs.
 func _bears(side: String, index: int) -> bool:
 	if not _grappled:
 		return true
@@ -407,7 +458,13 @@ func _bears(side: String, index: int) -> bool:
 	if facing == "":
 		return true
 	var want: String = "starboard" if side == SIDE_ME else "port"
-	return facing == want
+	if facing == want:
+		return true
+	# No gun on the battery faces the engaged side at all: her crew runs one round.
+	for c in cannons:
+		if String((c as Dictionary).get("side", "")) == want:
+			return false
+	return true
 
 
 func _eligible_guns(side: String, kind: String) -> Array:
@@ -424,7 +481,11 @@ func _eligible_guns(side: String, kind: String) -> Array:
 			continue
 		var stats: Dictionary = _gun_stats(sim, i)
 		var dk: String = String(stats.get("kind", "round"))
-		if not _kind_matches(dk, kind):
+		# A gun fired with the shot she is built for keeps her own stats; a gun that
+		# carries the round/chain/grape loads in her locker (main._guns_for sets
+		# "loads" on every hull's guns) can also be run out with another load. A
+		# hull without "loads" behaves exactly as before: one gun, one kind.
+		if not _kind_matches(dk, kind) and not _has_load(stats, kind):
 			continue
 		if kind == "grape" and _range >= GRAPE_MAX_RANGE:
 			continue
@@ -432,6 +493,20 @@ func _eligible_guns(side: String, kind: String) -> Array:
 			continue
 		out.append(i)
 	return out
+
+
+## Does this gun carry `kind` as a load in her locker? The ship def's cannon dicts
+## (main._guns_for) publish `loads: ["round", "chain", "grape"]`; a def with no such
+## key carries only her own kind, which keeps hand-built fixtures and the balance
+## suite's numbers exactly as they were.
+func _has_load(stats: Dictionary, kind: String) -> bool:
+	var raw: Variant = stats.get("loads", [])
+	if not (raw is Array):
+		return false
+	for k in (raw as Array):
+		if _route_kind(String(k)) == kind:
+			return true
+	return false
 
 
 # ------------------------------------------------------------ hit chance ----
@@ -478,6 +553,15 @@ func strength(side: String) -> float:
 
 func morale(side: String) -> float:
 	return float(_morale.get(side, MORALE_START))
+
+
+## Volleys this side has loosed this action (a fire() that was accepted, whether or
+## not a ball found her mark). The tutorial's BROADSIDE step counts these through
+## main._watch_duel, because the duel log only grows on a HIT.
+func volleys(side: String) -> int:
+	if side != SIDE_ME and side != SIDE_THEM:
+		return 0
+	return int(_volleys.get(side, 0))
 
 
 ## Pin a side's morale. Debug / test hook: the balance suites measure hit and
@@ -1181,6 +1265,7 @@ func state() -> Dictionary:
 		"grappled": _grappled,
 		"strikes": _struck,
 		"prize": _prize_taken,
+		"volleys": {"me": int(_volleys.get(SIDE_ME, 0)), "them": int(_volleys.get(SIDE_THEM, 0))},
 		"boarding": {
 			"active": _grappled and _board_win == "" and _ended == "",
 			"winner": _board_win,

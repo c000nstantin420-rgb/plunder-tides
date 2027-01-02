@@ -405,10 +405,14 @@ func test_merchant_contrast() -> void:
 
 func test_fleet_for_default() -> void:
 	var p = Pirates.new(9091)
+	# The bottom tier sails one small hull (a fisher: one gun, three hands) so the
+	# spawner has a rival to send at renown 0; an empty roster here made
+	# fleet_for(0, ...) return [] and the rival-pirate half of one-combat
+	# unreachable for the first 200 renown.
 	var f0: Array = p.fleet_for(0.0, 0.0, {})
-	ok(f0.is_empty(), "fleet_for: renown 0 sends nobody", str(f0))
+	ok(f0 == ["fisher"], "fleet_for: renown 0 sends one beachcomber hull", str(f0))
 	var f199: Array = p.fleet_for(199.0, 0.0, {})
-	ok(f199.is_empty(), "fleet_for: 199 renown still sends nobody", str(f199))
+	ok(f199 == ["fisher"], "fleet_for: 199 renown still sends the beachcomber", str(f199))
 	var f200: Array = p.fleet_for(200.0, 0.0, {})
 	ok(f200 == ["sloop"], "fleet_for: 200 renown sends one sloop", str(f200))
 	var f600: Array = p.fleet_for(600.0, 0.0, {})
@@ -426,7 +430,8 @@ func test_fleet_for_default() -> void:
 	ok(pull == ["sloop"], "fleet_for: a hot region pulls the sloop tier forward",
 		str(pull))
 	var cold: Array = p.fleet_for(150.0, 0.0, {})
-	ok(cold.is_empty(), "fleet_for: the same renown in cold water sends nobody", str(cold))
+	ok(cold == ["fisher"], "fleet_for: the same renown in cold water sails the bottom tier",
+		str(cold))
 
 
 func test_fleet_for_custom() -> void:
@@ -451,7 +456,7 @@ func test_fleet_for_custom() -> void:
 	var empty_table: Dictionary = {"beachcomber": {"renown_min": 0.0, "ships": [], "count": 0}}
 	ok(p.fleet_for(5000.0, 0.0, empty_table).is_empty(),
 		"a tier with no ships sends nobody")
-	var allowed: Array = ["sloop", "brig", "frigate"]
+	var allowed: Array = ["fisher", "sloop", "brig", "frigate"]
 	var invented: bool = false
 	for r in [0.0, 100.0, 400.0, 900.0, 1800.0, 3000.0]:
 		for h in [0.0, 0.5, 1.0]:
