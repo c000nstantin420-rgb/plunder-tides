@@ -78,6 +78,15 @@ var wake
 var crew_mat: StandardMaterial3D
 var crew_root: Node3D
 var towns: Dictionary = {}
+## Streaming budget for the port towns. A cold build is 56-390 ms, and _sync_towns
+## used to build EVERY port inside 1100 m in one physics tick: four towns, one
+## ~650 ms frame. It now builds at most one town per call (the call itself moved to
+## _process, so a physics catch-up cannot run it eight times in one rendered frame)
+## and stops once the measured build time has eaten the frame's budget.
+const TOWN_BUILD_BUDGET_MS := 8.0
+var town_builds: int = 0
+## Total measured build time of the last _sync_towns() call.
+var town_build_ms: float = 0.0
 
 var sim = null                 # ShipSim for the player
 var shipdef: Dictionary = {}
@@ -536,6 +545,17 @@ func _unhandled_input(event: InputEvent) -> void:
 
 # ------------------------------------------------------------------ loop
 
+## Rendering-rate work. The streaming calls used to sit at the end of
+## _physics_process, where a slow frame can run several physics ticks — eight calls
+## to _sync_towns on a 2 fps frame, i.e. every town again in a single rendered
+## frame. Running them once per rendered frame is what "one town per frame" and
+## "one heavy chunk per frame" actually mean to the player.
+func _process(_delta: float) -> void:
+	if sim == null or sim.ship.is_empty():
+		return
+	_sync_towns()
+	_refresh_focus()
+
 func _physics_process(delta: float) -> void:
 	if sim == null or sim.ship.is_empty():
 		return
@@ -573,8 +593,6 @@ func _physics_process(delta: float) -> void:
 			_crew_t = 0.0
 			crew_screen.refresh(Game.player.get("crew", []), sim.ship, _crew_state())
 	_sync_crew_figures()
-	_sync_towns()
-	_refresh_focus()
 	var node := _player_node()
 	if node != null and is_instance_valid(node):
 		# The hull rides the actual swell (see ship_ride.gd): the MESH WATERLINE -
@@ -3774,17 +3792,31 @@ func _sync_ports() -> void:
 func _sync_towns() -> void:
 	if world == null:
 		return
+	town_build_ms = 0.0
+	# One town per frame, full stop: a cold build is 56-390 ms, so the old
+	# "every port inside 1100 m in one call" put four towns (and ~650 ms) on a
+	# single frame. The budget is the second guard: once the builds measured this
+	# call have eaten TOWN_BUILD_BUDGET_MS, the rest waits for the next frame.
+	var spent: float = 0.0
+	var built: int = 0
 	for p in ports:
+		if built >= 1 or spent >= TOWN_BUILD_BUDGET_MS:
+			break
 		var id: String = String(p["id"])
 		if towns.has(id):
 			continue
 		if sim.ship.pos.distance_to(p["pos"]) > 1100.0:
 			continue
+		var t0: int = Time.get_ticks_usec()
 		var mesh: ArrayMesh = PortTown.build(world, p)
 		var mi := MeshInstance3D.new()
 		mi.mesh = mesh
 		add_child(mi)
 		towns[id] = mi
+		town_builds += 1
+		built += 1
+		spent += float(Time.get_ticks_usec() - t0) / 1000.0
+	town_build_ms = spent
 
 func _dock_logic() -> void:
 	_near_port = {}

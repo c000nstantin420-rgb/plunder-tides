@@ -55,10 +55,24 @@ var _pending: Array = []
 var _mesh_cache: Dictionary = {}
 var _cache_order: Array = []
 
-# instrumentation the art test reads
+## One chunk costs 26-65 ms. Building two per update() was fine at 60 fps and a
+## 50-130 ms freeze at the 2 fps this box renders; worse, update() used to slice the
+## pending queue to two entries, so a crossing threw the rest away and a teleport
+## left the destination in open water for seconds. The queue now survives, the ring
+## streams nearest-first and a heavy chunk ends the call after one build.
+const CHUNK_BUDGET_MS := 20.0
+
+# instrumentation the art test and test_main_glue read
 var cache_hits: int = 0
 var cache_misses: int = 0
 var build_ms: float = 0.0
+## Measured cost of the last chunk build. update() consults it so a ring that is
+## already expensive is not charged a second heavy chunk in the same frame.
+var last_build_ms: float = 0.0
+## Chunks built (or placed from the mesh cache) since boot.
+var chunks_built: int = 0
+## Entries still waiting in the streaming queue after the last update().
+var last_build_count: int = 0
 
 # per-chunk scratch
 var _ci: int = 0
@@ -104,10 +118,9 @@ func update(center: Vector2, radius: int = 3) -> void:
 			if di * di + dj * dj > radius * radius + 1:
 				continue
 			want["%d:%d" % [ci + di, cj + dj]] = [ci + di, cj + dj]
-	for k in want.keys():
-		if not _chunks.has(k):
-			_pending.append(want[k])
-	_pending = _pending.slice(0, 2)
+	# Stickiness: free only chunks more than one ring outside the wanted one. A
+	# crossing keeps the ring that is already drawn until the replacement is built,
+	# so the sea never shows a hole mid-crossing.
 	for k in _chunks.keys():
 		var c: Array = _chunks[k]["coord"]
 		if absi(c[0] - ci) > radius + 1 or absi(c[1] - cj) > radius + 1:
@@ -115,12 +128,55 @@ func update(center: Vector2, radius: int = 3) -> void:
 			if is_instance_valid(node):
 				node.queue_free()
 			_chunks.erase(k)
-	while _pending.size() > 0:
-		var c2: Array = _pending.pop_front()
-		var key: String = "%d:%d" % [c2[0], c2[1]]
+	# Rebuild the pending queue in place: never sliced away. Entries already built
+	# or duplicated are dropped, wanted entries from a previous centre are kept,
+	# and everything still missing is added. The queue is sorted nearest-first so
+	# the ring around the hull fills before its corners.
+	var kept: Array = []
+	var queued: Dictionary = {}
+	for c2 in _pending:
+		var k2: String = "%d:%d" % [int(c2[0]), int(c2[1])]
+		if _chunks.has(k2) or queued.has(k2):
+			continue
+		if absi(int(c2[0]) - ci) > radius + 1 or absi(int(c2[1]) - cj) > radius + 1:
+			continue
+		queued[k2] = true
+		kept.append(c2)
+	for k in want.keys():
+		if _chunks.has(k) or queued.has(k):
+			continue
+		queued[k] = true
+		kept.append(want[k])
+	kept.sort_custom(func(a, b) -> bool:
+		var da: int = (int(a[0]) - ci) * (int(a[0]) - ci) + (int(a[1]) - cj) * (int(a[1]) - cj)
+		var db: int = (int(b[0]) - ci) * (int(b[0]) - ci) + (int(b[1]) - cj) * (int(b[1]) - cj)
+		return da < db)
+	_pending = kept
+	# Build: a heavy chunk (> 20 ms, the measured norm) ends the call after ONE build;
+	# a cheap ring may build two while the 20 ms frame budget lasts. The rest stays
+	# queued for the next call.
+	var max_builds: int = 1 if last_build_ms > CHUNK_BUDGET_MS else 2
+	var built: int = 0
+	var spent: float = 0.0
+	while built < max_builds and spent < CHUNK_BUDGET_MS and not _pending.is_empty():
+		var c3: Array = _pending.pop_front()
+		var key: String = "%d:%d" % [int(c3[0]), int(c3[1])]
 		if _chunks.has(key):
 			continue
-		_build_chunk(c2[0], c2[1], key)
+		var t0: int = Time.get_ticks_usec()
+		_build_chunk(int(c3[0]), int(c3[1]), key)
+		var dt: float = float(Time.get_ticks_usec() - t0) / 1000.0
+		spent += dt
+		last_build_ms = dt
+		built += 1
+		# a chunk over budget is the whole frame's terrain work
+		if dt > CHUNK_BUDGET_MS:
+			break
+	last_build_count = built
+
+
+func pending_count() -> int:
+	return _pending.size()
 
 
 ## Public build entry point for the headless art test (update() is the streaming one).
@@ -155,6 +211,7 @@ func _chunk_stats(key: String) -> Dictionary:
 # ------------------------------------------------------------------ streaming
 
 func _build_chunk(ci: int, cj: int, key: String) -> void:
+	chunks_built += 1
 	var ckey: String = "%d:%d:%d" % [_seed(), ci, cj]
 	if _mesh_cache.has(ckey):
 		cache_hits += 1

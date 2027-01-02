@@ -1,0 +1,44 @@
+=== Plunder Tides render bench ===
+engine=4.7.2-stable (official)  renderer=gl_compatibility
+window=1280x800  vsync=0
+
+--- frame times over 300 frames (true interval, ms) ---
+avg      = 357.366 ms   (2.8 fps)
+median   = 352.206 ms
+p95      = 380.502 ms
+p99      = 457.570 ms
+worst    = 475.628 ms  (frame 31, at 11547 ms into the window)
+TIME_PROCESS     avg 341.265 ms  p95 399.036  max 444.115
+TIME_PHYSICS     avg 3.847 ms  p95 4.382  max 6.042
+frames over 100 ms = 300 of 300   over 150 ms = 300
+
+--- render monitors (last frame) ---
+draw_calls_in_frame    = 176
+primitives_in_frame    = 48065
+objects_in_frame       = 871
+
+--- same-run control (60 frames each) ---
+ocean_hidden_avg = 161.772 ms  -> ocean sheet share of the frame = 195.594 ms (55%)
+
+--- geometry (verts / tris) ---
+ocean sheet            = 7921 / 15488
+terrain chunks         = 30 chunks, 91881 / 30627
+towns                  = 4 towns, 77961 / 25987
+player ship            = 1566 / 522
+total (ocean+land+town+ship) = 179329 verts
+
+--- cpu cost of one build (best of 3) ---
+water.rebuild          = 14.37 ms  (sheet 7921 verts)
+wake.rebuild_now       = 0.01 ms
+port_town.build_info   = 54.59 ms  (cold, first port)
+port_town all ports    = 4 ports, mean 157.90 ms, worst 376.99 ms
+terrain 3x3 ring       = 7 chunks, mean 36.12 ms, worst 56.44 ms, max 8343 verts
+ship_mesh.build        = 2.20 ms  (cold, 12 m sloop)
+world.height           = 0.0120 ms per sample
+
+--- sailing 200 m across port cluster (4 ports within 900 m) ---
+frames=10 worst=716.053 ms p99=716.053 ms over100=10 over150=10
+streaming: 4 towns built (worst call 377.74 ms), 10 terrain chunks built (worst 55.36 ms)
+
+--- scene totals ---
+nodes=118  mesh_instances=36

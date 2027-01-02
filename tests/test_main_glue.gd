@@ -114,6 +114,8 @@ func _run() -> void:
 	_check_prompt_gate()
 	_check_helm_gets_under_way()
 	_check_duelability()
+	_check_town_streaming()
+	_check_terrain_streaming()
 	print("RESULT passes=%d fails=%d" % [passes, fails])
 	quit(0 if fails == 0 else 1)
 
@@ -1231,3 +1233,79 @@ func _check_duelability() -> void:
 		main.duel = null
 	if main.combat != null:
 		main.combat.close()
+
+
+# ===========================================================================
+# streaming budgets: a frame never builds the whole cluster
+# ===========================================================================
+## The old _sync_towns built every port inside 1100 m in one call — four towns,
+## ~650 ms of building on one frame. The contract is one town per call, a second
+## call builds the next one, and the rest waits.
+func _check_town_streaming() -> void:
+	main.set_process(false)
+	for id in main.towns.keys():
+		var old = (main.towns as Dictionary)[id]
+		if old != null and is_instance_valid(old):
+			old.queue_free()
+	main.towns.clear()
+	var in_range: Array = []
+	for p in main.ports:
+		if main.sim.ship.pos.distance_to((p as Dictionary)["pos"]) <= 1100.0:
+			in_range.append(String((p as Dictionary)["id"]))
+	ok(in_range.size() >= 2, "at least two ports are inside the 1100 m town radius",
+		"%d" % in_range.size())
+	if in_range.size() < 2:
+		return
+	var built0: int = int(main.town_builds)
+	main._sync_towns()
+	var after1: int = int(main.town_builds) - built0
+	ok(after1 == 1, "_sync_towns builds at most one town per call", "built %d" % after1)
+	ok(main.towns.size() == 1, "and places exactly one town on that call",
+		"%d" % main.towns.size())
+	var first_id := ""
+	if main.towns.size() == 1:
+		first_id = String(main.towns.keys()[0])
+	ok(in_range.has(first_id), "the town it builds is one of the ports in reach",
+		"'%s'" % first_id)
+	var built1: int = int(main.town_builds)
+	main._sync_towns()
+	var after2: int = int(main.town_builds) - built1
+	ok(after2 == 1, "a second call builds the next town", "built %d" % after2)
+	ok(main.towns.size() == 2, "and the two towns are on the table", "%d" % main.towns.size())
+	var second_id := ""
+	if main.towns.size() == 2:
+		for k in main.towns.keys():
+			if String(k) != first_id:
+				second_id = String(k)
+	ok(second_id != "" and in_range.has(second_id), "the second town is a different port in reach",
+		"'%s'" % second_id)
+	main.set_process(true)
+
+
+## terrain_chunks.update() used to slice its pending queue to two and build both.
+## A chunk is 26-65 ms, so an update whose measured chunk cost exceeds the 20 ms
+## estimate must build ONE chunk and leave the rest queued for the next frame.
+func _check_terrain_streaming() -> void:
+	var t = main.terrain
+	ok(t != null and t.has_method("update"), "the terrain streamer is booted")
+	if t == null or not t.has_method("update"):
+		return
+	t.last_build_ms = 50.0
+	var before: int = int(t.chunks_built)
+	var far: Vector2 = main.sim.ship.pos + Vector2(3000.0, 0.0)
+	t.update(far, 3)
+	var first: int = int(t.chunks_built) - before
+	ok(first <= 1, "terrain update builds at most one chunk per call when the estimate exceeds 20 ms",
+		"built %d" % first)
+	var queued: int = int(t.pending_count())
+	ok(queued >= 20, "and keeps the rest of the ring queued instead of dropping it",
+		"%d queued" % queued)
+	var before2: int = int(t.chunks_built)
+	t.last_build_ms = 50.0
+	t.update(far, 3)
+	var second: int = int(t.chunks_built) - before2
+	ok(second <= 1, "the next call streams at most one more heavy chunk", "built %d" % second)
+	ok(int(t.pending_count()) == queued - second,
+		"the queue shrinks only by the chunks actually built",
+		"%d -> %d" % [queued, int(t.pending_count())])
+	ok(int(t.pending_count()) > 0, "and the remaining ring is still waiting", "%d" % int(t.pending_count()))

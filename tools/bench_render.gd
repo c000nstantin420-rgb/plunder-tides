@@ -23,7 +23,10 @@ var _out: String = ""
 
 
 func _initialize() -> void:
-	for a in OS.get_cmdline_user_args():
+	var args: Array = []
+	args.append_array(OS.get_cmdline_user_args())
+	args.append_array(OS.get_cmdline_args())
+	for a in args:
 		var s: String = String(a)
 		if s.begins_with("frames="):
 			_frames = int(s.substr(7))
@@ -167,6 +170,15 @@ func _run() -> void:
 	phys_sorted.sort()
 	say.call("TIME_PHYSICS     avg %.3f ms  p95 %.3f  max %.3f" % [
 		_avg(phys_mon), _pct(phys_sorted, 0.95), float(phys_sorted[phys_sorted.size() - 1])])
+	var over100: int = 0
+	var over150: int = 0
+	for t in times:
+		if float(t) > 100.0:
+			over100 += 1
+		if float(t) > 150.0:
+			over150 += 1
+	say.call("frames over 100 ms = %d of %d   over 150 ms = %d" % [
+		over100, times.size(), over150])
 
 	# ------------------------------------------------------------------ renders
 	await RenderingServer.frame_post_draw
@@ -314,6 +326,111 @@ func _run() -> void:
 		main.world.height(focus.x + 3.0, focus.y + 7.0))
 	say.call("world.height           = %.4f ms per sample" % ms_h)
 
+	# ------------------------------------------------------ sailing the cluster
+	# 200 m across the densest port cluster while the towns and the terrain ring
+	# stream in. The gate is the frame interval: no frame over 150 ms.
+	var cluster: Dictionary = {}
+	var cluster_n: int = -1
+	for p in main.ports:
+		var pp: Vector2 = (p as Dictionary)["pos"]
+		var near_n: int = 0
+		for q in main.ports:
+			if pp.distance_to((q as Dictionary)["pos"]) < 900.0:
+				near_n += 1
+		if near_n > cluster_n:
+			cluster_n = near_n
+			cluster = p
+	var sail_ms: Array = []
+	var sail_town_ms: Array = []
+	var sail_chunk_ms: Array = []
+	var sail_towns: int = 0
+	var sail_chunks: int = 0
+	var sail_start := Vector2.ZERO
+	var sail_dir := Vector2.RIGHT
+	if not cluster.is_empty():
+		var cpos: Vector2 = (cluster as Dictionary)["pos"]
+		var found := false
+		for k in 32:
+			var ang: float = TAU * float(k) / 32.0
+			var d := Vector2(cos(ang), sin(ang))
+			var a: Vector2 = cpos + d * 120.0
+			var b: Vector2 = cpos + d * 320.0
+			if main.world.height(a.x, a.y) < -0.5 and main.world.height(b.x, b.y) < -0.5:
+				sail_start = a
+				sail_dir = d
+				found = true
+				break
+		if not found:
+			# no clear 200 m water line from that port: sail along the current heading
+			sail_start = main.sim.ship.pos
+			sail_dir = Vector2(cos(float(main.sim.ship.heading)), sin(float(main.sim.ship.heading)))
+		# arrive as a fresh arrival: the towns of this cluster and the terrain ring
+		# around the start are cleared, so the traverse really pays the streaming
+		# cost instead of sailing through geometry built at boot.
+		for tid in main.towns.keys():
+			var tn = (main.towns as Dictionary)[tid]
+			if tn != null and is_instance_valid(tn):
+				tn.queue_free()
+		main.towns.clear()
+		for key in main.terrain._chunks.keys():
+			var ce: Dictionary = main.terrain._chunks[key]
+			var cn = (ce as Dictionary).get("node", null)
+			if cn != null and is_instance_valid(cn):
+				cn.queue_free()
+		main.terrain._chunks.clear()
+		main.terrain._pending.clear()
+		# cold chunks too: a warm mesh cache would place them instantly and hide
+		# the per-call heavy-chunk budget the probe is meant to measure
+		main.terrain._mesh_cache.clear()
+		main.terrain._cache_order.clear()
+		main.set_physics_process(false)
+		var has_budget: bool = main.get("town_builds") != null
+		for i in 10:
+			main.sim.ship.pos = sail_start + sail_dir * (20.0 * float(i))
+			var t_before: int = (main.towns as Dictionary).size()
+			var c_before: int = (main.terrain._chunks as Dictionary).size()
+			var t0: int = Time.get_ticks_usec()
+			var explicit_town: float = 0.0
+			var explicit_chunk: float = 0.0
+			if not has_budget:
+				# the pre-budget tree has no _process streaming: reproduce its
+				# per-frame work (whole cluster of towns, two chunks) in this frame
+				var e0: int = Time.get_ticks_usec()
+				main._sync_towns()
+				explicit_town = float(Time.get_ticks_usec() - e0) / 1000.0
+				var e1: int = Time.get_ticks_usec()
+				main.terrain.update(main.sim.ship.pos, 3)
+				explicit_chunk = float(Time.get_ticks_usec() - e1) / 1000.0
+			await process_frame
+			sail_ms.append(float(Time.get_ticks_usec() - t0) / 1000.0)
+			var t_after: int = (main.towns as Dictionary).size()
+			if t_after > t_before:
+				sail_towns += t_after - t_before
+				var tbm_v: Variant = main.get("town_build_ms")
+				sail_town_ms.append(float(tbm_v) if tbm_v != null else explicit_town)
+			var c_after: int = (main.terrain._chunks as Dictionary).size()
+			if c_after > c_before:
+				sail_chunks += c_after - c_before
+				var lbm_v: Variant = main.terrain.get("last_build_ms")
+				sail_chunk_ms.append(float(lbm_v) if lbm_v != null else explicit_chunk)
+		main.set_physics_process(true)
+	sail_ms.sort()
+	var sail_worst: float = float(sail_ms[sail_ms.size() - 1]) if not sail_ms.is_empty() else 0.0
+	var sail_p99: float = _pct(sail_ms, 0.99)
+	var sail_over100: int = 0
+	var sail_over150: int = 0
+	for v in sail_ms:
+		if float(v) > 100.0:
+			sail_over100 += 1
+		if float(v) > 150.0:
+			sail_over150 += 1
+	say.call("")
+	say.call("--- sailing 200 m across port cluster (%d ports within 900 m) ---" % maxi(cluster_n, 0))
+	say.call("frames=%d worst=%.3f ms p99=%.3f ms over100=%d over150=%d" % [
+		sail_ms.size(), sail_worst, sail_p99, sail_over100, sail_over150])
+	say.call("streaming: %d towns built (worst call %.2f ms), %d terrain chunks built (worst %.2f ms)" % [
+		sail_towns, _maxf(sail_town_ms), sail_chunks, _maxf(sail_chunk_ms)])
+
 	say.call("")
 	say.call("--- scene totals ---")
 	var nodes: int = 0
@@ -347,3 +464,10 @@ func _avg(a: Array) -> float:
 	for v in a:
 		t += float(v)
 	return t / float(maxi(a.size(), 1))
+
+
+func _maxf(a: Array) -> float:
+	var m: float = 0.0
+	for v in a:
+		m = maxf(m, float(v))
+	return m
