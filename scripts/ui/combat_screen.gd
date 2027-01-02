@@ -18,16 +18,16 @@ extends CanvasLayer
 ## (duel shots may carry a "delay" of 0..0.42 s, otherwise the screen staggers
 ## them itself), every miss raises a three-layer water column (white core,
 ## grey outer, foam ring), every hit bursts splinters, and chain shot punches
-## holes in the sails. Ships are built from a hull with wales, a wale stripe,
-## square gunports with lids, a bowsprit with a jib, a stern castle on tier >= 4
-## hulls, masts with yards and square sails (belly shading, reef bands),
-## shrouds, stays, a pennant and the enemy's colours. A 2.5 px rim light runs
-## along the sunward gunwale and the underside below the waterline is darker.
-## Damage reads: sail holes, deck fires that grow with sim.ship.fire, a heel
-## that grows as the hull fails, recoil roll toward the firing side, a sinking
-## animation at hull 0 and a struck flag with a white pennant on surrender.
-## Boarding draws three grapple lines, crew figures crossing the gap and a
-## clashing melee marker with a strength bar.
+## holes in the sails. The SHIP is drawn by scripts/ui/battle_ships.gd — its
+## per-class silhouette, palette and painter order (3-band shaded sails with a
+## 5-row belly curve, shrouds, ratlines, stays, braces, lifts, recessed gunports
+## with lids, three hull zones, a waterline shadow edge and a rail rim); the
+## screen draws the pennant over her main mast, the deck crew, the fire and the
+## holes on top. Damage reads: sail holes, deck fires that grow with
+## sim.ship.fire, a heel that grows as the hull fails, recoil roll toward the
+## firing side, a sinking animation at hull 0 and a struck flag with a white
+## pennant on surrender. Boarding draws three grapple lines, crew figures
+## crossing the gap and a clashing melee marker with a strength bar.
 ##
 ## WAVE 9 — craft. §1 lighting and volume: every hull is three vertical zones
 ## (sunlit upper strake +12 %, mid body, shadowed underside -22 % toward the
@@ -55,6 +55,16 @@ extends CanvasLayer
 ## "ghost", "pips", "range_marker", "smoke_columns" and "log_clear" so none of
 ## this needs a renderer to be checked.
 ##
+## WAVE 14 — the ship art moved out. hull_zone_spec / hull_zone_polys /
+## sail_spec / mast_spec / stroke_spec / craft_spec stay published (they are
+## the contract the suite reads), but the hull, rig, sails, gunports and
+## contours are painted by scripts/ui/battle_ships.gd through
+## BattleShips.silhouette() + BattleShips.draw(). `_bs_class_for()` picks the
+## class from the def's id, else from its tier; the silhouettes are cached by
+## class + drawn length + heading in `_bs_cache`. The screen still draws the
+## foam collar, reflection, shadow, pennant over the main mast, deck crew,
+## deck fire and chain-shot holes.
+##
 ## Public surface (frozen by the wave-7 contract, section A):
 ##   open(p_duel) / close() / is_open() / tick(dt) / state()
 ##   press(id) for tests and the web bridge.
@@ -63,6 +73,11 @@ extends CanvasLayer
 ## Child B's duel extension is read defensively: every new method is gated on
 ## has_method() and every new shot key on has(), so the screen still works
 ## with the wave-6 duel.
+
+## The ship art: scripts/ui/battle_ships.gd owns the silhouette, its palette
+## and its painter order. The screen owns the composition, the sea, the weather
+## and every effect on top.
+const BattleShips = preload("res://scripts/ui/battle_ships.gd")
 
 const C_BG := Color(0.06, 0.09, 0.12, 0.92)
 const C_GOLD := Color(0.85, 0.69, 0.29)
@@ -266,6 +281,9 @@ var _ghost_t: Dictionary = {"me": GHOST_DRAIN_S, "them": GHOST_DRAIN_S}
 var _last_hit_frac: Dictionary = {"me": -1.0, "them": -1.0}
 var _last_hull: Dictionary = {"me": -1.0, "them": -1.0}
 var _columns: Array = []                # fire smoke columns
+## battle_ships silhouettes, cached by class + drawn length + heading (they
+## only change when the canvas does).
+var _bs_cache: Dictionary = {}
 
 
 func _ready() -> void:
@@ -856,7 +874,8 @@ func _spawn_fx(shot: Dictionary) -> void:
 		var ggn: Dictionary = _ship_geom(target)
 		_holes.append({
 			"side": target,
-			"off": Vector2(_jit(gun, 5) * 0.42 * float(ggn["L"]), -float(ggn["B"]) * (1.0 + 0.45 * _jit(gun, 6))),
+			"off": Vector2(_jit(gun, 5) * 0.42 * float(ggn["L"]),
+				-float(ggn["L"]) * (0.45 + 0.22 * _jit(gun, 6))),
 			"t": 0.0,
 			"life": 45.0,
 			"size": 4.0 + 3.5 * absf(_jit(gun, 7))
@@ -2381,32 +2400,85 @@ func _draw_ship(c: Control, side: String, st: Dictionary) -> void:
 	var facing: int = 1 if side == "me" else -1
 	var tint: Color = C_HULL_ME if side == "me" else C_HULL_THEM
 	var alpha: float = float(xf["alpha"])
+	var sil: Dictionary = _bs_sil(side, g)
 	_draw_shadow(c, side, g, alpha)
-	_draw_reflection(c, side, g, tint, alpha)
+	_draw_reflection(c, side, g, tint, alpha, sil)
 	_haze = float(g["haze"])
 	c.draw_set_transform(ctr + _shake_off, float(xf["ang"]))
-	_draw_hull_local(c, g, facing, tint, alpha, side)
-	_draw_bowsprit_local(c, g, facing, alpha)
-	_draw_masts_local(c, g, facing, alpha, side, st)
-	_draw_deck_crew(c, g, facing, side, alpha)
-	_draw_fire_local(c, g, facing, alpha, side)
+	# The ship herself: scripts/ui/battle_ships.gd — the silhouette, its
+	# palette and its painter order. The screen keeps the layout, the water,
+	# the weather and every effect.
+	BattleShips.draw(c, sil, C_HAZE, float(g["haze"]), alpha)
+	_draw_deck_crew(c, g, facing, side, alpha, sil)
+	_draw_fire_local(c, g, facing, alpha, side, sil)
 	_draw_holes_local(c, g, facing, alpha, side)
+	_draw_colours_local(c, g, sil, side, st, alpha, facing)
 	c.draw_set_transform(_shake_off, 0.0, Vector2.ONE)
 	_haze = 0.0
 	# foam collar on our waterline; hers is 0.7x, the wake of a further ship
 	_draw_foam(c, side, g, alpha)
-	# wave 10 §4: the crisp 2 px dark waterline is stroked last, over the foam
-	# collar, so it stays a clean line at each hull's own waterline.
-	_haze = float(g["haze"])
-	c.draw_set_transform(ctr + _shake_off, float(xf["ang"]))
-	c.draw_polyline(waterline_path(float(g["L"]), float(g["B"]), facing),
-		_col(C_WATERLINE, alpha), WATERLINE_PX)
-	c.draw_set_transform(_shake_off, 0.0, Vector2.ONE)
-	_haze = 0.0
 	var label: String = String((_side(st, side)).get("name", side)).to_upper()
-	var label_y: float = ctr.y - b_px * 2.45
+	var label_y: float = ctr.y - float(g["L"]) * 1.04 - 12.0
 	c.draw_string(_font, Vector2(ctr.x - 120.0, label_y), label, HORIZONTAL_ALIGNMENT_CENTER, 240, 12,
 		Color(0.92, 0.90, 0.82, 0.85 * alpha))
+
+
+## The hull's own def for one side (empty when there is no duel).
+func _def_for(side: String) -> Dictionary:
+	if duel == null or not duel.has_method("def_for"):
+		return {}
+	var d = duel.def_for(side)
+	if d is Dictionary:
+		return d
+	return {}
+
+
+## battle_ships class for one side: the hull's own id when battle_ships knows
+## it, else the tier ladder (0 skiff .. 6 flagship) so a def without an id
+## still draws the right rig.
+func _bs_class_for(side: String) -> String:
+	var def: Dictionary = _def_for(side)
+	var id: String = String(def.get("id", "")).strip_edges().to_lower()
+	var ids: Array = BattleShips.class_ids()
+	if not id.is_empty() and ids.has(id):
+		return id
+	var ladder: Array = ["skiff", "sloop", "brig", "galleon", "frigate", "line", "flagship"]
+	var tier: int = clampi(int(def.get("tier", 0)), 0, ladder.size() - 1)
+	if id.is_empty():
+		return String(ladder[tier])
+	var canon: String = BattleShips.canon_class(id)
+	if ids.has(canon) and canon != "skiff":
+		return canon
+	return String(ladder[tier])
+
+
+## The battle_ships silhouette for one side, cached by class + drawn length +
+## heading: the geometry only changes when the canvas does.
+func _bs_sil(side: String, g: Dictionary) -> Dictionary:
+	var cls: String = _bs_class_for(side)
+	var l_px: float = maxf(float(g["L"]), 40.0)
+	var key: String = "%s|%.1f|%s" % [cls, l_px, side]
+	if _bs_cache.has(key):
+		return _bs_cache[key]
+	var s: Dictionary = BattleShips.silhouette(cls, l_px, side == "me", 7 if side == "me" else 11)
+	if _bs_cache.size() >= 8:
+		_bs_cache.erase(String((_bs_cache.keys() as Array)[0]))
+	_bs_cache[key] = s
+	return s
+
+
+## The pennant over the main mast: the ship art has no flag, the screen flies
+## its colours (gold for us, the black flag for her, white when struck).
+func _draw_colours_local(c: Control, g: Dictionary, sil: Dictionary, side: String,
+		st: Dictionary, a: float, facing: int) -> void:
+	var masts: Array = sil.get("masts", [])
+	if masts.is_empty():
+		return
+	var mi: int = clampi(masts.size() / 2, 0, masts.size() - 1)
+	var md: Dictionary = masts[mi]
+	var top: Vector2 = md["top"]
+	var h: float = float(md["height"])
+	_draw_colours(c, top + Vector2(0.0, -h * 0.055), side, _struck(side, st), a, facing)
 
 
 ## Flat shadow on the water under the hull: the depth cue is its length
@@ -2428,28 +2500,32 @@ func _draw_shadow(c: Control, side: String, g: Dictionary, a: float) -> void:
 
 
 ## Flipped hull under the waterline at 35 % alpha, blurred by three offset
-## copies. The mirror is done on the points (and the ring reversed) so the fill
-## keeps a valid winding; the flip is about the keel line, so it reads as a
-## smear on the sea rather than a double of the hull.
-func _draw_reflection(c: Control, side: String, g: Dictionary, tint: Color, a: float) -> void:
+## copies. The mirror is done on the silhouette's own hull polygon (its
+## above-water part) so the smear under the ship follows the shape she is
+## drawn with, not an older one.
+func _draw_reflection(c: Control, side: String, g: Dictionary, tint: Color, a: float,
+		sil: Dictionary = {}) -> void:
 	if a <= 0.01:
 		return
 	var wl: Vector2 = g["waterline"]
-	var l: float = float(g["L"])
 	var b: float = float(g["B"])
-	var facing: int = int(g["facing"])
 	var ang: float = float(g["ang"])
 	var water: Color = C_REFLECT.lerp(tint, 0.32).lerp(C_HAZE, float(g["haze"]))
 	var step_a: float = REFLECT_ALPHA / float(REFLECT_COPIES)
-	var hull: PackedVector2Array = hull_points(Vector2.ZERO, l, b, facing)
-	var origin := Vector2(wl.x, wl.y + b * 0.60)
+	var hull: PackedVector2Array = PackedVector2Array()
+	if sil.has("hull_outline"):
+		hull = sil["hull_outline"]
+	if hull.size() < 3:
+		return
+	var origin := Vector2(wl.x, wl.y)
 	for k in range(REFLECT_COPIES):
 		var dx: float = (float(k) - float(REFLECT_COPIES - 1) * 0.5) * b * 0.12
 		var pts := PackedVector2Array()
 		pts.resize(hull.size())
 		for i in range(hull.size()):
-			var lp: Vector2 = hull[hull.size() - 1 - i].rotated(ang)
-			pts[i] = origin + Vector2(lp.x + dx, -lp.y)
+			var lp: Vector2 = (hull[hull.size() - 1 - i] as Vector2).rotated(ang)
+			# only what stands above the waterline is mirrored below it
+			pts[i] = origin + Vector2(lp.x + dx, -minf(lp.y, 0.0))
 		c.draw_colored_polygon(pts, Color(water.r, water.g, water.b, step_a * a))
 
 
@@ -2488,249 +2564,6 @@ func _draw_foam(c: Control, side: String, g: Dictionary, a: float) -> void:
 		var w2: float = l * (0.09 + 0.07 * float(k2)) * s
 		c.draw_line(Vector2(stern - w2 * 0.15, yy), Vector2(stern - w2, yy + 1.6 * float(k2)),
 			Color(C_FOAM.r, C_FOAM.g, C_FOAM.b, 0.22 * a), maxf(1.0, 1.6 * s))
-
-
-## Hull, deck, wales, wale stripe, gunports and stern castle, in ship-local
-## space (origin on the waterline amidships, +x toward the enemy). Wave 9 §1:
-## the hull is filled with THREE vertical zones — sunlit upper strake (+12 %),
-## mid body, shadowed underside (-22 % toward the water) — cut at a fixed
-## fraction of the local depth, then washed with the warm bounce of its own
-## flames when it is burning.
-func _draw_hull_local(c: Control, g: Dictionary, facing: int, tint: Color, a: float,
-		side: String = "me") -> void:
-	var l_px: float = g["L"]
-	var b_px: float = g["B"]
-	var tier: int = int(g["tier"])
-	var hull: PackedVector2Array = hull_points(Vector2.ZERO, l_px, b_px, facing)
-	# the three light zones: the colour list the tests read from hull_zone_spec
-	var zs: Dictionary = hull_zone_spec(side)
-	var zones: Array = hull_zone_polys(l_px, b_px, facing)
-	var fills: Array = zs["colors"]
-	for k in range(HULL_ZONES):
-		var fill: Color = fills[k]
-		c.draw_colored_polygon(zones[k], Color(fill.r, fill.g, fill.b, a))
-	# wave 10 §3: plank seams follow the sheer curve, 5 of them, alpha 0.18,
-	# spaced so the gaps shrink toward the keel.
-	for pline in hull_plank_lines(l_px, b_px, facing):
-		c.draw_polyline(pline, _col(C_PLANK_SEAM, a * PLANK_SEAM_ALPHA), 1.0)
-	# rim light on the sunward gunwale: a 2.5 px lighter edge along the sheer
-	var rim := PackedVector2Array()
-	for i in range(11):
-		rim.append(hull[i])
-	c.draw_polyline(rim, _col(C_RIM.lerp(tint, 0.18), a * 0.92), RIM_PX)
-	# deck: a lighter strip under the sheer, with plank seams
-	var deck := PackedVector2Array()
-	var n: int = 8
-	for i in range(n + 1):
-		var t: float = float(i) / float(n)
-		deck.append(Vector2(lerpf(-0.44, 0.50, t) * l_px * float(facing), _sheer(t, b_px) + b_px * 0.02))
-	for i in range(n + 1):
-		var t2: float = 1.0 - float(i) / float(n)
-		deck.append(Vector2(lerpf(-0.44, 0.50, t2) * l_px * float(facing), _sheer(t2, b_px) + b_px * 0.115))
-	c.draw_colored_polygon(deck, _col(C_DECK, a))
-	for k in range(3):
-		var py: float = b_px * (0.045 + 0.022 * float(k))
-		c.draw_line(Vector2(-0.38 * l_px * float(facing), py), Vector2(0.44 * l_px * float(facing), py),
-			_col(C_DECK.darkened(0.22), a * 0.55), 1.0)
-	# waterline where the hull meets the sea is stroked in _draw_ship, after the
-	# foam collar, so the 2 px dark line stays crisp on top of the foam.
-	# wales: two thick strakes following the sheer, plus the gold wale stripe
-	for k2 in range(2):
-		var wy: float = b_px * (-0.01 + 0.075 * float(k2))
-		var line := PackedVector2Array()
-		for i2 in range(7):
-			var t4: float = float(i2) / 6.0
-			line.append(Vector2(lerpf(-0.41, 0.46, t4) * l_px * float(facing), wy + sin(PI * t4) * b_px * 0.02))
-		c.draw_polyline(line, _col(tint.lightened(0.22), a), maxf(2.0, b_px * 0.045))
-	var stripe := PackedVector2Array()
-	for i3 in range(7):
-		var t5: float = float(i3) / 6.0
-		stripe.append(Vector2(lerpf(-0.40, 0.45, t5) * l_px * float(facing), b_px * 0.055 + sin(PI * t5) * b_px * 0.02))
-	c.draw_polyline(stripe, _col(Color(0.58, 0.44, 0.18), a), maxf(2.0, b_px * 0.035))
-	# gunports: one row, two on tier >= 3 hulls, each with a 1 px lid line and
-	# a 2 px dark interior. On the firing side the lid line breaks for
-	# PORT_OPEN_S (wave 10 §3/§5): the port visibly opens before the flash.
-	var rows: int = 2 if tier >= 3 else 1
-	var ports: int = clampi(int(round(l_px / 38.0)), 4, 11)
-	var port: float = clampf(b_px * 0.11, 6.0, 9.0)
-	var lid_open: bool = port_window_open(side)
-	var lid_segs: Array = gunport_lid_segments(port, lid_open)
-	for row in range(rows):
-		var py2: float = b_px * (-0.055 + 0.085 * float(row))
-		for i4 in range(ports):
-			var t6: float = (float(i4) + 0.5) / float(ports)
-			var px2: float = lerpf(-0.36, 0.42, t6) * l_px * float(facing)
-			var prec := Rect2(px2 - port * 0.5, py2 - port * 0.5, port, port)
-			c.draw_rect(prec, _col(Color(0.06, 0.06, 0.06, 0.96), a))
-			# 2 px dark interior: an inner frame around the bore
-			c.draw_rect(prec.grow(-GUNPORT_INTERIOR_PX * 0.5), _col(C_STROKE_MAST, a), false, GUNPORT_INTERIOR_PX)
-			# 1 px gold lid line; broken in two pieces while the port is open
-			for seg in lid_segs:
-				var sd: Array = seg
-				c.draw_line(Vector2(px2 + (sd[0] as Vector2).x, py2 + (sd[0] as Vector2).y),
-					Vector2(px2 + (sd[1] as Vector2).x, py2 + (sd[1] as Vector2).y),
-					_col(C_GOLD.darkened(0.35), a * 0.8), GUNPORT_LID_PX)
-	# stern castle on tier >= 4: a raised quarterdeck block with lit windows
-	if tier >= 4:
-		var x0: float = -0.46 * l_px * float(facing)
-		var x1: float = -0.20 * l_px * float(facing)
-		var top: float = _sheer(0.02, b_px) - b_px * 0.34
-		var base: float = _sheer(0.14, b_px)
-		var castle := PackedVector2Array([
-			Vector2(x0, base), Vector2(x1, base),
-			Vector2(x1, top + b_px * 0.06), Vector2(lerpf(x0, x1, 0.5), top),
-			Vector2(x0, top + b_px * 0.10)
-		])
-		c.draw_colored_polygon(castle, _col(tint.lightened(0.10), a))
-		var cl := castle.duplicate()
-		cl.append(castle[0])
-		c.draw_polyline(cl, _col(tint.lightened(0.45), a), 1.5)
-		for w in range(4):
-			var wx: float = lerpf(x0, x1, 0.18 + 0.21 * float(w))
-			c.draw_rect(Rect2(wx - 3.0, top + b_px * 0.10, 6.0, 5.0), _col(Color(0.94, 0.78, 0.42, 0.85), a))
-	# rudder head at the stern
-	c.draw_colored_polygon(PackedVector2Array([
-		Vector2(-0.44 * l_px * float(facing), b_px * 0.02),
-		Vector2(-0.50 * l_px * float(facing), b_px * 0.10),
-		Vector2(-0.44 * l_px * float(facing), b_px * 0.22)
-	]), _col(tint.darkened(0.15), a))
-	# wave 9 §1: a burning ship lights itself — a warm bounce wash over the hull
-	if bool(zs["bounce_on"]):
-		var bl: Color = zs["bounce"]
-		c.draw_colored_polygon(hull, Color(bl.r, bl.g, bl.b, float(zs["bounce_alpha"]) * a))
-	# wave 10 §1: the hull contour is drawn LAST, so it reads over the deck, the
-	# wales and the gunports — 2.5 px of dark warm brown along the hull polygon.
-	c.draw_polyline(hull_stroke_path(g), _col(C_STROKE_HULL, a), STROKE_HULL_PX)
-
-
-## Bowsprit plus the jib that sets between it and the foremast.
-func _draw_bowsprit_local(c: Control, g: Dictionary, facing: int, a: float) -> void:
-	var l_px: float = g["L"]
-	var b_px: float = g["B"]
-	var masts: int = int(g["masts"])
-	var bow := Vector2(0.49 * l_px * float(facing), _sheer(0.92, b_px))
-	var tip := Vector2(0.63 * l_px * float(facing), _sheer(0.92, b_px) - b_px * 0.40)
-	c.draw_line(bow, tip, _col(C_MAST.darkened(0.10), a), maxf(2.0, b_px * 0.06))
-	var fore_t: float = 1.0 / (float(masts) + 1.0)
-	var fore_base := Vector2(lerpf(-0.30, 0.34, fore_t) * l_px * float(facing), _sheer(fore_t, b_px))
-	var fore_top := fore_base + Vector2(0, -b_px * 1.55)
-	var jib := PackedVector2Array([tip, fore_top, fore_base + Vector2(0.02 * l_px * float(facing), -b_px * 0.06)])
-	c.draw_colored_polygon(jib, _col(C_SAIL_SHADE, a * 0.9))
-	# wave 10 §1: the jib carries the same 1.5 px sail contour
-	c.draw_polyline(PackedVector2Array([tip, fore_top, fore_base, tip]), _col(C_STROKE_SAIL, a), STROKE_SAIL_PX)
-	c.draw_polyline(PackedVector2Array([tip, fore_top, fore_base]), _col(C_RIG, a), 1.0)
-
-
-func _draw_masts_local(c: Control, g: Dictionary, facing: int, a: float, side: String, st: Dictionary) -> void:
-	var l_px: float = g["L"]
-	var b_px: float = g["B"]
-	var masts: int = int(g["masts"])
-	var struck: bool = _struck(side, st)
-	var ms: Dictionary = mast_spec()
-	var tops: Array = []
-	for i in range(masts):
-		var t2: float = (float(i) + 1.0) / (float(masts) + 1.0)
-		var bx: float = lerpf(-0.30, 0.34, t2) * l_px * float(facing)
-		var by: float = _sheer(t2, b_px)
-		var mast_h: float = maxf(b_px * (1.35 + 0.45 * (1.0 - absf(t2 - 0.55) * 1.5)), b_px * 1.15)
-		var top := Vector2(bx, by - mast_h)
-		# wave 9 §1: 2 px dark mast with a 1 px light edge on the sunward side
-		c.draw_line(Vector2(bx, by + b_px * 0.06), top,
-			_col(C_MAST.darkened(0.25), a), float(ms["dark_px"]))
-		c.draw_line(Vector2(bx + float(facing) * float(ms["light_px"]), by + b_px * 0.06),
-			top + Vector2(float(facing) * float(ms["light_px"]), 0.0),
-			_col(C_MAST.lightened(0.28), a * 0.85), float(ms["light_px"]))
-		# wave 10 §1: a 1 px dark contour down the lee edge of the mast
-		c.draw_line(Vector2(bx - float(facing) * 1.5, by + b_px * 0.06),
-			top + Vector2(-float(facing) * 1.5, 0.0),
-			_col(C_STROKE_MAST, a), STROKE_MAST_PX)
-		c.draw_line(top + Vector2(0, mast_h * 0.06), top + Vector2(0, -mast_h * 0.20),
-			_col(C_MAST.darkened(0.25), a), 2.0)
-		# fighting top: a small ellipse, lit on its sunward rim
-		var top_pos := Vector2(bx, top.y + mast_h * 0.36)
-		var top_e: PackedVector2Array = _ellipse_points(top_pos, b_px * 0.085, b_px * 0.030, 14)
-		c.draw_colored_polygon(top_e, _col(C_MAST.lightened(0.14), a))
-		c.draw_polyline(top_e, _col(C_RIM.lerp(C_MAST, 0.35), a * 0.70), 1.0)
-		tops.append({"x": bx, "y": top.y, "base": by, "top": top_pos})
-		# shrouds to both rails
-		for s in range(-1, 2):
-			var anchor := Vector2(bx + float(s) * l_px * 0.062 * float(facing), by + b_px * 0.03)
-			c.draw_line(top + Vector2(0, mast_h * 0.10), anchor, _col(C_RIG, a * 0.55), 1.0)
-		# three square sails on yards: belly highlight, trailing shadow lobe,
-		# reef band at the foot, 1 px sunward edge. Below SAIL_LOW the cloth is
-		# gone: it scallops and loses the highlight.
-		var ss: Dictionary = sail_spec(side, C_SAIL)
-		var low: bool = bool(ss["scallop"])
-		var billow: float = float(ss["billow"])
-		for s2 in range(3):
-			var sy: float = by - mast_h * (0.30 + 0.235 * float(s2))
-			if sy < top.y + mast_h * 0.07:
-				continue
-			var yard_w: float = l_px * (0.32 - 0.055 * float(s2))
-			# yard: 2 px dark, 1 px light edge above it
-			c.draw_line(Vector2(bx - yard_w * 0.5, sy), Vector2(bx + yard_w * 0.5, sy),
-				_col(C_MAST.darkened(0.25), a), float(ms["dark_px"]))
-			c.draw_line(Vector2(bx - yard_w * 0.5, sy - float(ms["light_px"])),
-				Vector2(bx + yard_w * 0.5, sy - float(ms["light_px"])),
-				_col(C_MAST.lightened(0.28), a * 0.85), float(ms["light_px"]))
-			var sh: float = mast_h * 0.155
-			var sail_col: Color = C_SAIL if s2 < 2 else C_SAIL_SHADE
-			var sp: PackedVector2Array = sail_fill_points(Vector2(bx, sy + 1.5),
-				yard_w * 0.94, sh, facing, billow, low)
-			c.draw_colored_polygon(sp, _col(sail_col, a))
-			# wave 10 §2: four curved seams following the belly of the cloth at
-			# alpha 0.25 — the sail reads as woven cloth, not a filled shape.
-			for k in range(SAIL_SEAMS):
-				c.draw_polyline(sail_seam_points(Vector2(bx, sy + 1.5), yard_w * 0.94, sh,
-					facing, billow, low, k), _col(C_SAIL_SEAM, a * SAIL_SEAM_ALPHA), 1.0)
-			# the belly, 18 % lighter: an ellipse set toward the sunward side
-			var hc: Color = ss["highlight_color"]
-			if not low:
-				c.draw_colored_polygon(_ellipse_points(
-					Vector2(bx + yard_w * 0.10 * float(facing), sy + sh * (0.50 + 0.06 * billow)),
-					yard_w * 0.27 * (0.70 + 0.30 * billow), sh * 0.30 * (0.70 + 0.30 * billow), 16),
-					Color(hc.r, hc.g, hc.b, a * 0.85))
-			# trailing shadow lobe: the lee edge of the cloth turns away from the light
-			var lc: Color = ss["lobe_color"]
-			var lee: float = -float(facing)
-			c.draw_colored_polygon(PackedVector2Array([
-				Vector2(bx + lee * yard_w * 0.47, sy + sh * 0.06),
-				Vector2(bx + lee * yard_w * 0.44, sy + sh * 0.86),
-				Vector2(bx + lee * yard_w * 0.16, sy + sh * 0.92),
-				Vector2(bx + lee * yard_w * 0.10, sy + sh * 0.34)
-			]), Color(lc.r, lc.g, lc.b, a * 0.55))
-			# reef band at the foot
-			var rc: Color = ss["reef_color"]
-			c.draw_colored_polygon(PackedVector2Array([
-				Vector2(bx - yard_w * 0.45, sy + sh * 0.80),
-				Vector2(bx + yard_w * 0.45, sy + sh * 0.80),
-				Vector2(bx + yard_w * 0.45, sy + sh * 0.94),
-				Vector2(bx - yard_w * 0.45, sy + sh * 0.94)
-			]), Color(rc.r, rc.g, rc.b, a * 0.82))
-			# wave 10 §1: 1.5 px sail contour along the same polygon the cloth
-			# was filled with, and §2 the 1 px bolt-rope around foot and leech.
-			var spath: PackedVector2Array = sail_stroke_path(Vector2(bx, sy + 1.5),
-				yard_w * 0.94, sh, facing, billow, low)
-			c.draw_polyline(spath, _col(C_STROKE_SAIL, a), STROKE_SAIL_PX)
-			var rope: Dictionary = sail_bolt_rope(Vector2(bx, sy + 1.5), yard_w * 0.94, sh,
-				facing, billow, low)
-			c.draw_polyline(rope["foot"], _col(C_BOLT_ROPE, a), BOLT_ROPE_PX)
-			c.draw_polyline(rope["leech"], _col(C_BOLT_ROPE, a), BOLT_ROPE_PX)
-			# 1 px light edge down the sunward edge of the cloth
-			var ec: Color = ss["edge_color"]
-			c.draw_line(Vector2(bx + yard_w * 0.47, sy + 1.5),
-				Vector2(bx + yard_w * 0.43, sy + sh * (0.90 + 0.06 * billow)),
-				Color(ec.r, ec.g, ec.b, a * 0.90), float(ss["edge_px"]))
-		# the colours fly from the main mast
-		if i == clampi(masts / 2, 0, masts - 1):
-			_draw_colours(c, top + Vector2(0, -mast_h * 0.19), side, struck, a, facing)
-	# stays: masthead to masthead and to the bowsprit
-	for i2 in range(tops.size() - 1):
-		c.draw_line(Vector2(float(tops[i2]["x"]), float(tops[i2]["y"])),
-			Vector2(float(tops[i2 + 1]["x"]), float(tops[i2 + 1]["base"])), _col(C_RIG, a), 1.0)
-	if tops.size() > 0:
-		c.draw_line(Vector2(float(tops[0]["x"]), float(tops[0]["y"])),
-			Vector2(0.60 * l_px * float(facing), _sheer(0.92, b_px) - b_px * 0.38), _col(C_RIG, a), 1.0)
 
 
 ## Pennant for us, the black flag for them; both come down and a white pennant
@@ -2776,13 +2609,32 @@ func _draw_colours(c: Control, pos: Vector2, side: String, struck: bool, a: floa
 		c.draw_polyline(loop2, _col(Color(0.36, 0.27, 0.10), a), STROKE_MAST_PX)
 
 
-func _draw_deck_crew(c: Control, g: Dictionary, facing: int, side: String, a: float) -> void:
+## Deck height of the drawn silhouette at hull-local x, so the crew stands on
+## the deck battle_ships actually drew instead of an older sheer curve.
+func _deck_y_at(sil: Dictionary, x: float) -> float:
+	var d: PackedVector2Array = sil.get("deck", PackedVector2Array())
+	if d.size() < 2:
+		return -0.10 * float(sil.get("length_px", 200.0))
+	for i in range(d.size() - 1):
+		var a: Vector2 = d[i]
+		var b: Vector2 = d[i + 1]
+		if (x >= a.x and x <= b.x) or (x >= b.x and x <= a.x):
+			var span: float = b.x - a.x
+			if absf(span) < 0.0001:
+				return minf(a.y, b.y)
+			return lerpf(a.y, b.y, clampf((x - a.x) / span, 0.0, 1.0))
+	return minf(float(d[0].y), float(d[d.size() - 1].y))
+
+
+func _draw_deck_crew(c: Control, g: Dictionary, facing: int, side: String, a: float,
+		sil: Dictionary = {}) -> void:
 	var l_px: float = g["L"]
 	var b_px: float = g["B"]
 	for i in range(3):
 		var t: float = 0.26 + 0.22 * float(i)
 		var x: float = lerpf(-0.30, 0.36, t) * l_px * float(facing)
-		_draw_crew_figure(c, Vector2(x, _sheer(t, b_px) + b_px * 0.02), b_px * 0.26,
+		var y: float = _deck_y_at(sil, x) if not sil.is_empty() else _sheer(t, b_px)
+		_draw_crew_figure(c, Vector2(x, y + b_px * 0.02), b_px * 0.24,
 			float(i) * 1.9 + (0.0 if side == "me" else 2.3), side == "me", a)
 
 
@@ -2804,12 +2656,15 @@ func _draw_crew_figure(c: Control, base: Vector2, s: float, phase: float, mine: 
 	c.draw_rect(Rect2(p + Vector2(-s * 0.13, -s * 0.88), Vector2(s * 0.26, s * 0.06)), _col(hat, a))
 
 
-func _draw_fire_local(c: Control, g: Dictionary, facing: int, a: float, side: String) -> void:
+func _draw_fire_local(c: Control, g: Dictionary, facing: int, a: float, side: String,
+		sil: Dictionary = {}) -> void:
 	var lvl: float = _fire_level(side)
 	if lvl <= 0.01 or a <= 0.01:
 		return
 	var b_px: float = g["B"]
-	var base := Vector2(-0.10 * float(g["L"]) * float(facing), _sheer(0.35, b_px) + b_px * 0.02)
+	var fxl: float = -0.10 * float(g["L"]) * float(facing)
+	var fyb: float = _deck_y_at(sil, fxl) if not sil.is_empty() else _sheer(0.35, b_px)
+	var base := Vector2(fxl, fyb + b_px * 0.02)
 	for i in range(5):
 		var ph: float = _clock * 11.0 + float(i) * 1.7
 		var hgt: float = b_px * (0.35 + 0.55 * lvl) * (0.6 + 0.4 * absf(sin(ph)))

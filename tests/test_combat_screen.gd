@@ -1125,10 +1125,18 @@ func _run() -> void:
 	ok(w1el.size() == 12 and absf(w1el[0].x - 10.0) < 0.01, "T30 an ellipse is a real perimeter",
 		str(w1el.size()))
 	var w1src: String = FileAccess.get_file_as_string("res://scripts/ui/combat_screen.gd")
-	ok(w1src.contains("hull_zone_spec(side)") and w1src.contains("hull_zone_polys(l_px, b_px, facing)"),
-		"T31 the hull draw code builds the three zone fills")
-	ok(w1src.contains("sail_spec(side") and w1src.contains("_ellipse_points(")
-		and w1src.contains("MAST_LIGHT_PX"), "T32 and the sail / mast / fighting-top craft is drawn")
+	# wave 14: the hull is no longer painted by this file. The ship art moved
+	# to battle_ships.gd (silhouette + palette + draw order) and the old
+	# hand-rolled hull / mast painters are gone, so these two assertions pin
+	# the wiring instead of the deleted function names.
+	ok(w1src.contains("const BattleShips = preload(\"res://scripts/ui/battle_ships.gd\")")
+		and w1src.contains("BattleShips.draw(c, sil, C_HAZE") and w1src.contains("_bs_sil(side, g)"),
+		"T31 the ship is drawn by battle_ships.gd (silhouette + palette + draw order)")
+	ok(w1src.contains("BattleShips.silhouette(cls, l_px")
+		and w1src.contains("func _bs_class_for(side: String)")
+		and not w1src.contains("func _draw_hull_local")
+		and not w1src.contains("func _draw_masts_local"),
+		"T32 and the screen's own hull / sail / mast painters are gone")
 
 	# ============ T. wave 9 §2 — the smoke bank and the muzzle star =========
 	var w2b: Dictionary = build_duel(909)

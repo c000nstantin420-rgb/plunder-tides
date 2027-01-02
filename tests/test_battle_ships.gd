@@ -506,5 +506,210 @@ func _run() -> void:
 	ok(str(BS.palette()) == str(BS.state()["palette"]), "state publishes the same palette object values")
 	ok(BS.class_ids() == TEST_CLASSES, "class_ids() stays in table order after all builds")
 
+	# ================= wave 14: the art pass =================================
+	# Sails: three shading bands per sail (+12 % sun / mid / -25 % lee), a belly
+	# curve sampled in 5 rows, a diagonal twist that drops the leech, a reef
+	# band, a 1 px bolt-rope and cloth seams. Rigging: shrouds 2 px apart at the
+	# mast, ratline runs across every 3rd gap, a stay to every masthead, a brace
+	# and two lifts per yard: >= 60 lines at 200 px and >= 60 % of them >= 8 px.
+	# Gunports: 3 px recess, 1 px lid line, 1 px shadow row, neighbours 1 px
+	# apart in height. Hull: waterline shadow + rail rim. Scale: the galleon is
+	# >= 2.2x the skiff's height on screen.
+	var art_st: Dictionary = BS.state()
+	ok(int(art_st["sail_bands"]) == 3 and int(art_st["sail_rows"]) == 5,
+		"the cloth contract publishes 3 shading bands over 5 rows")
+	ok(absf(float(art_st["sail_sun_mul"]) - 1.12) < 0.001 and absf(float(art_st["sail_lee_mul"]) - 0.75) < 0.001,
+		"the shading multipliers are +12 % and -25 %")
+	var p_art: Dictionary = BS.palette()
+	var l_mid: float = lightness(p_art["sail"])
+	ok(absf(lightness(p_art["sail_sun"]) / l_mid - 1.12) < 0.01,
+		"the sun band is 12 % lighter than the mid cloth", "%.3f" % (lightness(p_art["sail_sun"]) / l_mid))
+	ok(absf(lightness(p_art["sail_lee"]) / l_mid - 0.75) < 0.01,
+		"the lee band is 25 % darker than the mid cloth", "%.3f" % (lightness(p_art["sail_lee"]) / l_mid))
+	for cid4 in TEST_CLASSES:
+		var sa: Dictionary = BS.silhouette(String(cid4), L, true, 7)
+		var sails_a: Array = sa["sails"]
+		var bands_ok: bool = true
+		var band_order_ok: bool = true
+		var bands_n: int = 0
+		var seam_ok: bool = true
+		var rope_ok: bool = true
+		var reef_ok: bool = true
+		var twist_ok: bool = true
+		var belly_ok: bool = true
+		for sl4 in sails_a:
+			var sail4: Dictionary = sl4
+			var bnds: Array = sail4.get("bands", [])
+			bands_n += bnds.size()
+			if bnds.size() != 3:
+				bands_ok = false
+				continue
+			var mx_lo: float = 1e20
+			var mx_hi: float = -1e20
+			for b4 in bnds:
+				var bd4: Dictionary = b4
+				if poly_area(bd4["points"]) <= 0.0:
+					bands_ok = false
+				mx_lo = minf(mx_lo, float(bd4["mean_x"]))
+				mx_hi = maxf(mx_hi, float(bd4["mean_x"]))
+				if String(bd4.get("key", "")) == "":
+					band_order_ok = false
+			if mx_hi - mx_lo < 1.0:
+				band_order_ok = false
+			if (sail4.get("seams", []) as Array).size() < 2:
+				seam_ok = false
+			var ropes4: Array = sail4.get("bolt_ropes", [])
+			if ropes4.size() < 3 or absf(float(sail4.get("bolt_rope_px", 0.0)) - 1.0) > 0.001:
+				rope_ok = false
+			for r4 in ropes4:
+				if (r4 as PackedVector2Array).size() < 2:
+					rope_ok = false
+			if poly_area(sail4.get("reef", PackedVector2Array())) <= 0.0:
+				reef_ok = false
+			if absf(float(sail4.get("twist", 0.0))) < 0.5:
+				twist_ok = false
+			if absf(float(sail4.get("sag", 0.0))) < 0.5:
+				belly_ok = false
+		ok(bands_ok, "%s every sail carries 3 shading bands of its own area" % cid4, str(bands_n))
+		ok(band_order_ok, "%s the three bands are separated across the cloth" % cid4)
+		ok(seam_ok, "%s every sail has its cloth seams" % cid4)
+		ok(rope_ok, "%s every sail carries 1 px bolt-ropes (foot + both leeches)" % cid4)
+		ok(reef_ok, "%s every sail carries a reef band" % cid4)
+		ok(twist_ok and belly_ok, "%s every sail bellies and twists" % cid4)
+
+	# a square sail really twists: the leech foot is lower than the luff foot
+	var sq: Dictionary = BS.silhouette("galleon", L, true, 7)
+	var sq_sail: Dictionary = (sq["sails"] as Array)[0]
+	var sq_pts: PackedVector2Array = sq_sail["points"]
+	var lo_x: float = 1e20
+	var hi_x: float = -1e20
+	var lo_y: float = -1e9
+	var hi_y: float = -1e9
+	for sp in sq_pts:
+		if sp.y > float(sq_sail["yard_y"]) + 1.0:
+			lo_x = minf(lo_x, sp.x)
+			hi_x = maxf(hi_x, sp.x)
+			if sp.x < lo_x + 0.5:
+				lo_y = maxf(lo_y, sp.y)
+			if sp.x > hi_x - 0.5:
+				hi_y = maxf(hi_y, sp.y)
+	ok(lo_y > hi_y + 1.0, "a square sail's leech foot hangs lower than its luff foot",
+		"leech %.1f vs luff %.1f" % [lo_y, hi_y])
+	# the cloth bulges off the chord: the mid-height row sits ahead of the yard
+	var bulge: float = 0.0
+	for sp2 in sq_pts:
+		if absf(sp2.y - (float(sq_sail["yard_y"]) + float(sq_sail["height"]) * 0.5)) < 0.25 * float(sq_sail["height"]):
+			bulge = maxf(bulge, sp2.x - float(sq_sail["top"].x))
+	ok(bulge > 0.5, "the belly curve pushes the cloth off the chord at mid height", "%.1f px" % bulge)
+
+	# gunports: 3 px recess, 1 px lid line, 1 px shadow row, +-1 px neighbours
+	for cid5 in ["galleon", "frigate", "skiff"]:
+		var gs: Dictionary = BS.silhouette(String(cid5), L, true, 7)
+		var gps5: Array = gs["gunports"]
+		var rec_ok: bool = true
+		var lid_ok: bool = true
+		var row_ok: bool = true
+		var alt_ok: bool = true
+		var gaps: Array = []
+		var last_h: float = -9.0
+		var last_x: float = -999.0
+		for gp5 in gps5:
+			var gd: Dictionary = gp5
+			if absf(float(gd.get("recess_depth", 0.0)) - 3.0) > 0.001:
+				rec_ok = false
+			if float(gd.get("recess_depth_px", 0.0)) < 1.0 or poly_area(gd.get("recess", PackedVector2Array())) <= 0.0:
+				rec_ok = false
+			var ll: PackedVector2Array = gd.get("lid_line", PackedVector2Array())
+			if ll.size() != 2:
+				lid_ok = false
+			elif absf(ll[0].y - float(gd["center"].y) + float(gd["size"].y) * 0.5) > 0.01:
+				lid_ok = false
+			var sr: PackedVector2Array = gd.get("shadow_row", PackedVector2Array())
+			if sr.size() != 4:
+				row_ok = false
+			else:
+				var sy0: float = minf(minf(sr[0].y, sr[1].y), minf(sr[2].y, sr[3].y))
+				var sy1: float = maxf(maxf(sr[0].y, sr[1].y), maxf(sr[2].y, sr[3].y))
+				if absf((sy1 - sy0) - 1.0) > 0.001:
+					row_ok = false
+			if last_h > 0.0 and absf(absf(float(gd["size"].y) - last_h) - 1.0) > 0.001:
+				alt_ok = false
+			last_h = float(gd["size"].y)
+			if last_x > -900.0:
+				gaps.append(float(gd["center"].x) - last_x)
+			last_x = float(gd["center"].x)
+		ok(rec_ok, "%s gunports are recessed 3 px" % cid5)
+		ok(lid_ok, "%s every gunport has a 1 px lid line on its upper edge" % cid5)
+		ok(row_ok, "%s every gunport has a 1 px interior shadow row" % cid5)
+		ok(alt_ok, "%s neighbouring gunports differ by 1 px in height" % cid5)
+		var spread: float = 0.0
+		for gi in range(1, gaps.size()):
+			spread = maxf(spread, absf(float(gaps[gi]) - float(gaps[gi - 1])))
+		ok(gaps.size() < 2 or spread > 0.01,
+			"%s gunport spacing is hand-built, not an even stamp" % cid5, "%.2f px" % spread)
+
+	# hull volume: waterline shadow edge + rail rim + three lightness zones
+	var hv: Dictionary = sq["details"]
+	var wls5: PackedVector2Array = hv.get("waterline_shadow", PackedVector2Array())
+	var wy0: float = 1e9
+	var wy1: float = -1e9
+	for p5 in wls5:
+		wy0 = minf(wy0, p5.y)
+		wy1 = maxf(wy1, p5.y)
+	ok(wls5.size() >= 20 and absf((wy1 - wy0) - 2.0) < 0.001,
+		"the hull carries a 2 px dark edge along the waterline", "%.2f px" % (wy1 - wy0))
+	ok((hv.get("rail_rim", PackedVector2Array()) as PackedVector2Array).size() == 15
+		and absf(float(hv.get("rail_rim_px", 0.0)) - 1.0) < 0.001,
+		"the hull carries a 1 px light rim along the rail")
+	var zl: Array = []
+	for zk in ["hull_upper", "hull_mid", "hull_under"]:
+		zl.append(lightness(p_art[zk]))
+	ok(float(zl[0]) > float(zl[1]) and float(zl[1]) > float(zl[2]),
+		"the hull has three falling lightness zones", "%.2f > %.2f > %.2f" % [float(zl[0]), float(zl[1]), float(zl[2])])
+
+	# rigging census at 200 px
+	var rig5: Array = sq["rigging"]
+	var rig_kinds: Dictionary = {}
+	var rig_long5: int = 0
+	var seg_ok: bool = true
+	for r5 in rig5:
+		var rd: Dictionary = r5
+		rig_kinds[String(rd["kind"])] = int(rig_kinds.get(String(rd["kind"]), 0)) + 1
+		if float(rd["width"]) != 1.0 or (rd["a"] as Vector2).distance_to(rd["b"]) < 0.0:
+			seg_ok = false
+		if float(rd["length"]) >= 8.0:
+			rig_long5 += 1
+	var rig_total5: int = int(sq["rigging_total"])
+	var rig_long_total5: int = int(sq["rigging_long_total"])
+	ok(seg_ok, "every rigging line is a 1 px two-point segment")
+	ok(rig_total5 >= 60, "a 200 px galleon draws at least 60 rigging line segments", str(rig_total5))
+	ok(rig_long_total5 * 100 >= rig_total5 * 60,
+		"at least 60 % of the rigging lines are 8 px or longer",
+		"%d of %d (%d %%)" % [rig_long_total5, rig_total5, rig_long_total5 * 100 / maxi(rig_total5, 1)])
+	ok(int(rig_kinds.get("stay", 0)) == int(BS.class_def("galleon")["masts"]),
+		"a stay runs from the bowsprit to every masthead", str(rig_kinds.get("stay", 0)))
+	ok(int(rig_kinds.get("brace", 0)) == (sq["yards"] as Array).size(),
+		"every yard carries its own lifted brace", str(rig_kinds.get("brace", 0)))
+	ok(int(rig_kinds.get("lift", 0)) == 2 * 9, "every square yard carries two lifts",
+		str(rig_kinds.get("lift", 0)))
+	ok(int(rig_kinds.get("ratline_run", 0)) >= 8,
+		"ratline runs cross every third run of the ladder", str(rig_kinds.get("ratline_run", 0)))
+	ok(absf(float(sq["shroud_top_spread_px"] if sq.has("shroud_top_spread_px") else art_st["shroud_top_spread_px"]) - 2.0) < 0.001,
+		"the shroud upper ends are 2 px apart at the mast")
+	var m0: Dictionary = (sq["masts"] as Array)[0]
+	ok(absf(float(m0.get("foot_spread_px", 0.0)) - 2.0) < 0.001, "the mast publishes its 2 px shroud spread")
+	var sh0: PackedVector2Array = (sq["shrouds"] as Array)[0]
+	var sh1: PackedVector2Array = (sq["shrouds"] as Array)[1]
+	ok(sh0.size() == 2 and sh1.size() == 2 and absf(absf(sh0[0].y - sh1[0].y) - 2.0) < 0.001,
+		"consecutive shrouds are 2 px apart where they meet the mast",
+		"%.2f px" % absf(sh0[0].y - sh1[0].y))
+
+	# scale gate: the galleon is >= 2.2x the skiff's height on screen
+	var sk6: Dictionary = BS.silhouette("skiff", 260.0, true, 7)
+	var ga6: Dictionary = BS.silhouette("galleon", 590.0, false, 11)
+	var ratio6: float = float(ga6["bbox"].size.y) / maxf(float(sk6["bbox"].size.y), 0.001)
+	ok(ratio6 >= 2.2, "the galleon silhouette is at least 2.2x the skiff's height",
+		"%.2f x (%.0f vs %.0f px)" % [ratio6, float(ga6["bbox"].size.y), float(sk6["bbox"].size.y)])
+
 	print("RESULT passes=%d fails=%d" % [passes, fails])
 	quit(0 if fails == 0 else 1)

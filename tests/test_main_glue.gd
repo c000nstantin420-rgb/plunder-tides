@@ -15,7 +15,8 @@ const Whaling = preload("res://scripts/combat/whaling.gd")
 const DT: float = 0.1
 const START_GOLD := 60.0
 const CREW_GOODS: Array = ["keel_oil", "baleen", "whale_bone", "whale_meat"]
-const TUT_TOTAL := {"gold": 120, "renown": 30, "rations": 6, "water": 4}
+const TUT_TOTAL := {"gold": 135, "renown": 40, "rations": 6, "water": 4}
+const TUT_STEPS := 10
 
 var passes: int = 0
 var fails: int = 0
@@ -610,7 +611,7 @@ func _check_tutorial_live_state() -> Dictionary:
 		"water": TYPE_FLOAT, "crew_living": TYPE_INT, "enemy_id": TYPE_STRING,
 		"enemy_dist_m": TYPE_FLOAT, "engaged": TYPE_BOOL, "shots_fired": TYPE_INT,
 		"boarding": TYPE_BOOL, "boarding_won": TYPE_BOOL, "prize_taken": TYPE_BOOL, "struck": TYPE_BOOL,
-		"dt": TYPE_FLOAT,
+		"dt": TYPE_FLOAT, "reload_s": TYPE_FLOAT, "break_off": TYPE_BOOL,
 	}
 	var miss: Array = []
 	for k in need.keys():
@@ -619,6 +620,37 @@ func _check_tutorial_live_state() -> Dictionary:
 		elif typeof(ctx[k]) != int(need[k]):
 			miss.append("%s is %d want %d" % [k, typeof(ctx[k]), int(need[k])])
 	return {"ctx": ctx, "miss": miss}
+
+
+## Fire the battle screen's own FIRE control until the duel puts a landed volley on its
+## log — the line _watch_duel counts. A volley that misses writes nothing, so the helper
+## reloads one duel step at a time (exactly what the screen does) and fires again.
+func _fire_the_guns(tries: int = 8) -> void:
+	var want: int = int(main._tut_duel_shots) + 1
+	for i in tries:
+		if main.duel == null or main.combat == null:
+			return
+		main.combat.press("fire")
+		main._combat_open(DT)              # the frame loop's own call: watches the duel
+		if int(main._tut_duel_shots) >= want:
+			return
+		for k in 45:                       # 4.5 s: the guns are loaded again by then
+			if main.duel == null:
+				return
+			main.duel.step(DT)
+
+
+## Run the BREAK OFF gun clock out the way the game does: one frame of _physics_process
+## at a time, which is where _reload_t is decremented. A hostile that opens a fight in
+## the meantime is settled with BREAK OFF so the clock keeps running.
+func _run_reload(max_steps: int = 240) -> void:
+	for i in max_steps:
+		if float(main._reload_t) <= 0.0:
+			return
+		if main.duel != null and main.combat != null:
+			main.combat.press("cease")
+			main._combat_open(DT)
+		main._physics_process(DT)
 
 
 func _check_tutorial() -> void:
@@ -646,6 +678,9 @@ func _check_tutorial() -> void:
 	main.sim.ship["hull"] = float(main.sim.ship.get("hull_max", 60.0))
 	main.sim.ship["water"] = 0.0
 	main.sim.ship["sunk"] = false
+	# the whale fight before this can leave the bilge full and the sinking flag set; a
+	# grapple is only offered while BOTH hulls are afloat (Duel._afloat), so clear it
+	main.sim.ship["sinking"] = false
 	main._captured = false
 	main.hud.set_dialog({})
 	for m in (main.sim.ship.crew as Array):
@@ -693,40 +728,129 @@ func _check_tutorial() -> void:
 			paid_log = true
 	ok(paid_log, "the reward is logged")
 	main.hud.joy_vec = Vector2.ZERO
-	# --- the whole mission, driven through the real glue
-	if foe != null:
-		main.sim.ship.pos = (foe as Dictionary).sim.ship.pos + Vector2(300.0, 0.0)
+	# --- the whole mission, ten steps, driven through the real glue
+	#
+	# Steps 1-5 close on the state the frames above set up. The ship is given a few
+	# seconds under canvas first (way on, so the wind step's 2.5 kn is real), then the
+	# chart and the crew screen are open, the helm is lashed and a course is plotted, so
+	# the poll walks them in order instead of being told they are done.
+	main.hud.joy_vec = Vector2(0.0, -1.0)
+	for i in 30:
+		main._physics_process(DT)
+	main.hud.joy_vec = Vector2.ZERO
 	main.chart.show_chart()
 	main.crew_screen.open(game.player.get("crew", []), main.sim.ship, main._crew_state())
 	game.player["course_on"] = true
+	game.player["point_of_sail"] = "beam_reach"
 	main.course.set_target(Vector2(main.ports[0]["pos"]))
 	main._shots_fired = 0
-	# One combat: the action opens from the ENGAGE rule (side view), never from a sea-side
-	# grapple resolved on the sailing map. `_engage` is the same call the HUD button makes.
-	main._engage()
-	ok(main.duel != null, "the action button opens the side-view fight",
-		"duel=%s" % str(main.duel))
-	ok(float(main._tutorial_ctx(DT)["enemy_dist_m"]) < 400.0,
-		"the tutorial foe is inside the 400 m engage range",
-		"%.0f m" % float(main._tutorial_ctx(DT)["enemy_dist_m"]))
-	# step 8 wants a DECIDED deck fight: a grapple in progress never passes it, so the
-	# glue drives the boarding to the result the module reads as `boarding_won`
-	ok(not bool(main._tutorial_ctx(DT)["boarding_won"]), "no deck fight is won yet")
-	main._tut_boarding_won = true
-	ok(bool(main._tutorial_ctx(DT)["boarding_won"]), "a won deck fight is published to the ctx")
-	for i in 10:
+	# a fresh lesson: the session latches start clean, so every step below is closed by
+	# the act this drive really performs, not by something an earlier probe left behind
+	main._tut_boarding_won = false
+	main._tut_prize = false
+	main._tut_break_off = false
+	for i in 8:
 		main._tutorial_step(1.0)
-		main._shots_fired += 1
-	ok(main._tut.done(), "the eight steps complete against live state",
+	ok(main._tut.index() == 5, "steps 1-5 close against live state (ENGAGE is next)",
 		"index=%d" % main._tut.index())
+	# --- step 6: a fight actually joined, inside 400 m. A duel merely being open is not
+	# the lesson — the module wants a fight that went somewhere — and the proof a stock
+	# hull can give is the rail locking: inside 25 m the same control reads GRAPPLE.
+	if foe != null:
+		main.sim.ship.pos = (foe as Dictionary).sim.ship.pos + Vector2(300.0, 0.0)
+	ok(main.engage_action() == "engage", "at 300 m the action button reads ENGAGE", main.engage_action())
+	ok(float(main._tutorial_ctx(DT)["enemy_dist_m"]) < 400.0,
+		"the lesson hull is inside the 400 m engage range",
+		"%.0f m" % float(main._tutorial_ctx(DT)["enemy_dist_m"]))
+	main.sim.ship.pos = (foe as Dictionary).sim.ship.pos + Vector2(20.0, 0.0)
+	ok(main.engage_action() == "grapple", "alongside inside 25 m the same control reads GRAPPLE",
+		main.engage_action())
+	main._engage()
+	ok(main.duel != null, "the action button opens the side-view fight", "duel=%s" % str(main.duel))
+	ok(main.duel != null and main.duel.grappled(), "and inside 25 m the two hulls are locked at once")
+	ok(not bool(main._tutorial_ctx(DT)["boarding_won"]), "no deck fight is won yet")
+	main._combat_open(DT)
+	main._tutorial_step(DT)
+	ok(main._tut.index() == 6, "the joined fight closes the ENGAGE lesson",
+		"index=%d" % main._tut.index())
+	# --- the BROADSIDE lesson wants a shot, and with the irons out only the engaged side
+	# bears (Duel._bears; the stock skiff carries one port gun). So this action is given
+	# up the way the game gives it up — BREAK OFF, 12 s of reload — and the next one is
+	# opened at 30 m, where the rail is free and the gun can bear.
+	main.combat.press("cease")
+	ok(String(main.duel.state().get("ended", "")) == "fled", "BREAK OFF ends the action as fled")
+	main._combat_open(DT)
+	ok(main.duel == null and not main.combat.is_open(), "the action and the screen are closed")
+	ok(float(main._tutorial_ctx(DT)["reload_s"]) > 0.0, "and the 12 s gun clock is running",
+		"%.1f s" % float(main._tutorial_ctx(DT)["reload_s"]))
+	ok(main._tut.index() == 6, "the shot has still to be fired (BROADSIDE is next)",
+		"index=%d" % main._tut.index())
+	_run_reload()
+	if foe != null:
+		main.sim.ship.pos = (foe as Dictionary).sim.ship.pos + Vector2(30.0, 0.0)
+	ok(main.engage_action() == "engage", "at 30 m the button reads ENGAGE again (the rail is free)",
+		main.engage_action())
+	main._engage()
+	ok(main.duel != null and not main.duel.grappled(), "the fight opens with the hulls free to fire")
+	var shots0: int = int(main._tutorial_ctx(DT)["shots_fired"])
+	_fire_the_guns()
+	var shots1: int = int(main._tutorial_ctx(DT)["shots_fired"])
+	ok(shots1 > shots0, "the FIRE press puts a volley on the record", "%d -> %d" % [shots0, shots1])
+	main._tutorial_step(DT)
+	ok(main._tut.index() == 7, "one volley closes the BROADSIDE lesson",
+		"index=%d" % main._tut.index())
+	# --- step 8: BREAK OFF, after the shots. The screen's own control ends the action and
+	# the frame that settles it separates the hulls 180..260 m and starts the 12 s gun
+	# clock; both the clock and the latch are what the live ctx publishes, so the lesson
+	# closes on the act itself instead of on where the two hulls happened to drift to.
+	main.combat.press("cease")
+	ok(String(main.duel.state().get("ended", "")) == "fled", "BREAK OFF ends the action as fled")
+	main._combat_open(DT)
+	ok(main.duel == null, "the duel is closed after BREAK OFF")
+	ok(not main.combat.is_open(), "and the battle screen is gone")
+	var ectx: Dictionary = main._tutorial_ctx(DT)
+	ok(bool(ectx.get("break_off", false)), "the live ctx carries the break_off latch")
+	ok(float(ectx.get("reload_s", 0.0)) > 11.0, "and the fresh 12 s BREAK OFF gun clock",
+		"%.1f s" % float(ectx.get("reload_s", 0.0)))
+	main._tutorial_step(DT)
+	ok(main._tut.index() == 8, "BREAK OFF closes the ESCAPE lesson",
+		"index=%d" % main._tut.index())
+	# --- step 9: the guns must bear again before a press may open a fight, so run the
+	# clock out on the game (the frame loop is where _reload_t runs down), then close
+	# under 25 m and lock the rail again
+	_run_reload()
+	ok(float(main._reload_t) <= 0.0, "the 12 s gun clock runs out", "%.2f s" % float(main._reload_t))
+	if foe != null:
+		main.sim.ship.pos = (foe as Dictionary).sim.ship.pos + Vector2(18.0, 0.0)
+	ok(main.engage_action() == "grapple", "back alongside the control reads GRAPPLE again",
+		main.engage_action())
+	main._engage()
+	ok(main.duel != null and main.duel.grappled(), "the second press locks the hulls again")
+	main._combat_open(DT)
+	main._tutorial_step(DT)
+	ok(main._tut.index() == 9, "a live lock inside 25 m closes the GRAPPLE lesson",
+		"index=%d" % main._tut.index())
+	ok(not bool(main._tutorial_ctx(DT)["boarding_won"]), "the deck fight is still undecided")
+	# --- step 10: the deck fight has to be DECIDED. Her two hands are cleared from the
+	# deck, so the melee is carried without a fight — the win _watch_duel latches exactly
+	# as the frame loop does. A grapple in progress alone never passes this step.
+	(foe.sim.ship as Dictionary)["crew"] = []
+	var carried: Dictionary = main.duel.boarding_round(DT)
+	main._watch_duel(main.duel.state())
+	ok(String(carried.get("winner", "")) == "me" or main._tut_boarding_won,
+		"the deck is carried", String(carried.get("winner", "")))
+	ok(bool(main._tutorial_ctx(DT)["boarding_won"]), "the won deck fight is published to the ctx")
+	main._tutorial_step(DT)
+	ok(main._tut.done() and main._tut.index() == TUT_STEPS,
+		"the ten steps complete against live state", "index=%d" % main._tut.index())
 	var totals: Dictionary = main._tut.reward_total()
 	var errs: Array = []
 	for k in TUT_TOTAL.keys():
 		if int(totals.get(k, 0)) != int(TUT_TOTAL[k]):
 			errs.append("%s=%d want %d" % [k, int(totals.get(k, 0)), int(TUT_TOTAL[k])])
 	ok_list(errs, "every step's reward was paid exactly once", str(totals))
-	ok((main._tut.rewards_claimed() as Array).size() == 8, "eight rewards are on the record",
-		"%d" % (main._tut.rewards_claimed() as Array).size())
+	ok((main._tut.rewards_claimed() as Array).size() == TUT_STEPS,
+		"ten rewards are on the record", "%d" % (main._tut.rewards_claimed() as Array).size())
 	var flags: Dictionary = main._player_flags()
 	ok(bool(flags.get("tutorial_done", false)), "completion is written to player.flags.tutorial_done")
 	ok(bool(main.hud_state().get("tutorial_done", false)), "hud_state publishes the completion")
@@ -738,14 +862,16 @@ func _check_tutorial() -> void:
 	ok(main._tut.index() == idx, "a finished mission is not polled")
 	ok(not main.tutorial_screen.is_open(), "and its card does not come back over the game")
 	main._tut_active = true
-	# --- replay from settings re-arms the mission
+	# --- replay from settings re-arms the mission, latches included
 	main.clear_onboarded()
 	ok(not bool(main._player_flags().get("tutorial_done", false)), "REPLAY TUTORIAL clears the flag")
 	ok(main._tut.index() == 0, "REPLAY TUTORIAL puts the mission back on step 1")
+	ok(not main._tut_break_off, "and clears the BREAK OFF latch with it")
 	main.chart.hide_chart()
 	main.crew_screen.close()
-	# the side-view action is still open from the step-6 drive: close it the way the
+	# the side-view action is still open from the step-10 drive: close it the way the
 	# game does, without paying the BREAK OFF separation for a test teardown
 	main.duel = null
 	if main.combat != null:
 		main.combat.close()
+

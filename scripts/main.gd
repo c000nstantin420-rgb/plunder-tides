@@ -219,6 +219,7 @@ var _tut_close_t: float = -1.0        # world_time to close the "complete" card 
 var _shots_fired: int = 0             # volleys of the action; the duel counts its own (SEA_GUNS=false means only a test or the duel moves it)
 var _tut_prize: bool = false          # a prize was actually taken this session
 var _tut_boarding_won: bool = false   # a boarding party took a deck this session
+var _tut_break_off: bool = false      # a BREAK OFF happened this session (the escape proof)
 var _tut_foe_spawned: bool = false
 var _tut_ack_i: int = -1              # step just earned, flashed on the card for TUT_ACK_S
 var _tut_ack_until: float = -1.0
@@ -1587,6 +1588,10 @@ func _break_off(e) -> void:
 					n.position = Vector3(cand.x, 0.0, cand.y)
 				break
 	_reload_t = BREAK_RELOAD_S
+	# The mission's ESCAPE lesson reads this latch when it polls the live state: a BREAK
+	# OFF happened this session, so the step can close on the act itself and not on where
+	# the two hulls happened to drift afterwards. clear_onboarded() puts it back to zero.
+	_tut_break_off = true
 	_add_log("Broke off — the guns need %d s before they bear again" % int(BREAK_RELOAD_S),
 		Color(0.82, 0.78, 0.6))
 
@@ -3007,6 +3012,7 @@ func clear_onboarded() -> void:
 	_tut_card_step = -1
 	_tut_prize = false
 	_tut_boarding_won = false
+	_tut_break_off = false
 	_tut_ack_i = -1
 	_tut_ack_until = -1.0
 	_tip = ""
@@ -3018,7 +3024,7 @@ func clear_onboarded() -> void:
 
 # ------------------------------------------------------------------ tutorial
 
-## The eight-step mission and the card that presents it. Nothing here holds a script of
+## The ten-step mission and the card that presents it. Nothing here holds a script of
 ## its own: every frame the live state is packed into the ctx the module asks for, and
 ## the module advances itself. Rewards are paid through Tutorial.apply_reward once per
 ## step; completion is written to player.flags.tutorial_done so it survives the save.
@@ -3226,6 +3232,11 @@ func _tutorial_ctx(delta: float) -> Dictionary:
 		"boarding_won": _tut_boarding_won,
 		"prize_taken": _tut_prize or bool(dstate.get("prize", false)),
 		"struck": bool(dstate.get("strikes", false)),
+		# The ESCAPE lesson's exact proofs, published so it does not have to guess from
+		# the 180..260 m separation: reload_s is main's BREAK OFF gun clock (only ever set
+		# by a BREAK OFF) and break_off is the latch _break_off() writes.
+		"reload_s": _reload_t,
+		"break_off": _tut_break_off,
 	}
 
 
