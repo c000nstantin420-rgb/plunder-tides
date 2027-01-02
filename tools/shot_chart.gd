@@ -120,7 +120,7 @@ class SoloWorld:
 	var islands: Array = []
 	var route_list: Array = []
 	var port_list: Array = []
-	var names: Array = ["Mond Kanal", "Blackwater", "The Narrows"]
+	var names: Array = ["Moon Channel", "Blackwater Reach", "The Narrows"]
 
 	func ports() -> Array:
 		return port_list
@@ -129,7 +129,7 @@ class SoloWorld:
 		return route_list
 
 	func region(_x: float, _y: float) -> Dictionary:
-		return {"name": "Mond Kanal", "danger": 0.4}
+		return {"name": "Moon Channel", "danger": 0.4}
 
 	func chunk_features(ci: int, cj: int) -> Dictionary:
 		var out: Array = []

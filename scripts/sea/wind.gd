@@ -23,7 +23,7 @@ extends RefCounted
 ## world_gen. Each cell gets a trade-wind base from the hash of its region string; adjacent
 ## cells are blended smoothly so there is no seam at a region border. Pass
 ## set_region_namer(Callable) — func(Vector2) -> String, or one returning WorldGen's region
-## Dictionary — to hash the real region name ("Mond Kanal") instead of the synthetic id.
+## Dictionary — to hash the real region name ("Moon Channel") instead of the synthetic id.
 
 const REGION_SIZE := 768.0
 const WIND_GRID := 900.0

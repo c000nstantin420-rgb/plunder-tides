@@ -11,6 +11,11 @@ extends RefCounted
 ## the 3x3 chunk neighbourhood, so height() agrees with what chunk_features() reports
 ## no matter in which order chunks were asked for.
 ##
+## All labels are English. Ports come from PORT_PREFIX x PORT_SUFFIX ("Hawkhaven", "Gullreach"),
+## sea regions from SEA_PREFIX x SEA_SUFFIX ("Blue Sound", "Gull Reach", "Cormorant Channel"):
+## two words, 3..22 characters, never a German word. The sea label budget is also a pixel
+## budget: SEA_NAME_MAX_PX is the text run the HUD region strip can show at 14 px type.
+##
 ## Names: a port (or a sea region) draws its candidate from the fixed word tables exactly as
 ## before, but the instance keeps a name registry. A candidate that is already taken is
 ## advanced to the next pair in a fixed rotation (prefix-major over PORT_PREFIX x PORT_SUFFIX),
@@ -50,12 +55,18 @@ const PIER_DEPTH := 7.5
 const APPROACH_DEPTH := -4.0
 const LAND_REACH := 400.0
 
+# English sea names in the same two-word compound style as the ports: a nautical modifier plus
+# a coastal feature ("Blue Sound", "Gull Reach", "Blackwater Narrows"). The old German table is
+# gone; the naming suite keeps its words on a published blacklist and scans 40 seeds for them.
 const SEA_PREFIX := [
-	"Stille", "Zornige", "Tote", "Klippen", "Dunkle", "Weite", "Sturmes", "Salz", "Graue",
-	"Rote", "Einsame", "Verlorene", "Nebel", "Mond", "Schwarze", "Weisse", "Flache",
-	"Wilde", "Kalte", "Heisse", "Vergessene", "Geister", "Blaue", "Grune", "Toten"
+	"Blue", "Grey", "Red", "Black", "White", "Moon", "Star", "Gull", "Cormorant", "Whale",
+	"Shark", "Coral", "Storm", "Gale", "Salt", "Brine", "Mist", "Wild", "Cold", "Dead",
+	"Lost", "Hidden", "Broken", "Sunken", "Blackwater"
 ]
-const SEA_SUFFIX := ["See", "Meer", "Bucht", "Tiefe", "Golf", "Kanal", "Strasse", "Haff", "Sund"]
+const SEA_SUFFIX := [
+	"Channel", "Sound", "Reach", "Strait", "Bay", "Deep", "Bight", "Passage", "Narrows",
+	"Roads", "Grounds", "Waters", "Shoals", "Approaches", "Firth", "Branches"
+]
 
 const PORT_PREFIX := [
 	"Kiel", "Salt", "Black", "Storm", "Gull", "Cormorant", "Widow", "Broken", "Red", "Ashen",
@@ -74,6 +85,18 @@ const PORT_SUFFIX := [
 const PORT_NAME_MIN_LEN := 3
 const PORT_NAME_MAX_LEN := 18
 const NAME_SUFFIX_CHARS := "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+
+# Sea-label budget. A region name is drawn upper-case on the HUD region strip: the strip is
+# 340 px wide, the text starts 10 px in (160 px left of centre) and the danger dot sits 150 px
+# right of centre, so 305 px is the longest run that cannot reach the dot. DejaVuSans at 14 px
+# sets the longest pair in the table well inside that; the naming suite measures every label in
+# the real font and enforces it. Labels are 2..3 words and 3..22 characters.
+const SEA_NAME_MIN_LEN := 3
+const SEA_NAME_MAX_LEN := 22
+const SEA_NAME_MIN_WORDS := 2
+const SEA_NAME_MAX_WORDS := 3
+const SEA_NAME_MAX_PX := 305.0
+const SEA_NAME_FONT_PX := 14
 
 const DESC_HAVEN := [
 	"Lawless wharf behind a reef; the pirate flag flies and nobody asks for papers.",
@@ -227,9 +250,9 @@ func _claim_name(registry: Dictionary, base_idx: int, prefixes: Array, suffixes:
 		if step > 0:
 			_record_conflict(kind, owner, _combo_name(prefixes, suffixes, sep, base_idx), nm, step)
 		return nm
-	# Every pair is taken (all 800 port pairs, 225 region pairs): append a suffix from the fixed
-	# alphabet. One character for the first 32, then two, so even a 16-character pair stays
-	# inside the 18-character label budget.
+	# Every pair is taken (all 800 port pairs, all 400 region pairs): append a suffix from the
+	# fixed alphabet. One character for the first 32, then two, so even a 21-character sea pair
+	# stays inside the 22-character label budget.
 	var base: String = _combo_name(prefixes, suffixes, sep, base_idx)
 	var alpha := NAME_SUFFIX_CHARS
 	var n := alpha.length()
