@@ -62,10 +62,11 @@ var modal_open: bool = false          # true while the dock sheet owns the scree
 ## the same numbers the drawing used instead of re-deriving them.
 var panels: Dictionary = {}
 var _panel_sz: Vector2 = Vector2.ZERO
-## live state flags for the three conditional controls
+## live state flags for the conditional controls
 var _dock_ready: bool = false
 var _dig_ready: bool = false
 var _harpoon_ready: bool = false
+var _cut_ready: bool = false          # a line is fast: CUT [X] / CUT ONE [V] are offered
 ## hud_state() for this frame: _process reads it once, _draw_hud reuses it.
 var _state_cache: Dictionary = {}
 var _hud_visible_before_modal: bool = true
@@ -74,6 +75,16 @@ var _hud_visible_before_modal: bool = true
 const HUD_MARGIN := 16.0
 ## Every interactive control is at least this tall.
 const TOUCH_MIN := 56.0
+## Horizontal chrome a Button adds around its text (8 px margin per side plus the 2 px
+## border). Measured on a real button: an 85 px "AUTO-HELM" at 14 px gave a 102 px minimum
+## size, so a label needs `text width + BTN_CHROME_W` px of rect or it clips.
+const BTN_CHROME_W := 17.0
+## The helm toggle's labels. "AUTO-HELM" measured 85 px at 14 px (102 px with chrome) and
+## the tiny layout's helm cell is 61 px wide, which is the "AUTO-HEL" the playtest saw on
+## screen. The short pair fits every layout (40 px + 17 = 57 <= 61) and the AUTO state is
+## carried by the gold font colour and the wind rose's "AUTO nnn" readout.
+const HELM_LABEL_OFF := "HELM"
+const HELM_LABEL_ON := "AUTO"
 ## The HUD top bar: chrome, not a panel. Nothing else may draw in this band.
 const TOPBAR_H := 54.0
 
@@ -125,6 +136,17 @@ func _process(_delta: float) -> void:
 	_dock_ready = String(st.get("prompt", "")) != ""
 	_dig_ready = bool(st.get("dig_ready", false))
 	_harpoon_ready = main != null and main.has_method("whale_hint") and String(main.whale_hint()) != ""
+	# The axe: both cut controls appear only while a line is fast, read from the model's
+	# own predicate (main.whale_cut_ready(), or whale_state()["cut_ready"] as a fallback)
+	# so the HUD never offers a cut the model would refuse.
+	_cut_ready = false
+	if main != null:
+		if main.has_method("whale_cut_ready"):
+			_cut_ready = bool(main.call("whale_cut_ready"))
+		elif main.has_method("whale_state"):
+			var ws: Variant = main.call("whale_state")
+			if ws is Dictionary:
+				_cut_ready = bool((ws as Dictionary).get("cut_ready", false))
 	# The action control says what a press WILL do — BOARD when she is out of range,
 	# ENGAGE inside 400 m, GRAPPLE alongside. The label comes from the same function the
 	# press uses (main.engage_label), so a test can hold the HUD to the game's own rule
@@ -297,6 +319,10 @@ func layout_for(sz: Vector2) -> Dictionary:
 		# the iron: a transient control, parked left of the action column and clear of the
 		# helm plate and the DOCK line
 		c["harpoon"] = Rect2(sz.x - 360.0, sz.y - 448.0, 120.0, 56.0)
+		# the axe: two more transient controls in the same bottom-anchored band, so the
+		# helm plate (sz.y-604..sz.y-478) never moves into them on a tall canvas
+		c["cut"] = Rect2(sz.x - 488.0, sz.y - 448.0, 120.0, 56.0)
+		c["cut_one"] = Rect2(sz.x - 616.0, sz.y - 448.0, 120.0, 56.0)
 	elif mode == "compact":
 		# portrait phone / small window: everything on the left rail, one right column
 		var tw: float = sz.x - 2.0 * m - 140.0
@@ -313,6 +339,8 @@ func layout_for(sz: Vector2) -> Dictionary:
 		c["help"] = Rect2(16.0, 92.0, 56.0, 56.0)
 		c["settings"] = Rect2(80.0, 92.0, 56.0, 56.0)
 		c["harpoon"] = Rect2(m + 180.0, 390.0, 132.0, 56.0)
+		c["cut"] = Rect2(m + 320.0, 396.0, 132.0, 56.0)
+		c["cut_one"] = Rect2(m + 460.0, 396.0, 132.0, 56.0)
 		var cw: float = (sz.x - 2.0 * m - 32.0) / 3.0
 		var helm_ids: Array = ["course_left5", "course_left1", "course_right1",
 			"course_right5", "auto", "set_course"]
@@ -343,7 +371,13 @@ func layout_for(sz: Vector2) -> Dictionary:
 		var bwid: float = (row_w - 9.0 * 6.0) / 10.0
 		for i in ids.size():
 			c[ids[i]] = Rect2(m + float(i) * (bwid + 6.0), 92.0, bwid, 56.0)
+		# The helm toggle had no cell in this 10-across row, so it was never placed in the
+		# tiny layout at all (it sat at the origin under the top bar). It gets the free
+		# pocket right of the iron row, 76 px wide: the HELM/AUTO label needs 57 px.
+		c["helm"] = Rect2(sz.x - m - 76.0, 156.0, 76.0, 56.0)
 		c["harpoon"] = Rect2(m + 172.0, 156.0, 132.0, 56.0)
+		c["cut"] = Rect2(m + 312.0, 156.0, 132.0, 56.0)
+		c["cut_one"] = Rect2(m + 452.0, 156.0, 132.0, 56.0)
 		var x0b: float = sz.x - m - 200.0
 		var ybb: float = sz.y - m
 		c["board"] = Rect2(x0b, ybb - 98.0, 200.0, 98.0)
@@ -425,6 +459,8 @@ func _sync_visibility() -> void:
 					vis = _dig_ready
 				"harpoon":
 					vis = _harpoon_ready
+				"cut", "cut_one":
+					vis = _cut_ready
 		b.visible = vis
 
 func _minimap_ship(c: CanvasItem, p: Vector2, hdg: float, col: Color, r: float, length: float) -> void:
@@ -461,7 +497,7 @@ func _make_buttons() -> void:
 	var b_chart := _mk_btn("CHART")
 	var b_dig := _mk_btn("DIG [F]")
 	b_dig.add_theme_font_size_override("font_size", 14)
-	var b_helm := _mk_btn("AUTO-HELM")
+	var b_helm := _mk_btn(HELM_LABEL_OFF)
 	b_helm.add_theme_font_size_override("font_size", 14)
 	# --- helm strip (wave 6): four 56 px course nudges plus AUTO and SET, in the wind panel
 	# that sits above CREW. Two rows of 56 px targets; nothing here is smaller than 56 px.
@@ -541,6 +577,23 @@ func _make_buttons() -> void:
 	b_harpoon.pressed.connect(func():
 		if main != null and main.has_method("_whale_harpoon"):
 			main.call("_whale_harpoon"))
+	# The axe, playtest 2: both cut verbs were keyboard-only (there is no X or V on a
+	# tablet). They appear only while a line is fast — the same predicate main gates
+	# _whale_cut() with — and call it with the same argument the key would pass.
+	var b_cut := _mk_btn("CUT [X]", true)
+	b_cut.name = "CutBtn"
+	b_cut.visible = false
+	b_cut.add_theme_font_size_override("font_size", 14)
+	b_cut.pressed.connect(func():
+		if main != null and main.has_method("_whale_cut"):
+			main.call("_whale_cut", false))
+	var b_cut_one := _mk_btn("CUT ONE [V]", true)
+	b_cut_one.name = "CutOneBtn"
+	b_cut_one.visible = false
+	b_cut_one.add_theme_font_size_override("font_size", 14)
+	b_cut_one.pressed.connect(func():
+		if main != null and main.has_method("_whale_cut"):
+			main.call("_whale_cut", true))
 	b_board.button_down.connect(func(): fire_flags["board"] = true)
 	b_board.button_up.connect(func(): fire_flags["board"] = false)
 	b_pump.button_down.connect(func(): fire_flags["pump"] = true)
@@ -563,7 +616,7 @@ func _make_buttons() -> void:
 	_touch_btns = {"board": b_board, "pump": b_pump,
 		"dock": b_dock, "crew": b_crew, "chart": b_chart, "dig": b_dig, "helm": b_helm,
 		"zoom_in": b_zoom_in, "zoom_out": b_zoom_out, "help": b_help,
-		"settings": b_settings, "harpoon": b_harpoon,
+		"settings": b_settings, "harpoon": b_harpoon, "cut": b_cut, "cut_one": b_cut_one,
 		"course_left5": b_cl5, "course_left1": b_cl1, "course_right1": b_cr1,
 		"course_right5": b_cr5, "auto": b_auto, "set_course": b_set}
 
@@ -599,6 +652,13 @@ func onboarding_state() -> Dictionary:
 	if onboarding == null or not is_instance_valid(onboarding):
 		return {}
 	return onboarding.state()
+
+## The label the helm toggle shows: HELM while the player steers, AUTO while the helm
+## holds a course. Published so the layout suite measures the same string the button draws;
+## "AUTO-HELM" needed 102 px of rect (85 px of text + 17 of chrome) and clipped to
+## "AUTO-HEL" in the 76 px wide cell (61 px in tiny) — see constants at the top of the file.
+func helm_label(on: bool) -> String:
+	return HELM_LABEL_ON if on else HELM_LABEL_OFF
 
 ## Touch rectangle of every live HUD control in viewport (canvas) coordinates, plus the
 ## joystick and any dialog option buttons, for the web test bridge. Buttons that are
@@ -692,12 +752,12 @@ func _draw_hud() -> void:
 		c.draw_string(_font, Vector2(kx + 36, 40), String(st.get("point", "running")).to_upper().replace("_", " "), HORIZONTAL_ALIGNMENT_LEFT, -1, 10, C_MUTED)
 		var helm_txt: String = ("AUTO " if bool(st.get("course_on", false)) else "MAN  ") + String(st.get("course", ""))
 		c.draw_string(_font, Vector2(kx + 128, 40), helm_txt, HORIZONTAL_ALIGNMENT_LEFT, -1, 9, C_MUTED)
-	# the helm button says what it does: MANUAL is the player steering, AUTO holds the
-	# current course. "HELM" alone read as a mystery button in playtesting.
+	# the helm button says what it does: HELM is the player steering, AUTO holds the
+	# course. The short pair is what fits the 76 px cell — the old "AUTO-HELM" clipped.
 	var hb = _touch_btns.get("helm")
 	if hb != null and is_instance_valid(hb):
 		var on: bool = bool(st.get("course_on", false))
-		hb.text = ("AUTO %s" % String(st.get("course", ""))) if on else "AUTO-HELM"
+		hb.text = helm_label(on)
 		hb.add_theme_color_override("font_color", C_GOLD if on else C_TEXT)
 	# the panel's own AUTO button shows the state it is in; "AUTO" alone would not say
 	# whether the helm is already lashed.

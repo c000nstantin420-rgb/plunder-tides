@@ -56,6 +56,8 @@ class StubMain extends Node:
 	var gold: float = 100.0
 	var bought: Array = []
 	var docked: int = 0
+	var cut_ready: bool = false
+	var cut_calls: Array = []
 	func hud_state() -> Dictionary:
 		return {
 			"gold": int(gold), "renown": 5, "title": "Deckhand", "crew": 12, "crew_max": 20,
@@ -76,6 +78,10 @@ class StubMain extends Node:
 		return "BOARD"
 	func whale_hint() -> String:
 		return ""
+	func whale_cut_ready() -> bool:
+		return cut_ready
+	func _whale_cut(one: bool) -> void:
+		cut_calls.append(one)
 	func on_dock_pressed() -> void:
 		docked += 1
 		var opts: Array = []
@@ -206,6 +212,24 @@ func _check_layout(sz: Vector2, hud) -> void:
 			outside_plate.append(String(k))
 	ok(outside_plate.is_empty(), "%dx%d the helm strip sits inside the helm plate" % [int(sz.x), int(sz.y)],
 		str(outside_plate))
+	# --- the axe: both cut controls exist and are finger-sized in every layout
+	for cid in ["cut", "cut_one"]:
+		ok(controls.has(cid), "%dx%d publishes control '%s'" % [int(sz.x), int(sz.y), String(cid)])
+		if controls.has(cid):
+			var cr: Rect2 = controls[cid]
+			ok(cr.size.x >= MIN_TOUCH - 0.01 and cr.size.y >= MIN_TOUCH - 0.01,
+				"%dx%d '%s' is at least %d px" % [int(sz.x), int(sz.y), String(cid), int(MIN_TOUCH)],
+				"%.0fx%.0f  %s" % [cr.size.x, cr.size.y, str(cr)])
+	# --- the helm label must fit the cell it is drawn in, chrome included. "AUTO-HELM"
+	#     needed 102 px and clipped to "AUTO-HEL" in the 76 px tablet cell.
+	var helm_r: Rect2 = controls.get("helm", Rect2())
+	var hfont: Font = hud._font if hud._font != null else ThemeDB.fallback_font
+	for st_on in [false, true]:
+		var hlab: String = String(hud.helm_label(bool(st_on)))
+		var hw: float = hfont.get_string_size(hlab, HORIZONTAL_ALIGNMENT_LEFT, -1, 14).x
+		ok(helm_r.size.x >= 1.0 and hw + HUD.BTN_CHROME_W <= helm_r.size.x + 0.01,
+			"%dx%d helm label '%s' fits its cell" % [int(sz.x), int(sz.y), hlab],
+			"text %.1f + chrome %.0f = %.1f <= cell %.1f" % [hw, HUD.BTN_CHROME_W, hw + HUD.BTN_CHROME_W, helm_r.size.x])
 	# --- controls that are not part of the helm strip must not sit on any panel plate
 	var on_plate: Array = []
 	for k in ckeys:
@@ -570,7 +594,74 @@ func _run() -> void:
 	chart.hide_chart()
 	await process_frame
 	ok(hud.visible, "closing the chart after the sheet restores the HUD")
-	# ---------------------------------------------------------------- 6. report
+
+	# ---------------------------------------------------------------- 6. the axe (playtest 2)
+	# The two cut verbs were keyboard-only. Both controls must exist, stay off the screen
+	# until a line is fast, publish 56 px rects that collide with nothing, and call
+	# main._whale_cut with the verb their label names.
+	var cut_btn = hud._touch_btns.get("cut")
+	var cut1_btn = hud._touch_btns.get("cut_one")
+	ok(cut_btn is Button and cut1_btn is Button, "the HUD carries a CUT and a CUT ONE control",
+		"%s / %s" % [str(cut_btn), str(cut1_btn)])
+	ok(cut_btn is Button and String((cut_btn as Button).text) == "CUT [X]",
+		"the cut control reads CUT [X]", String((cut_btn as Button).text) if cut_btn is Button else "missing")
+	ok(cut1_btn is Button and String((cut1_btn as Button).text) == "CUT ONE [V]",
+		"the cut-one control reads CUT ONE [V]", String((cut1_btn as Button).text) if cut1_btn is Button else "missing")
+	# nothing fast: not published, not drawn, even with a harbour in reach
+	stub.cut_ready = false
+	await process_frame
+	await process_frame
+	var r_off: Dictionary = hud.touch_rects()
+	ok(not r_off.has("cut") and not r_off.has("cut_one"),
+		"no CUT control is published while nothing is fast", str(r_off.keys()))
+	ok(cut_btn is Button and cut1_btn is Button and not (cut_btn as Button).visible and not (cut1_btn as Button).visible,
+		"both cut controls are hidden while nothing is fast",
+		"cut=%s cut_one=%s" % [str((cut_btn as Button).visible), str((cut1_btn as Button).visible)])
+	# a line is fast: both appear, 56 px, and clear of every other published target
+	stub.cut_ready = true
+	await process_frame
+	await process_frame
+	var r_on: Dictionary = hud.touch_rects()
+	ok(r_on.has("cut") and r_on.has("cut_one"), "a fast line publishes both cut controls", str(r_on.keys()))
+	for cid in ["cut", "cut_one"]:
+		if not r_on.has(cid):
+			continue
+		var pr: Array = r_on[cid]
+		ok(float(pr[2]) >= MIN_TOUCH - 0.01 and float(pr[3]) >= MIN_TOUCH - 0.01,
+			"published '%s' rect is at least %d px" % [String(cid), int(MIN_TOUCH)],
+			"%dx%d at %.0f,%.0f" % [int(pr[2]), int(pr[3]), float(pr[0]), float(pr[1])])
+		var box: Rect2 = _r(pr)
+		var hits: Array = []
+		for other in r_on:
+			if String(other) == String(cid):
+				continue
+			if _overlap(box, _r(r_on[other])) > 0.001:
+				hits.append(String(other))
+		ok(hits.is_empty(), "published '%s' overlaps no other touch target" % String(cid), str(hits))
+		ok(_inside(box, live_sz, MARGIN), "published '%s' is inside the screen" % String(cid), _margins(box, live_sz))
+	# the drawn helm label is the published one (the clipped "AUTO-HELM" is gone)
+	var helm_btn = hud._touch_btns.get("helm")
+	ok(helm_btn is Button and String((helm_btn as Button).text) == String(hud.helm_label(false)),
+		"the helm control draws the published label",
+		String((helm_btn as Button).text) if helm_btn is Button else "missing")
+	# press through the real GUI path: each button reaches the verb its label names
+	var c0: int = stub.cut_calls.size()
+	await _click(hud, (cut_btn as Button).get_global_rect().get_center())
+	ok(stub.cut_calls.size() == c0 + 1 and bool(stub.cut_calls[stub.cut_calls.size() - 1]) == false,
+		"pressing CUT calls main._whale_cut(false)", str(stub.cut_calls))
+	var c1: int = stub.cut_calls.size()
+	await _click(hud, (cut1_btn as Button).get_global_rect().get_center())
+	ok(stub.cut_calls.size() == c1 + 1 and bool(stub.cut_calls[stub.cut_calls.size() - 1]) == true,
+		"pressing CUT ONE calls main._whale_cut(true)", str(stub.cut_calls))
+	ok(stub.cut_calls.size() == 2 and stub.cut_calls[0] == false and stub.cut_calls[1] == true,
+		"the two presses reached main with the two different verbs", str(stub.cut_calls))
+	# and when the line is gone again the controls leave the screen
+	stub.cut_ready = false
+	await process_frame
+	await process_frame
+	ok(not hud.touch_rects().has("cut") and not hud.touch_rects().has("cut_one"),
+		"the cut controls leave the screen when the line is gone", str(hud.touch_rects().keys()))
+	# ---------------------------------------------------------------- 7. report
 	print("")
 	print("=== collision table (per panel, per resolution)")
 	for entry in _collisions:
