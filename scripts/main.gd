@@ -12,7 +12,6 @@ const WakeTrail = preload("res://scripts/render/wake_trail.gd")
 const CrewFigure = preload("res://scripts/render/crew_figure.gd")
 const PortTown = preload("res://scripts/render/port_town.gd")
 const ShipSim = preload("res://scripts/combat/ship_sim.gd")
-const Boarding = preload("res://scripts/combat/boarding.gd")
 const Duel = preload("res://scripts/combat/duel.gd")
 const ShipRide = preload("res://scripts/render/ship_ride.gd")
 const Ocean = preload("res://scripts/render/ocean.gd")
@@ -51,6 +50,23 @@ const TutorialScreen = preload("res://scripts/ui/tutorial_screen.gd")
 
 const GAME_MINUTES_PER_SEC := 1.0
 
+## ONE COMBAT: the side view. The sailing map used to carry its own guns as well —
+## PORT/STBD loosed round shot at a target hull while a separate 2D screen ran the duel —
+## and the playtest could not tell which of the two was the real fight. Worse, a sea
+## broadside could never open a duel, so the mission's step-6 card promised a gunfight the
+## check could not accept. The sea guns are dead for good: the PORT/STBD controls are gone
+## from the HUD and every sea-side firing path (`_fire_side`, `_enemy_fire`) sits behind
+## this constant. What combat leaves on the sea view is only the DECISION — BOARD, ENGAGE
+## (inside 400 m) or GRAPPLE (inside 25 m) — and every shot after that is fired on the
+## side screen, where the fight can also be broken off.
+const SEA_GUNS := false
+const ENGAGE_RANGE_M := 400.0   # inside this the BOARD button reads ENGAGE
+const GRAPPLE_RANGE_M := 25.0   # inside this it reads GRAPPLE and the duel opens locked
+const BREAK_SEP_MIN_M := 180.0  # BREAK OFF leaves the two hulls at least this far apart
+const BREAK_SEP_MAX_M := 260.0  # and never further apart than this
+const BREAK_RELOAD_S := 12.0    # neither crew can bear guns again before this runs out
+
+
 var world = null
 var water
 var terrain
@@ -72,14 +88,11 @@ var ports: Array = []
 var port_nodes: Dictionary = {}
 
 var world_time: float = 0.0
-var in_combat: bool = false
 var log_lines: Array = []
 var _spawn_t: float = 0.0
 var _day_t: float = 0.0
 var _rng := RandomNumberGenerator.new()
 var _crew_gen = null
-var _boarding = null
-var _boarding_target = null
 var combat = null
 var duel = null
 var _duel_target = null
@@ -90,6 +103,11 @@ var _prompt: String = ""
 var _ground_log_t: float = -10.0
 var _omen_t: float = -100.0
 var _board_cd: float = 0.0
+## Seconds until the guns can bear again after a BREAK OFF (both crews reloading).
+var _reload_t: float = 0.0
+## Duel volleys this action, latched so the mission sees the shot a duel ended on.
+var _tut_duel_shots: int = 0
+
 var _near_port: Dictionary = {}
 var _chart_open: bool = false
 var _captured: bool = false
@@ -189,7 +207,7 @@ var _tut_ctx: Dictionary = {}
 var _tut_active: bool = false         # a save that already finished the mission stays finished
 var _tut_card_step: int = -1          # last step the card was opened for; HIDE sticks
 var _tut_close_t: float = -1.0        # world_time to close the "complete" card at
-var _shots_fired: int = 0             # sea broadsides; the duel counts its own
+var _shots_fired: int = 0             # volleys of the action; the duel counts its own (SEA_GUNS=false means only a test or the duel moves it)
 var _tut_prize: bool = false          # a prize was actually taken this session
 var _tut_boarding_won: bool = false   # a boarding party took a deck this session
 var _tut_foe_spawned: bool = false
@@ -711,74 +729,123 @@ func _drive_player(delta: float) -> void:
 	wake.tick(delta)
 	if hud.fire_flags.get("pump", false):
 		sim.pump_bilge(0, delta)
-	if hud.fire_flags.get("port", false):
-		_fire_side("port")
-	if hud.fire_flags.get("stbd", false):
-		_fire_side("starboard")
-	if hud.fire_flags.get("board", false) and _boarding == null and _board_cd <= 0.0:
+	# The sea view does not fire (SEA_GUNS): `_fire_side` and the PORT/STBD controls it
+	# belonged to are gone, so there is no sea-side broadside to gate here.
+	# The single action button: BOARD, ENGAGE or GRAPPLE. Which one it is (and what a
+	# press may do) comes from engage_action(); the HUD paints its label from the same
+	# function, so the button can never promise a fight the press will not open.
+	if hud.fire_flags.get("board", false) and _board_cd <= 0.0:
 		_board_cd = 1.2
 		hud.fire_flags["board"] = false
-		_try_board()
+		_engage()
 	_board_cd = maxf(0.0, _board_cd - delta)
+	_reload_t = maxf(0.0, _reload_t - delta)
+
 
 # ------------------------------------------------------------------ combat
 
-func _fire_side(side: String) -> void:
-	var idx_list: Array = []
-	for i in sim.ship.cannons.size():
-		var c: Dictionary = sim.ship.cannons[i]
-		if String(c["side"]) == side and float(c["cooldown"]) <= 0.0 and bool(c["loaded"]):
-			idx_list.append(i)
-	if idx_list.is_empty():
-		_add_log("Gun crews reloading", Color(0.7, 0.7, 0.6))
-		return
-	var target = _best_target()
-	for i in idx_list:
-		var dist: float = 120.0
-		var dir_deg: float = rad_to_deg(float(sim.ship.heading)) + (90.0 if side == "port" else -90.0)
-		if target != null:
-			var tp: Vector2 = target.sim.ship.pos
-			var to_t: Vector2 = tp - sim.ship.pos
-			dist = to_t.length()
-			dir_deg = rad_to_deg(atan2(to_t.x, -to_t.y))
-		var res: Dictionary = sim.fire(i, dir_deg, dist)
-		if not bool(res.get("ok", false)):
-			continue
-		_spawn_tracer(sim.ship.pos, float(res.get("dir_deg", dir_deg)), float(res.get("speed", 90.0)), target)
-		_muzzle_fx(sim.ship.pos, float(res.get("dir_deg", dir_deg)))
-		if target != null:
-			var chance: float = clampf(1.15 - dist / 320.0, 0.18, 0.92)
-			if _rng.randf() < chance:
-				var opts: Dictionary = {
-					"sail_damage": float(res.get("sail_damage", 0.0)),
-					"crew_damage": float(res.get("crew_damage", 0.0)),
-					"splash": float(res.get("splash", 0.0)),
-					"fire_time": float(res.get("fire_time", 12.0)),
-					"leak_chance": 0.55,
-				}
-				target.sim.apply_hit(float(res.get("damage", 8.0)), String(res.get("kind", "round")), target.sim.ship.pos, opts)
-				_hit_fx(target.sim.ship.pos, String(res.get("kind", "round")))
-			elif _rng.randf() < 0.45:
-				_splash(target.sim.ship.pos + Vector2(_rng.randf_range(-18, 18), _rng.randf_range(-18, 18)))
-	if target == null:
-		# no hull in range: the shot goes at whatever is breaking the water
-		_hit_beast(sim.ship.pos, rad_to_deg(float(sim.ship.heading)) + (90.0 if side == "port" else -90.0), idx_list.size())
-	_shake(0.55)
-	# one broadside, not one gun: the tutorial counts volleys the player has fired
-	_shots_fired += 1
-	_add_log("Port guns fired" if side == "port" else "Starboard guns fired", Color(0.9, 0.85, 0.7))
+## ONE source of truth for the action button. `main` reads this to decide what a press
+## does, the HUD reads it to paint the label, and the mission's step-6 card speaks the
+## same 400 m, so a button can never promise a fight the press will not open.
+##   "none"     no hostile afloat / a fight is already running
+##   "board"    she is further off than 400 m — the button explains why it does nothing
+##   "engage"   inside 400 m: the press opens the side-view action
+##   "grapple"  inside 25 m: the press opens it with the hulls already locked
+func engage_action() -> String:
+	if sim == null or sim.ship.is_empty():
+		return "none"
+	if duel != null or (combat != null and combat.is_open()):
+		return "none"
+	var e = _closest_enemy(1.0e9)
+	if e == null:
+		return "none"
+	var d: float = sim.ship.pos.distance_to(e.sim.ship.pos)
+	if d < GRAPPLE_RANGE_M:
+		return "grapple"
+	if d < ENGAGE_RANGE_M:
+		return "engage"
+	return "board"
 
-func _best_target():
-	var best = null
-	var best_d: float = 260.0
-	for e in enemies:
-		if bool(e.get("dead", false)):
-			continue
-		var d: float = sim.ship.pos.distance_to(e.sim.ship.pos)
-		if d < best_d:
-			best_d = d
-			best = e
-	return best
+
+## The label the HUD paints on the action button (also used by the tests).
+func engage_label() -> String:
+	match engage_action():
+		"grapple":
+			return "GRAPPLE"
+		"engage":
+			return "ENGAGE"
+		_:
+			return "BOARD"
+
+
+## One muted line for the state under the button: why BOARD is inert, or what ENGAGE
+## will do. The reload clock from a BREAK OFF wins over everything else.
+func engage_hint() -> String:
+	if _reload_t > 0.0:
+		return "Guns reloading — %d s" % int(ceil(_reload_t))
+	match engage_action():
+		"grapple":
+			return "Alongside — grapple and board"
+		"engage":
+			# short enough for the 210 px chip under the button at 11 px
+			return "In range — opens the side fight"
+		_:
+			if _closest_enemy(1.0e9) == null:
+				return "No ship in range"
+			return "Too far — close to %d m" % int(ENGAGE_RANGE_M)
+
+
+## The muted sea-view prompt that makes the consequence visible before the player reads
+## a button: inside 400 m the water itself says ENGAGE, alongside says GRAPPLE, and past
+## 400 m it says what is missing. Empty while a duel is open (the side screen has it).
+func _engage_prompt() -> String:
+	match engage_action():
+		"grapple":
+			return "ENEMY ALONGSIDE  ·  GRAPPLE"
+		"engage":
+			return "ENEMY IN RANGE  ·  ENGAGE"
+		"board":
+			return "TOO FAR  ·  CLOSE TO %d m" % int(ENGAGE_RANGE_M)
+	return ""
+
+
+## Metres to the nearest living enemy, -1 when there is none. The HUD prints this number
+## and the mission's step-6 check reads the same figure from the same list.
+func _enemy_dist_m() -> float:
+	if sim == null or sim.ship.is_empty():
+		return -1.0
+	var e = _closest_enemy(1.0e9)
+	if e == null:
+		return -1.0
+	return sim.ship.pos.distance_to(e.sim.ship.pos)
+
+
+## The action button. Inside 400 m it opens the side-view fight with that ship; inside
+## 25 m the hulls are already alongside, so the duel starts grappled. Outside 400 m it
+## says what is missing instead of pretending to do something.
+func _engage() -> void:
+	var act: String = engage_action()
+	if act == "none":
+		_add_log("No ship to fight", Color(0.7, 0.7, 0.6))
+		return
+	if act == "board":
+		_add_log("Too far — close to %d m and press ENGAGE" % int(ENGAGE_RANGE_M),
+			Color(0.85, 0.72, 0.4))
+		return
+	if _reload_t > 0.0:
+		_add_log("Guns reloading — %d s before they bear" % int(ceil(_reload_t)),
+			Color(0.78, 0.74, 0.6))
+		return
+	var e = _closest_enemy(ENGAGE_RANGE_M)
+	if e == null:
+		_add_log("She is out of reach", Color(0.7, 0.7, 0.6))
+		return
+	_open_duel(e)
+	if act == "grapple" and duel != null:
+		var g: Dictionary = duel.grapple()
+		if bool(g.get("ok", false)):
+			_add_log("Grappling irons out — the two hulls are locked", Color(0.95, 0.7, 0.4))
+
 
 func _spawn_tracer(from: Vector2, dir_deg: float, speed: float, target) -> void:
 	var mi := MeshInstance3D.new()
@@ -1123,7 +1190,9 @@ func _open_duel(e) -> void:
 	duel = Duel.new(Game.seed_value + int(absf(float(sim.ship.pos.x) + float(sim.ship.pos.y))))
 	duel.setup(shipdef, sim, edef, e.sim)
 	var d: float = sim.ship.pos.distance_to(e.sim.ship.pos)
-	duel.set_range_m(clampf(d, 60.0, 320.0))
+	# The duel's own floor is 25 m (RANGE_MIN): a GRAPPLE at 20 m has to arrive at
+	# point-blank range, not at the old 60 m clamp which made grappling impossible.
+	duel.set_range_m(clampf(d, Duel.RANGE_MIN, 320.0))
 	_duel_target = e
 	var mine: float = float(sim.ship.hull)
 	var theirs: float = float(e.sim.ship.hull)
@@ -1132,7 +1201,7 @@ func _open_duel(e) -> void:
 	# say the guns, not the hull: "outguns you 420 to 60" reads as a hull score and
 	# hides the actual problem (1 gun against 13).
 	if int(tg.get("guns", 0)) > maxi(1, int(mg.get("guns", 0))) * 2 or theirs > mine * 1.5:
-		_add_log("He outguns you %d guns to %d — CEASE breaks it off" % [int(tg.get("guns", 0)), int(mg.get("guns", 0))],
+		_add_log("He outguns you %d guns to %d — BREAK OFF gets you away" % [int(tg.get("guns", 0)), int(mg.get("guns", 0))],
 			Color(0.9, 0.5, 0.35))
 	else:
 		_add_log("Action stations — %s" % String(e.get("name", "sail")), Color(0.95, 0.7, 0.4))
@@ -1141,15 +1210,30 @@ func _open_duel(e) -> void:
 
 ## True while the battle screen is up. Closes itself when the duel resolves.
 func _combat_open(_delta: float) -> bool:
-	if combat == null or not combat.is_open():
-		return false
 	if duel == null:
-		combat.close()
+		if combat != null and combat.is_open():
+			combat.close()
 		return false
-	var ended: String = String(duel.state().get("ended", ""))
-	if ended != "":
-		_finish_duel(ended)
-	return true
+	if combat == null:
+		# no screen to drive the duel: the action cannot stand, so it ends as broken off
+		_finish_duel("fled")
+		return false
+	var dst: Dictionary = duel.state()
+	var ended: String = String(dst.get("ended", ""))
+	if combat.is_open():
+		# the duel owns the fight; the mission still has to see what it decides
+		_watch_duel(dst)
+		if ended != "":
+			_finish_duel(ended)
+			return true
+		return true
+	# The screen closed itself — BREAK OFF (CEASE) or the X in the corner — while the
+	# duel is still open. Something has to settle it or the two sims are left owned by a
+	# duel nothing drives: whatever the duel already decided, and "fled" if it decided
+	# nothing, is what the sea view gets.
+	_watch_duel(dst)
+	_finish_duel(ended if ended != "" else "fled")
+	return false
 
 
 func _finish_duel(ended: String) -> void:
@@ -1184,7 +1268,17 @@ func _finish_duel(ended: String) -> void:
 			_apply_prize(salvage)
 			_add_log("The prize burns — salvage booked", Color(0.85, 0.6, 0.35))
 		"fled":
-			_add_log("You break off the action", Color(0.8, 0.78, 0.6))
+			# BREAK OFF (the side screen's button) and a morale rout both end here: the
+			# sea view shows the consequence instead of dropping you back into the same
+			# knife fight — 180..260 m apart and 12 s before the guns bear again.
+			var she_ran: bool = false
+			if duel != null:
+				var dlog: Array = duel.state().get("log", [])
+				if not dlog.is_empty() and String(dlog[dlog.size() - 1]).find("enemy strikes off") != -1:
+					she_ran = true
+			_add_log("She strikes off and runs" if she_ran else "You break off the action",
+				Color(0.8, 0.78, 0.6))
+			_break_off(e)
 	duel = null
 	_duel_target = null
 	if combat != null:
@@ -1219,46 +1313,41 @@ func _apply_prize(haul: Dictionary) -> void:
 		_add_log(String(haul["text"]), Color(0.95, 0.82, 0.45))
 
 
-func _try_board() -> void:
-	var e = _closest_enemy(70.0)
-	if e == null:
-		# nothing to grapple: a ship inside gun range is worth a fight instead
-		var far = _closest_enemy(400.0)
-		if far != null:
-			_open_duel(far)
-			return
-		_add_log("No ship in range", Color(0.7, 0.7, 0.6))
+## Read the duel once per frame it is open: the carried deck is the mission's
+## `boarding_won` latch, and the volley count is picked up here so a shot fired on the
+## very frame the action ends is still counted.
+func _watch_duel(dst: Dictionary) -> void:
+	if dst.is_empty():
 		return
-	# A boarding party is a numbers game: three hands against a four-man deck loses every
-	# time (measured: 3 vs 4 -> repulsed, winner "them"). Refuse the losing board and say
-	# why, instead of letting the player throw a crew away.
-	var mine_n: int = sim.crew_alive().size()
-	var theirs_n: int = e.sim.crew_alive().size()
-	if theirs_n > 0 and float(mine_n) < float(theirs_n) * 0.75:
-		_add_log("Not enough hands: %d against %d — hull her first" % [mine_n, theirs_n],
-			Color(0.9, 0.5, 0.35))
-		return
-	_boarding_target = e
-	_boarding = Boarding.new(sim.crew_alive(), e.sim.crew_alive(), 1.0 + 0.1 * float(Game.player.get("renown", 0)) / 250.0)
-	_add_log("Boarding %s! %d against %d" % [String(e.name), mine_n, theirs_n], Color(0.95, 0.7, 0.4))
-	in_combat = true
+	var b = dst.get("boarding", {})
+	if b is Dictionary and String((b as Dictionary).get("winner", "")) == "me":
+		_tut_boarding_won = true
+	_tut_duel_shots = maxi(_tut_duel_shots, _duel_broadsides(dst))
 
-func _boarding_step(delta: float) -> void:
-	if _boarding == null:
-		return
-	var res: Dictionary = _boarding.step(delta)
-	if not bool(res.get("active", true)):
-		var winner: String = String(res.get("winner", ""))
-		if winner == "attacker":
-			# the tutorial counts a DECIDED deck fight, never a grapple in progress and
-			# never a repulse: this latch is what step 8 reads as `boarding_won`
-			_tut_boarding_won = true
-			_plunder(_boarding_target)
-		else:
-			_add_log("Repulsed — the deck is ours no longer", Color(0.85, 0.35, 0.3))
-		_boarding = null
-		_boarding_target = null
-		in_combat = false
+
+## BREAK OFF. The side screen ends the action and the sea view has to show the
+## consequence: the two hulls are separated to a random distance inside 180..260 m
+## (she pulls away while you gather the sails — nobody teleports) and neither crew can
+## bear guns for 12 s. A fight you are losing is therefore escapable, and escaping costs
+## you the range you had.
+func _break_off(e) -> void:
+	var sep: float = _rng.randf_range(BREAK_SEP_MIN_M, BREAK_SEP_MAX_M)
+	if e != null and sim != null and not sim.ship.is_empty():
+		var es: Dictionary = e.sim.ship
+		var away: Vector2 = (es.pos - sim.ship.pos).normalized()
+		if away.length() < 0.01:
+			away = Vector2(1, 0)
+		for i in 12:
+			var cand: Vector2 = sim.ship.pos + away.rotated(float(i) * (TAU / 12.0)) * sep
+			if world == null or not world.is_land(cand.x, cand.y):
+				es.pos = cand
+				var n = e.get("node", null)
+				if n != null and is_instance_valid(n):
+					n.position = Vector3(cand.x, 0.0, cand.y)
+				break
+	_reload_t = BREAK_RELOAD_S
+	_add_log("Broke off — the guns need %d s before they bear again" % int(BREAK_RELOAD_S),
+		Color(0.82, 0.78, 0.6))
 
 func _plunder(e) -> void:
 	if e == null:
@@ -1503,7 +1592,6 @@ func _safe_point_near(pos: Vector2, radius: float) -> Vector2:
 # ------------------------------------------------------------------ enemy AI
 
 func _ai_step(delta: float) -> void:
-	_boarding_step(delta)
 	var player_ship: Dictionary = sim.ship
 	for e in enemies:
 		if bool(e.get("dead", false)):
@@ -1530,10 +1618,13 @@ func _ai_step(delta: float) -> void:
 			if bool(act.get("surrender", false)):
 				_plunder(e)
 				continue
-			if bool(act.get("fire", false)) and d < 240.0:
+			if bool(act.get("fire", false)) and d < 240.0 and SEA_GUNS:
+				# DEAD behind the one constant: with one combat the enemy does not
+				# trade broadsides while you sail — she closes, and the fight is a
+				# decision (BOARD / ENGAGE / GRAPPLE) that opens the side screen.
 				_enemy_fire(e)
-			if mode == "board" and _rng.randf() < 0.2 * delta:
-				sim.apply_hit(5.0, "round", player_ship.pos, {"leak_chance": 0.4})
+			# She may order "board" inside 35 m; that pressure is a PROMPT (the
+			# GRAPPLE button lights up), not a second fight resolved here.
 		_enemy_move(e, throttle, turn, delta)
 		if float(es.hull) <= 0.0:
 			e["dead"] = true
@@ -1673,34 +1764,6 @@ func _crew_charisma() -> float:
 		var skills: Dictionary = (m as Dictionary).get("skills", {})
 		total += clampf(float(skills.get("charisma", 0.0)), 0.0, 1.0)
 	return total / float(crew.size())
-
-func _hit_beast(from: Vector2, dir_deg: float, _n: int) -> void:
-	if beasts.is_empty():
-		return
-	var best: Dictionary = {}
-	var bd: float = 260.0
-	var want: Vector2 = Vector2(sin(deg_to_rad(dir_deg)), -cos(deg_to_rad(dir_deg)))
-	for b in beasts:
-		var p: Vector2 = b["pos"]
-		var to_b: Vector2 = p - from
-		var d: float = to_b.length()
-		if d > bd or d < 1.0:
-			continue
-		if to_b.normalized().dot(want) < 0.25:
-			continue
-		bd = d
-		best = b
-	if best.is_empty():
-		return
-	if _rng.randf() > 0.6:
-		_splash(best["pos"] + Vector2(_rng.randf_range(-10, 10), _rng.randf_range(-10, 10)))
-		return
-	best["hits"] = int(best["hits"]) + 1
-	_hit_fx(best["pos"], "round")
-	if int(best["hits"]) >= 3:
-		_add_log("The %s is hurt — it sounds and turns for the deep" % String(best["kind"]), Color(0.8, 0.75, 0.6))
-	else:
-		_add_log("Grapeshot tears the %s (%d/3)" % [String(best["kind"]), int(best["hits"])], Color(0.8, 0.75, 0.6))
 
 ## One frame of the beast loop: AI think, movement, attacks, song, despawn.
 func _beast_step(delta: float) -> void:
@@ -2886,6 +2949,10 @@ func _tutorial_ctx(delta: float) -> Dictionary:
 		enemy_id = String(enemy.get("def_id", ""))
 		enemy_d = sim.ship.pos.distance_to(enemy.sim.ship.pos)
 	var dstate: Dictionary = duel.state() if duel != null else {}
+	var dboard: Dictionary = {}
+	var raw_board = dstate.get("boarding", {})
+	if raw_board is Dictionary:
+		dboard = raw_board
 	return {
 		"dt": clampf(delta, 0.0, 1.0),
 		"throttle": float(sim.ship.get("sail_open", 0.0)),
@@ -2901,9 +2968,10 @@ func _tutorial_ctx(delta: float) -> Dictionary:
 		"crew_living": (sim.crew_alive() as Array).size(),
 		"enemy_id": enemy_id,
 		"enemy_dist_m": enemy_d,
-		"engaged": duel != null or _boarding != null,
-		"shots_fired": _shots_fired + _duel_broadsides(dstate),
-		"boarding": _boarding != null,
+		# one combat: `engaged` is the side-view action being open, nothing else
+		"engaged": duel != null,
+		"shots_fired": _shots_fired + _tut_duel_shots,
+		"boarding": duel != null and bool(dboard.get("active", false)),
 		"boarding_won": _tut_boarding_won,
 		"prize_taken": _tut_prize or bool(dstate.get("prize", false)),
 		"struck": bool(dstate.get("strikes", false)),
@@ -3390,7 +3458,7 @@ func _mutiny(risk: float) -> void:
 func _try_region_event() -> void:
 	if _events == null or sim == null or sim.ship.is_empty() or hud == null:
 		return
-	if _captured or in_combat or sim.is_sinking():
+	if _captured or duel != null or sim.is_sinking():
 		return
 	if not hud.dialog.is_empty():
 		return
@@ -4474,7 +4542,19 @@ func hud_state() -> Dictionary:
 		"leaks": (s.leaks as Array).size(), "pumpers": 1 if hud.fire_flags.get("pump", false) else 0,
 		"ship_name": s.name, "ship_class": String(shipdef.get("name", "")),
 		"region": region.get("name", "Open Sea"), "danger": region.get("danger", 0.0),
-		"blips": blips, "prompt": _prompt, "in_combat": in_combat,
+		"blips": blips, "prompt": _prompt,
+		# --- one combat: the sea view shows the decision and its consequence ---
+		# `action` is the same string the button label is painted from, `enemy_dist_m`
+		# the figure the step-6 card speaks, `reload_s` the BREAK OFF gun clock.
+		"in_combat": duel != null,
+		"action": engage_action(),
+		"action_label": engage_label(),
+		"action_hint": engage_hint(),
+		"engage_prompt": _engage_prompt(),
+		"engage_range": ENGAGE_RANGE_M,
+		"grapple_range": GRAPPLE_RANGE_M,
+		"enemy_dist_m": _enemy_dist_m(),
+		"reload_s": _reload_t,
 		"log": log_lines, "speed": s.speed,
 		"dig_ready": _dig_ready(),
 		"stash": float(Game.player.get("stash", 0.0)),

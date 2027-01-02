@@ -11,7 +11,6 @@ extends SceneTree
 ## Run: godot --headless --path . --script tests/test_main_glue.gd
 
 const Whaling = preload("res://scripts/combat/whaling.gd")
-const Boarding = preload("res://scripts/combat/boarding.gd")
 
 const DT: float = 0.1
 const START_GOLD := 60.0
@@ -702,7 +701,11 @@ func _check_tutorial() -> void:
 	game.player["course_on"] = true
 	main.course.set_target(Vector2(main.ports[0]["pos"]))
 	main._shots_fired = 0
-	main._boarding = Boarding.new(main.sim.crew_alive(), (main.enemies[0] as Dictionary).sim.crew_alive(), 1.0)
+	# One combat: the action opens from the ENGAGE rule (side view), never from a sea-side
+	# grapple resolved on the sailing map. `_engage` is the same call the HUD button makes.
+	main._engage()
+	ok(main.duel != null, "the action button opens the side-view fight",
+		"duel=%s" % str(main.duel))
 	ok(float(main._tutorial_ctx(DT)["enemy_dist_m"]) < 400.0,
 		"the tutorial foe is inside the 400 m engage range",
 		"%.0f m" % float(main._tutorial_ctx(DT)["enemy_dist_m"]))
@@ -741,4 +744,8 @@ func _check_tutorial() -> void:
 	ok(main._tut.index() == 0, "REPLAY TUTORIAL puts the mission back on step 1")
 	main.chart.hide_chart()
 	main.crew_screen.close()
-	main._boarding = null
+	# the side-view action is still open from the step-6 drive: close it the way the
+	# game does, without paying the BREAK OFF separation for a test teardown
+	main.duel = null
+	if main.combat != null:
+		main.combat.close()

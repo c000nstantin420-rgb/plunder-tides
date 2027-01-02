@@ -6,13 +6,25 @@ extends CanvasLayer
 ## rather than scattered tint, a "you are here" marker that shows the heading, a scale
 ## bar in metres, and a routes layer that joins known ports with dashed lines.
 ##
+## Playability pass (wave 13): the chart is a modal the player can act on, not a picture.
+##
+##   * `state()["safe_rect"]` / `["interactive_rect"]` — the box the chart is allowed to use:
+##     >= 24 px from every screen edge and below the 56 px HUD top bar. `["hud_overlap"]` is
+##     empty, because the chart hides the HUD layer and the tutorial card while it is open
+##     (the two documented hooks: `hud.visible`, `tutorial_screen.close()/open()`), and the
+##     card is put back with its own state when the chart closes.
+##   * `tap_at(p)` / `port_at(p)` — a tap on a port sets the course and publishes
+##     `state()["course"]` = {name, dist_m, bearing "NE 040", eta_text, row rect}.
+##   * `state()["marker_labels"]` — 14 px labels for ship, enemy and wreck, shown on hover/tap.
+##   * `state()["marker"]["heading_line"]` — a 2 px, 60 px line along the bow.
+##
 ## Everything the drawing needs is computed once in layout() and published by state(),
 ## so the whole chart can be checked headless — no renderer, no world, no autoload:
 ##   state()["legend"]   >= 5 entries, each {label, swatch, kind}
 ##   state()["labels"]   port names with their box and font size (>= 13 px, no overlap)
 ##   state()["bands"]    merged danger bands
 ##   state()["routes"]   known ports joined by dashed lines (segments <= dash length)
-##   state()["marker"]   own position, heading in degrees, the heading vector
+##   state()["marker"]   own position, heading in degrees, the heading vector + line
 ##   state()["scale"]    metre scale bar {m, px, label}
 ##
 ## The script deliberately does not name DB or Game: both are autoloads and a
@@ -35,15 +47,49 @@ const C_BLACK := Color(0.72, 0.36, 0.58)
 const C_ENEMY := Color(0.78, 0.34, 0.30)
 const C_WRECK := Color(0.85, 0.60, 0.45)
 const C_SCRIM := Color(0.02, 0.04, 0.05, 0.55)
+## Opaque backdrop: the chart is a modal, and a translucent one showed the HUD through it.
+const C_BACKDROP := Color(0.04, 0.06, 0.07, 1.0)
 
 ## Port labels are 13 px: 12 px was the old size and it read as noise at 1280x800.
 const FONT_LABEL := 13
 const FONT_TINY := 12
+## Marker labels (ship, enemy, wreck) are one step bigger: at 12 px the contact names
+## read as chips, at 14 they read as names.
+const FONT_MARK := 14
 const LABEL_BOX_H := 16.0
 const LABEL_MAX := 14
 const DASH_PX := 7.0
 const GAP_PX := 5.0
 const DANGER_GATE := 0.30
+
+## --- safe area ------------------------------------------------------------------
+## The HUD top bar is 54 px of plate plus a 2 px rule; nothing the chart owns may sit
+## under it, and nothing interactive may come within 24 px of any screen edge.
+const HUD_TOP := 56.0
+const EDGE_MARGIN := 24.0
+## 56 (top bar) + 24 (margin). The chart header lives in this band, above the plate.
+const SAFE_TOP := HUD_TOP + EDGE_MARGIN
+## 64 px close button, 24 px in from the top-right corner: the minimum margin the safe
+## area allows, and the widest thumb target the corner can take.
+const CLOSE_INSET := 24.0
+const CLOSE_SIZE := 64.0
+## The plate starts below the close button (24 + 64 = 88) plus a gap, and above the
+## header band; 96 clears both at every screen size.
+const PLATE_TOP := 96.0
+## The legend/scale strip: 24 % of the safe height, clamped so it stays readable on a
+## 500 px tall phone and does not eat the map on a 1280 px tall portrait screen.
+const STRIP_MIN := 118.0
+const STRIP_MAX := 190.0
+const STRIP_GAP := 12.0
+
+## --- interaction ----------------------------------------------------------------
+## A finger is ~44 px wide; a port dot is 8 px. 30 px around the dot is a fair tap.
+const TAP_RADIUS := 30.0
+## Published heading line: 2 px wide, 60 px long, from the bow tip forward.
+const HEADING_LEN := 60.0
+const HEADING_W := 2.0
+## ETA fallback when the caller has no ship speed to hand (2.5 m/s ~ 4.9 kn).
+const DEFAULT_SPEED_MS := 2.5
 
 var main = null
 var root: Control
@@ -57,8 +103,30 @@ var ports: Array = []
 ## Test seam: danger cells as [{"rect": Rect2, "danger": float}] in chart pixels, used
 ## when there is no world to sample regions from (the headless suite has none).
 var danger_cells_override: Array = []
+## Wrecks as [{"pos": Vector2, "gold": int, "name": String}]: the test seam for the
+## corpse/active-map markers, which in game come from the save's player dict.
+var wrecks_override: Array = []
+## The tutorial card the chart has to get out of its way: any node with the documented
+## tutorial_screen API (is_open/state/close/open). Wired by the orchestrator or read
+## from `main.tutorial_screen`; the chart never edits the card's own file.
+var tutorial_card = null
+## Test seam + introspection: the HUD rects the chart had to keep clear of, as
+## [{"name": String, "rect": [x, y, w, h], "hidden": bool}].
+var hud_rects_override: Array = []
+## Test seam: m/s used for the ETA when there is no ship to ask.
+var speed_ms_override: float = -1.0
+## The course the player set from the chart: {id, name, dist_m, bearing_deg, bearing,
+## eta_s, eta_text, speed_ms}. Empty until a port is tapped.
+var course_summary: Dictionary = {}
+## Last hover/tap hit: {"kind": "port"|"enemy"|"wreck"|"ship", "id": String}.
+var hover: Dictionary = {}
 var _font: Font
 var _font_bold: Font
+var hud_node = null
+var _hud_was_visible: bool = true
+var _card_state: Dictionary = {}
+var _card_meter: float = 0.0
+var _card_was_open: bool = false
 
 func _ready() -> void:
 	layer = 20
@@ -71,11 +139,14 @@ func _ready() -> void:
 		_font_bold = _font
 	root = Control.new()
 	root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	# IGNORE while closed: a closed chart must not eat the joystick or the HUD buttons.
 	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	add_child(root)
 	root.draw.connect(_draw_chart)
+	root.gui_input.connect(_on_gui_input)
 	# Touch-first: the chart used to close on ESC only, which does not exist on the iPad.
-	# 64 px target in the top-right corner, above everything the chart draws.
+	# 64 px target 24 px in from the top-right corner, above everything the chart draws.
+	# The four offsets are literals on purpose: test_touch_ui greps them for the 64 px size.
 	var close_btn := Button.new()
 	close_btn.text = "X"
 	close_btn.anchor_left = 1.0
@@ -160,16 +231,34 @@ func refresh(p_world, p_pos: Vector2, p_heading: float, p_enemies: Array) -> voi
 	if world != null:
 		ports = world.ports()
 		routes = world.trade_routes()
+	# a course set to a port that has just moved with the ship is re-derived on the next
+	# tap; keep the summary but recompute its numbers against the new own position
+	if not course_summary.is_empty():
+		var wpos := Vector2(float(course_summary["wpos"][0]), float(course_summary["wpos"][1]))
+		course_summary = course_summary_for(Vector2.ZERO, wpos, String(course_summary.get("id", "")),
+			String(course_summary.get("name", "")), false)
 	if root != null:
 		root.queue_redraw()
 
+## The chart is modal: it takes the pointer, hides the HUD layer and gets the tutorial
+## card out of its way. `show_chart()` is the only way in, so nothing else can leave the
+## chart under a card or under a live HUD button.
 func show_chart() -> void:
 	visible = true
 	if root != null:
+		root.mouse_filter = Control.MOUSE_FILTER_STOP
 		root.queue_redraw()
+	_hide_hud()
+	_hide_tutorial_card()
 
 func hide_chart() -> void:
 	visible = false
+	hover = {}
+	if root != null:
+		root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		root.queue_redraw()
+	_restore_hud()
+	_restore_tutorial_card()
 
 func is_open() -> bool:
 	return visible
@@ -179,6 +268,242 @@ func set_range(m: float) -> void:
 	if root != null:
 		root.queue_redraw()
 
+# ------------------------------------------------------------ modal: HUD + tutorial card
+
+## Hand the chart the tutorial card so it can clear it while open. Any node with the
+## documented tutorial_screen API works (is_open/state/close/open).
+func set_tutorial_card(card) -> void:
+	tutorial_card = card
+
+func _card() -> Variant:
+	if tutorial_card != null and is_instance_valid(tutorial_card):
+		return tutorial_card
+	if main != null:
+		var c: Variant = main.get("tutorial_screen")
+		if c != null and is_instance_valid(c):
+			tutorial_card = c
+			return c
+	return null
+
+func _hud() -> Variant:
+	if hud_node != null and is_instance_valid(hud_node):
+		return hud_node
+	if main != null:
+		var h: Variant = main.get("hud")
+		if h != null and is_instance_valid(h):
+			hud_node = h
+			return h
+	return null
+
+## Close the card (documented `close()`), keeping the state it published so the chart can
+## put the exact same card back when the player closes the chart. If the mission advances
+## while the chart is open, main opens the new card and `_process` closes it again.
+func _hide_tutorial_card() -> void:
+	var card: Variant = _card()
+	if card == null or not card.has_method("is_open"):
+		return
+	if not bool(card.call("is_open")):
+		return
+	if card.has_method("state"):
+		var st: Variant = card.call("state")
+		if st is Dictionary:
+			_card_state = (st as Dictionary).duplicate(true)
+			_card_meter = float(_card_state.get("meter", 0.0))
+	_card_was_open = true
+	if card.has_method("close"):
+		card.call("close")
+
+func _restore_tutorial_card() -> void:
+	if not _card_was_open:
+		return
+	_card_was_open = false
+	var card: Variant = _card()
+	if card == null or not card.has_method("open"):
+		return
+	card.call("open", _card_state, _card_meter)
+
+func _hide_hud() -> void:
+	var h: Variant = _hud()
+	if h == null:
+		return
+	_hud_was_visible = bool(h.get("visible"))
+	h.set("visible", false)
+
+func _restore_hud() -> void:
+	var h: Variant = _hud()
+	if h == null:
+		return
+	h.set("visible", _hud_was_visible)
+
+## A card opened by main between two chart frames (a step change) is closed again here,
+## and the fresh state is captured for the restore.
+func _process(_delta: float) -> void:
+	if not visible:
+		return
+	_hide_tutorial_card()
+
+# ------------------------------------------------------------------------- input
+
+func _on_gui_input(event: InputEvent) -> void:
+	if not is_open():
+		return
+	if event is InputEventMouseMotion:
+		var hit: Dictionary = hit_test((event as InputEventMouseMotion).position)
+		hover = hit
+		if root != null:
+			root.queue_redraw()
+		return
+	var p := Vector2.INF
+	if event is InputEventScreenTouch and (event as InputEventScreenTouch).pressed:
+		p = (event as InputEventScreenTouch).position
+	elif event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		if mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT:
+			p = mb.position
+	if p != Vector2.INF:
+		tap_at(p)
+
+## What is under a point: the close button, a port, a contact, the own marker, or nothing.
+func hit_test(p: Vector2) -> Dictionary:
+	var sz: Vector2 = view_size()
+	if close_rect(sz).grow(2.0).has_point(p):
+		return {"kind": "close", "id": "close"}
+	var L: Dictionary = layout(sz)
+	var area: Rect2 = L["area"]
+	if not area.grow(6.0).has_point(p):
+		return {}
+	var best: Dictionary = {}
+	var best_d: float = TAP_RADIUS
+	for item in L["ports"]:
+		var pd: Dictionary = item
+		var d: float = p.distance_to(pd["pos"])
+		if d <= best_d:
+			best_d = d
+			best = {"kind": "port", "id": String(pd["id"]), "index": L["ports"].find(pd), "port": pd}
+	for e in enemy_points(area):
+		var ed: Dictionary = e
+		var d2: float = p.distance_to(ed["pos"])
+		if d2 <= best_d:
+			best_d = d2
+			best = {"kind": "enemy", "id": String(ed["id"]), "contact": ed}
+	for w in wreck_points(area):
+		var wd: Dictionary = w
+		var d3: float = p.distance_to(wd["pos"])
+		if d3 <= best_d:
+			best_d = d3
+			best = {"kind": "wreck", "id": String(wd["id"]), "contact": wd}
+	var mpos: Vector2 = L["marker"]["pos"]
+	if best.is_empty() and p.distance_to(mpos) <= 26.0:
+		best = {"kind": "ship", "id": "you"}
+	return best
+
+## The one entry point a finger (or a test, or the shot rig) uses. Returns what it did.
+func tap_at(p: Vector2) -> Dictionary:
+	var hit: Dictionary = hit_test(p)
+	if hit.is_empty():
+		hover = {}
+		if root != null:
+			root.queue_redraw()
+		return {}
+	var kind: String = String(hit.get("kind", ""))
+	if kind == "close":
+		hide_chart()
+		return hit
+	if kind == "port":
+		hover = {"kind": "port", "id": String(hit.get("id", ""))}
+		var pd: Dictionary = hit.get("port", {})
+		set_course_to_port(pd)
+		if root != null:
+			root.queue_redraw()
+		return {"kind": "course", "course": course_summary}
+	hover = {"kind": kind, "id": String(hit.get("id", ""))}
+	if root != null:
+		root.queue_redraw()
+	return hit
+
+# ----------------------------------------------------------------------- course
+
+func bearing_deg(wpos: Vector2) -> float:
+	var d: Vector2 = wpos - player_pos
+	if d.length() < 0.001:
+		return 0.0
+	return fposmod(rad_to_deg(atan2(d.x, -d.y)), 360.0)
+
+func speed_ms() -> float:
+	if speed_ms_override > 0.0:
+		return speed_ms_override
+	var raw: float = ship_speed_ms()
+	# A ship at anchor would give an infinite ETA; the row plans at a cruising 2.5 m/s
+	# (~4.9 kn) instead, and says so by publishing the speed it used.
+	return raw if raw >= 1.0 else DEFAULT_SPEED_MS
+
+## What the ship is doing right now, m/s, with no planning fallback.
+func ship_speed_ms() -> float:
+	if main != null:
+		var sim: Variant = main.get("sim")
+		if sim != null:
+			var ship: Variant = sim.get("ship")
+			if ship is Dictionary:
+				return maxf(float((ship as Dictionary).get("speed", 0.0)), 0.0)
+	return 0.0
+
+## "8 min" / "1 h 04 min" / "42 s": the ETA a sailor reads off a chart.
+func fmt_eta(sec: float) -> String:
+	if sec <= 0.0:
+		return "--"
+	if sec < 60.0:
+		return "%d s" % int(round(sec))
+	if sec < 3600.0:
+		return "%d min" % int(round(sec / 60.0))
+	var h: int = int(sec / 3600.0)
+	var m: int = int(round((sec - float(h) * 3600.0) / 60.0))
+	return "%d h %02d min" % [h, m]
+
+## Pure: the row the chart shows for a port, from a position, a heading and a speed.
+## `apply` is false for the recompute in refresh().
+func course_summary_for(_unused: Vector2, wpos: Vector2, pid: String, pname: String,
+		apply: bool = true) -> Dictionary:
+	var dist: float = player_pos.distance_to(wpos)
+	var brg: float = bearing_deg(wpos)
+	var spd: float = maxf(speed_ms(), 0.4)
+	var eta: float = dist / spd
+	var out := {
+		"id": pid, "name": pname, "wpos": [wpos.x, wpos.y],
+		"dist_m": dist, "bearing_deg": brg,
+		"bearing": "%s %03d" % [_compass_point(brg), int(round(brg)) % 360],
+		"speed_ms": spd, "eta_s": eta, "eta_text": fmt_eta(eta),
+	}
+	if apply:
+		_apply_course_to_game(wpos, brg)
+		course_summary = out
+	return out
+
+## A tap on a port sets the course. The chart hands the target to the game's own course
+## module (set_target + autopilot, exactly what SET does) and to the player dict, so the helm
+## and the route preview follow the tap; the summary row is the chart's own record.
+func set_course_to_port(port: Dictionary) -> Dictionary:
+	var wpos: Vector2 = port.get("wpos", player_pos)
+	var pid: String = String(port.get("id", ""))
+	var pname: String = String(port.get("name", "port"))
+	return course_summary_for(player_pos, wpos, pid, pname, true)
+
+func _apply_course_to_game(wpos: Vector2, brg: float) -> void:
+	var pl: Dictionary = _player()
+	if not pl.is_empty():
+		pl["course_target"] = wpos
+		pl["course"] = deg_to_rad(brg)
+		pl["course_on"] = true
+	if main == null:
+		return
+	var cm: Variant = main.get("course")
+	if cm == null:
+		return
+	if cm.has_method("set_target"):
+		cm.call("set_target", wpos)
+	if cm.has_method("set_autopilot"):
+		cm.call("set_autopilot", true)
+
+
 # ------------------------------------------------------------------------- pure layout
 
 func view_size() -> Vector2:
@@ -186,15 +511,83 @@ func view_size() -> Vector2:
 		return root.size
 	return Vector2(1280, 800)
 
-## Chart plate. 92 px down for the header, and 250 px off the bottom so the legend plate
-## below it has room for two columns of 13 px text instead of one cramped row.
+## The box the chart may use: 24 px off every edge, and below the HUD top bar. The chart
+## hides the HUD while it is open, but the safe box is what the plate is built from, so
+## the chart still works if a HUD layer above it (settings, onboarding) starts drawing.
+func safe_rect(sz: Vector2) -> Rect2:
+	return Rect2(EDGE_MARGIN, SAFE_TOP, maxf(200.0, sz.x - 2.0 * EDGE_MARGIN),
+		maxf(200.0, sz.y - SAFE_TOP - EDGE_MARGIN))
+
+## 64 px close button, 28 px in from the top-right corner.
+func close_rect(sz: Vector2) -> Rect2:
+	return Rect2(sz.x - CLOSE_INSET - CLOSE_SIZE, CLOSE_INSET, CLOSE_SIZE, CLOSE_SIZE)
+
+## Chart plate: starts below the close button, ends above the legend strip.
 func chart_area(sz: Vector2) -> Rect2:
-	return Rect2(70.0, 92.0, maxf(240.0, sz.x - 140.0), maxf(240.0, sz.y - 250.0))
+	var safe: Rect2 = safe_rect(sz)
+	var strip_h: float = clampf(safe.size.y * 0.24, STRIP_MIN, STRIP_MAX)
+	var top: float = maxf(safe.position.y + 8.0, PLATE_TOP)
+	var h: float = safe.end.y - top - strip_h - STRIP_GAP
+	return Rect2(safe.position.x, top, safe.size.x, maxf(120.0, h))
 
 func chart_strip(sz: Vector2) -> Rect2:
 	var area: Rect2 = chart_area(sz)
-	var y: float = area.end.y + 12.0
-	return Rect2(70.0, y, maxf(240.0, sz.x - 140.0), maxf(96.0, sz.y - y - 8.0))
+	var safe: Rect2 = safe_rect(sz)
+	var y: float = area.end.y + STRIP_GAP
+	return Rect2(safe.position.x, y, safe.size.x, maxf(STRIP_MIN * 0.8, safe.end.y - y))
+
+## The HUD rects the chart has to keep clear of, with the flag that says whether the chart
+## left them on screen. In game the button/joystick rects come from the HUD itself; the
+## top bar, the help button and the minimap are the HUD's own fixed geometry.
+func hud_rects(sz: Vector2) -> Array:
+	if not hud_rects_override.is_empty():
+		return hud_rects_override.duplicate(true)
+	var hud_on: bool = false
+	var h: Variant = _hud()
+	if h != null:
+		hud_on = bool(h.get("visible"))
+	var out: Array = [
+		{"name": "top_bar", "rect": [0.0, 0.0, sz.x, HUD_TOP], "hidden": not hud_on},
+		{"name": "help", "rect": [16.0, 62.0, 56.0, 56.0], "hidden": not hud_on},
+		{"name": "minimap", "rect": [sz.x - 144.0, 62.0, 132.0, 132.0], "hidden": not hud_on},
+	]
+	if h != null and h.has_method("touch_rects"):
+		var tr: Variant = h.call("touch_rects")
+		if tr is Dictionary:
+			for k in (tr as Dictionary).keys():
+				var r: Variant = (tr as Dictionary)[k]
+				if not (r is Array) or (r as Array).size() < 4:
+					continue
+				var a: Array = r
+				out.append({"name": String(k),
+					"rect": [float(a[0]), float(a[1]), float(a[2]), float(a[3])],
+					"hidden": not hud_on})
+	var card: Variant = _card()
+	if card != null and card.has_method("state"):
+		var cst: Variant = card.call("state")
+		if cst is Dictionary and (cst as Dictionary).has("panel_rect"):
+			var pr: Array = (cst as Dictionary)["panel_rect"]
+			if pr.size() >= 4:
+				out.append({"name": "tutorial_card",
+					"rect": [float(pr[0]), float(pr[1]), float(pr[2]), float(pr[3])],
+					"hidden": not bool(card.call("is_open"))})
+	return out
+
+## Names of the HUD rects that would sit on the chart's interactive plate.
+func hud_overlap(sz: Vector2 = Vector2.ZERO) -> Array:
+	if sz.x < 10.0:
+		sz = view_size()
+	var plate: Rect2 = chart_area(sz)
+	var out: Array = []
+	for h in hud_rects(sz):
+		var hd: Dictionary = h
+		if bool(hd.get("hidden", false)):
+			continue
+		var r := Rect2(float(hd["rect"][0]), float(hd["rect"][1]), float(hd["rect"][2]), float(hd["rect"][3]))
+		if r.intersects(plate):
+			out.append(String(hd.get("name", "?")))
+	return out
+
 
 func legend_rect(strip: Rect2) -> Rect2:
 	return Rect2(strip.position.x, strip.position.y, minf(720.0, strip.size.x * 0.62), strip.size.y)
@@ -271,7 +664,7 @@ func port_points(area: Rect2) -> Array:
 			col = C_NAVAL
 		out.append({
 			"id": String(pd.get("id", "")), "name": String(pd.get("name", "?")),
-			"pos": sp, "colour": col, "dist": player_pos.distance_to(wpos),
+			"pos": sp, "wpos": wpos, "colour": col, "dist": player_pos.distance_to(wpos),
 			"type": String(pd.get("type", "port")),
 		})
 	out.sort_custom(func(a, b): return float(a["dist"]) < float(b["dist"]))
@@ -478,7 +871,9 @@ func clipped_segments(pts: Array, dash: float, gap: float) -> Array:
 			var pat: float = fposmod(walked + t, period)
 			if pat < d:
 				var take: float = minf(d - pat, seg - t)
-				out.append([a + dirv * t, a + dirv * (t + take)])
+				# a sub-pixel stub at a clip boundary reads as noise, not as a dash
+				if take >= 1.0:
+					out.append([a + dirv * t, a + dirv * (t + take)])
 				t += take
 			else:
 				t += minf(period - pat, seg - t)
@@ -507,7 +902,8 @@ func _nice_distance(raw_m: float) -> float:
 		mult = 2.0
 	return mult * base
 
-## "You are here": a needle that points where the bow points, plus a heading ring.
+## "You are here": a needle that points where the bow points, a heading ring, and the
+## published heading line — 2 px wide, 60 px long, running forward from the bow tip.
 func marker_geometry(centre: Vector2, heading: float) -> Dictionary:
 	var dir := Vector2(sin(heading), -cos(heading))
 	var side := Vector2(-dir.y, dir.x)
@@ -518,9 +914,13 @@ func marker_geometry(centre: Vector2, heading: float) -> Dictionary:
 	var hull := PackedVector2Array([tip, tail_l, notch, tail_r])
 	var box := Rect2(centre - Vector2(20.0, 20.0), Vector2(40.0, 40.0))
 	var deg: float = fposmod(rad_to_deg(heading), 360.0)
+	var line_a: Vector2 = tip
+	var line_b: Vector2 = tip + dir * HEADING_LEN
 	return {
 		"pos": centre, "dir": dir, "tip": tip, "hull": hull, "box": box,
 		"heading": heading, "heading_deg": deg,
+		"heading_line": [line_a.x, line_a.y, line_b.x, line_b.y],
+		"heading_line_w": HEADING_W, "heading_line_len": HEADING_LEN,
 		"compass": "%s %03d°" % [_compass_point(deg), int(round(deg)) % 360],
 	}
 
@@ -528,6 +928,98 @@ func _compass_point(deg: float) -> String:
 	var names: Array = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
 	var idx: int = int(round(fposmod(deg, 360.0) / 45.0)) % 8
 	return String(names[idx])
+
+## Contacts on the plate: ships that are not ours, with the payload the label needs.
+func enemy_points(area: Rect2) -> Array:
+	var out: Array = []
+	var sc: float = px_per_m(area)
+	var centre: Vector2 = chart_centre(area)
+	for i in enemies.size():
+		var ed: Dictionary = enemies[i]
+		var wpos: Vector2 = ed.get("pos", Vector2.ZERO)
+		var sp: Vector2 = centre + (wpos - player_pos) * sc
+		if not area.grow(8.0).has_point(sp):
+			continue
+		var kind: String = String(ed.get("kind", "sail"))
+		var nm: String = String(ed.get("name", ""))
+		if nm == "":
+			nm = "Naval sail" if bool(ed.get("naval", false)) else ("Pirate sail" if kind == "pirate" else "Sail")
+		out.append({
+			"id": String(ed.get("id", "e%d" % i)), "name": nm, "kind": kind,
+			"pos": sp, "wpos": wpos, "heading": float(ed.get("heading", 0.0)),
+			"def_id": String(ed.get("def_id", "sloop")), "naval": bool(ed.get("naval", false)),
+		})
+	return out
+
+## Wrecks and abandoned cargo: the corpse marker and the active treasure chart both draw
+## here, so the two never disagree about where the player's stuff is.
+func wreck_points(area: Rect2) -> Array:
+	var out: Array = []
+	var sc: float = px_per_m(area)
+	var centre: Vector2 = chart_centre(area)
+	var list: Array = wrecks_override.duplicate()
+	if list.is_empty():
+		var pl: Dictionary = _player()
+		var corpse: Variant = pl.get("corpse", null)
+		if corpse is Dictionary:
+			list.append({"pos": (corpse as Dictionary).get("pos", Vector2.ZERO),
+				"gold": int((corpse as Dictionary).get("gold", 0)), "name": "wreck", "kind": "wreck"})
+		var amap: Variant = pl.get("active_map", null)
+		if amap is Dictionary and not bool((amap as Dictionary).get("dug", false)):
+			list.append({"pos": (amap as Dictionary).get("pos", Vector2.ZERO),
+				"gold": 0, "name": "cargo", "kind": "cargo"})
+	for i in list.size():
+		var wd: Dictionary = list[i]
+		var wpos: Vector2 = wd.get("pos", Vector2.ZERO)
+		var sp: Vector2 = centre + (wpos - player_pos) * sc
+		if not area.grow(8.0).has_point(sp):
+			continue
+		var gold: int = int(wd.get("gold", 0))
+		var wkind: String = String(wd.get("kind", "wreck"))
+		out.append({
+			"id": String(wd.get("id", "w%d" % i)), "pos": sp, "wpos": wpos, "kind": wkind,
+			"name": String(wd.get("name", wkind)), "gold": gold,
+			"text": ("wreck %dg" % gold) if wkind == "wreck" and gold > 0 else wkind,
+		})
+	return out
+
+## 14 px labels for every marker on the plate. They are computed for all contacts and
+## drawn for the one under the finger, so a tap turns a 6 px icon into a name.
+func marker_labels(area: Rect2, mk: Dictionary) -> Array:
+	var out: Array = []
+	var labels: Array = [
+		{"kind": "ship", "id": "you", "pos": mk["pos"], "wpos": player_pos,
+			"text": "YOU  " + String(mk["compass"]), "tint": Color(0.96, 0.88, 0.55)},
+	]
+	for e in enemy_points(area):
+		var ed: Dictionary = e
+		labels.append({"kind": "enemy", "id": String(ed["id"]), "pos": ed["pos"],
+			"wpos": ed["wpos"], "text": String(ed["name"]).to_upper(), "tint": C_ENEMY})
+	for w in wreck_points(area):
+		var wd: Dictionary = w
+		labels.append({"kind": "wreck", "id": String(wd["id"]), "pos": wd["pos"],
+			"wpos": wd["wpos"], "text": String(wd["text"]).to_upper(), "tint": C_WRECK})
+	for item in labels:
+		var d: Dictionary = item
+		var tw: float = _text_w(String(d["text"]), FONT_MARK) + 12.0
+		var h: float = float(FONT_MARK) + 6.0
+		var r := Rect2((d["pos"] as Vector2) + Vector2(11.0, -h * 0.5), Vector2(tw, h))
+		var inner: Rect2 = area.grow(-2.0)
+		if not inner.encloses(r):
+			r.position = (inner.end - r.size).clamp(inner.position, inner.end - r.size)
+		var shown: bool = hover.get("kind", "") == String(d["kind"]) and hover.get("id", "") == String(d["id"])
+		out.append({
+			"kind": String(d["kind"]), "id": String(d["id"]), "text": String(d["text"]),
+			"font": FONT_MARK, "rect": [r.position.x, r.position.y, r.size.x, r.size.y],
+			"shown": shown, "pos": [(d["pos"] as Vector2).x, (d["pos"] as Vector2).y],
+			"tint": d["tint"],
+		})
+	return out
+
+## The row that reports the course the player just set: port name, metres, bearing, ETA.
+func summary_rect(area: Rect2) -> Rect2:
+	var w: float = minf(520.0, area.size.x - 24.0)
+	return Rect2(area.position + Vector2(12.0, area.size.y - 46.0), Vector2(w, 34.0))
 
 ## Everything the chart needs, computed once per draw and published by state().
 func layout(sz: Vector2 = Vector2.ZERO) -> Dictionary:
@@ -544,17 +1036,19 @@ func layout(sz: Vector2 = Vector2.ZERO) -> Dictionary:
 	var marker: Dictionary = marker_geometry(chart_centre(area), player_heading)
 	var scale: Dictionary = scale_bar(area, range_m)
 	var legend: Array = legend_layout(lg)
+	var marks: Array = marker_labels(area, marker)
 	var min_font: int = 99
 	for l in labels:
 		min_font = mini(min_font, int((l as Dictionary)["font"]))
 	if labels.is_empty():
 		min_font = FONT_LABEL
 	return {
-		"size": sz, "area": area, "strip": strip,
+		"size": sz, "area": area, "strip": strip, "safe": safe_rect(sz),
 		"legend_panel": lg, "scale_panel": sp,
 		"legend": legend, "labels": labels, "bands": bands,
 		"routes": route_out, "marker": marker, "scale": scale,
 		"ports": pts, "font_min": min_font,
+		"marker_labels": marks, "summary": summary_rect(area),
 	}
 
 ## Published for the test bridge and the headless suite. Pass a size to describe a
@@ -596,11 +1090,48 @@ func state(sz: Vector2 = Vector2.ZERO) -> Dictionary:
 	for p in L["ports"]:
 		var pd: Dictionary = p
 		pts_out.append({"id": String(pd["id"]), "name": String(pd["name"]),
-			"pos": [pd["pos"].x, pd["pos"].y]})
+			"pos": [pd["pos"].x, pd["pos"].y],
+			"wpos": [pd["wpos"].x, pd["wpos"].y], "dist": float(pd["dist"]),
+			"type": String(pd["type"])})
+	var marks_out: Array = []
+	for m in L["marker_labels"]:
+		var md: Dictionary = m
+		marks_out.append({"kind": String(md["kind"]), "id": String(md["id"]),
+			"text": String(md["text"]), "font": int(md["font"]), "rect": md["rect"],
+			"shown": bool(md["shown"]), "pos": md["pos"]})
+	var area: Rect2 = L["area"]
+	var safe: Rect2 = L["safe"]
+	var summ: Rect2 = L["summary"]
+	var close_r: Rect2 = close_rect(L["size"])
+	var card_info: Dictionary = {"attached": false, "open": false, "hidden": false, "rect": []}
+	var card: Variant = _card()
+	if card != null and card.has_method("state"):
+		var cst: Variant = card.call("state")
+		if cst is Dictionary:
+			card_info = {
+				"attached": true,
+				"open": bool(card.call("is_open")),
+				"hidden": _card_was_open,
+				"rect": (cst as Dictionary).get("panel_rect", []),
+			}
 	return {
 		"open": is_open(),
 		"size": [L["size"].x, L["size"].y],
-		"area": [L["area"].position.x, L["area"].position.y, L["area"].size.x, L["area"].size.y],
+		"area": [area.position.x, area.position.y, area.size.x, area.size.y],
+		"safe_rect": [safe.position.x, safe.position.y, safe.size.x, safe.size.y],
+		"interactive_rect": [area.position.x, area.position.y, area.size.x, area.size.y],
+		"strip": [L["strip"].position.x, L["strip"].position.y, L["strip"].size.x, L["strip"].size.y],
+		"close": [close_r.position.x, close_r.position.y, close_r.size.x, close_r.size.y],
+		"edge_margin": EDGE_MARGIN,
+		"hud_rects": hud_rects(L["size"]),
+		"hud_overlap": hud_overlap(L["size"]),
+		"modal": {
+			"hud_hidden": not _hud_visible_now(),
+			"card_hidden": not bool(card_info.get("open", false)) and bool(card_info.get("hidden", false)),
+			"card_attached": bool(card_info.get("attached", false)),
+			"takes_input": root != null and root.mouse_filter == Control.MOUSE_FILTER_STOP,
+		},
+		"tutorial_card": card_info,
 		"range_m": range_m,
 		"legend": L["legend"],
 		"labels": labels_out,
@@ -608,6 +1139,11 @@ func state(sz: Vector2 = Vector2.ZERO) -> Dictionary:
 		"bands": bands_out,
 		"routes": routes_out,
 		"ports": pts_out,
+		"marker_labels": marks_out,
+		"marker_font_min": FONT_MARK,
+		"summary_rect": [summ.position.x, summ.position.y, summ.size.x, summ.size.y],
+		"course": course_summary.duplicate(true),
+		"hover": hover.duplicate(true),
 		"marker": {
 			"pos": [mk["pos"].x, mk["pos"].y],
 			"heading": float(mk["heading"]),
@@ -615,12 +1151,22 @@ func state(sz: Vector2 = Vector2.ZERO) -> Dictionary:
 			"compass": String(mk["compass"]),
 			"tip": [mk["tip"].x, mk["tip"].y],
 			"rect": [mk["box"].position.x, mk["box"].position.y, mk["box"].size.x, mk["box"].size.y],
+			"heading_line": mk["heading_line"],
+			"heading_line_w": float(mk["heading_line_w"]),
+			"heading_line_len": float(mk["heading_line_len"]),
 		},
 		"scale": {
 			"m": float(sc["m"]), "px": float(sc["px"]),
 			"label": String(sc["label"]), "px_per_m": float(sc["px_per_m"]),
 		},
 	}
+
+func _hud_visible_now() -> bool:
+	var h: Variant = _hud()
+	if h == null:
+		return true
+	return bool(h.get("visible"))
+
 
 # ------------------------------------------------------------------------- drawing
 
@@ -631,8 +1177,10 @@ func _draw_chart() -> void:
 	var L: Dictionary = layout(c.size)
 	var sz: Vector2 = L["size"]
 	var area: Rect2 = L["area"]
-	c.draw_rect(Rect2(Vector2.ZERO, sz), C_PARCH)
-	c.draw_rect(area, Color(0.06, 0.09, 0.10, 0.95))
+	# Opaque: the old parchment was 96 % alpha, so the top bar and the tutorial card
+	# ghosted through the chart and read as if they were on top of it.
+	c.draw_rect(Rect2(Vector2.ZERO, sz), C_BACKDROP)
+	c.draw_rect(area, Color(0.06, 0.09, 0.10, 1.0))
 	_draw_grid(c, area, L["scale"]["px_per_m"])
 	if world != null:
 		_draw_land(c, area)
@@ -641,9 +1189,11 @@ func _draw_chart() -> void:
 	_draw_ports(c, L["ports"], L["labels"])
 	_draw_enemies(c, area, L["scale"]["px_per_m"])
 	_draw_marker(c, L["marker"])
+	_draw_marker_labels(c, L["marker_labels"])
 	_draw_gold(c, area, L["scale"]["px_per_m"])
 	_draw_north(c, area)
 	c.draw_rect(area, C_GOLD, false, 1.5)
+	_draw_course_row(c, L)
 	_draw_scale_bar(c, L["scale_panel"], L["scale"])
 	_draw_header(c, L)
 	_draw_legend(c, L["legend_panel"], L["legend"])
@@ -754,20 +1304,16 @@ func _draw_ports(c: CanvasItem, pts: Array, labels: Array) -> void:
 		c.draw_string(_font, box.position + Vector2(2, 12), String(ld["name"]),
 			HORIZONTAL_ALIGNMENT_LEFT, -1, int(ld["font"]), C_TEXT)
 
-func _draw_enemies(c: CanvasItem, area: Rect2, sc: float) -> void:
-	var centre: Vector2 = chart_centre(area)
-	for e in enemies:
+func _draw_enemies(c: CanvasItem, area: Rect2, _sc: float) -> void:
+	for e in enemy_points(area):
 		var ed: Dictionary = e
-		var es: Vector2 = centre + (ed["pos"] - player_pos) * sc
-		if not area.has_point(es):
-			continue
 		var col2: Color = C_NAVAL if bool(ed.get("naval", false)) else Color(0.78, 0.62, 0.34)
 		if String(ed.get("kind", "")) == "pirate":
 			col2 = C_ENEMY
-		_draw_hull(c, es, float(ed.get("heading", 0.0)), String(ed.get("def_id", "sloop")), col2, sc)
+		_draw_hull(c, ed["pos"], float(ed.get("heading", 0.0)), String(ed.get("def_id", "sloop")), col2, _sc)
 
-## Own marker: one shape only (the old chart drew a hull AND a triangle on top of each
-## other), with the heading needle and the compass label beside it.
+## Own marker: the hull arrow, the 19 px needle and the 60 px heading line (2 px), plus
+## the 14 px "YOU N 000°" plate under it.
 func _draw_marker(c: CanvasItem, mk: Dictionary) -> void:
 	var centre: Vector2 = mk["pos"]
 	var dir: Vector2 = mk["dir"]
@@ -785,34 +1331,75 @@ func _draw_marker(c: CanvasItem, mk: Dictionary) -> void:
 	outline.append(outline[0])
 	c.draw_polyline(outline, C_GOLD, 1.6)
 	c.draw_line(centre, mk["tip"], C_GOLD, 1.4)
-	c.draw_string(_font, centre + Vector2(-70.0, 34.0), "YOU  " + String(mk["compass"]),
-		HORIZONTAL_ALIGNMENT_CENTER, 140, FONT_TINY, Color(0.96, 0.88, 0.55, 0.95))
+	# the heading itself, as a line the eye can follow: 2 px wide, 60 px long
+	var hl: Array = mk["heading_line"]
+	c.draw_line(Vector2(float(hl[0]), float(hl[1])), Vector2(float(hl[2]), float(hl[3])),
+		Color(0.98, 0.86, 0.42, 0.9), float(mk["heading_line_w"]))
+	# no permanent "YOU" plate here: it collided with the wreck/contact labels around the
+	# marker. The 14 px name plate is drawn on hover, and the compass reads in the header.
 
-func _draw_gold(c: CanvasItem, area: Rect2, sc: float) -> void:
-	var centre: Vector2 = chart_centre(area)
-	var pl: Dictionary = _player()
-	# active treasure chart
-	var amap: Variant = pl.get("active_map", null)
-	if amap is Dictionary and not bool((amap as Dictionary).get("dug", false)):
-		var apos: Vector2 = (amap as Dictionary).get("pos", Vector2.ZERO)
-		var ap: Vector2 = centre + (apos - player_pos) * sc
-		if area.has_point(ap):
+## The 14 px name plate for whichever marker the finger is on.
+func _draw_marker_labels(c: CanvasItem, marks: Array) -> void:
+	for m in marks:
+		var md: Dictionary = m
+		if not bool(md.get("shown", false)):
+			continue
+		var r := Rect2(float(md["rect"][0]), float(md["rect"][1]), float(md["rect"][2]), float(md["rect"][3]))
+		c.draw_rect(r, Color(0.03, 0.05, 0.06, 0.9))
+		c.draw_rect(r, Color(0.95, 0.82, 0.40, 0.45), false, 1.0)
+		c.draw_string(_font, r.position + Vector2(6, r.size.y - 5.0), String(md["text"]),
+			HORIZONTAL_ALIGNMENT_LEFT, -1, int(md["font"]), md["tint"])
+
+## The course row: what a tap on a port produced, or the hint that a tap does something.
+func _draw_course_row(c: CanvasItem, L: Dictionary) -> void:
+	var r: Rect2 = L["summary"]
+	c.draw_rect(Rect2(r.position + Vector2(2.0, 2.0), r.size), Color(0, 0, 0, 0.35))
+	c.draw_rect(r, Color(0.05, 0.08, 0.09, 0.94))
+	c.draw_rect(r, Color(0.85, 0.69, 0.29, 0.55), false, 1.0)
+	if course_summary.is_empty():
+		c.draw_string(_font, r.position + Vector2(12, 23), "TAP A PORT TO SET A COURSE",
+			HORIZONTAL_ALIGNMENT_LEFT, -1, FONT_LABEL, Color(0.95, 0.82, 0.40, 0.95))
+		return
+	var line: String = "%s   ·   %s m   ·   %s   ·   ETA %s" % [
+		String(course_summary.get("name", "")),
+		_thousands(float(course_summary.get("dist_m", 0.0))),
+		String(course_summary.get("bearing", "")),
+		String(course_summary.get("eta_text", "")),
+	]
+	c.draw_string(_font, r.position + Vector2(12, 23), "COURSE", HORIZONTAL_ALIGNMENT_LEFT, -1, FONT_LABEL, C_GOLD)
+	c.draw_string(_font_bold, r.position + Vector2(74, 23), line, HORIZONTAL_ALIGNMENT_LEFT, -1, FONT_LABEL, C_TEXT)
+
+## 1240 -> "1 240": metres read faster with the thousands split.
+func _thousands(v: float) -> String:
+	var n: int = int(round(v))
+	var s: String = str(absi(n))
+	var out: String = ""
+	var count: int = 0
+	for i in range(s.length() - 1, -1, -1):
+		out = s[i] + out
+		count += 1
+		if count % 3 == 0 and i > 0:
+			out = " " + out
+	return ("-" if n < 0 else "") + out
+
+
+func _draw_gold(c: CanvasItem, area: Rect2, _sc: float) -> void:
+	# treasure chart = ringed X, wreck = crossed sticks, both 14 px labelled
+	for w in wreck_points(area):
+		var wd: Dictionary = w
+		var wp: Vector2 = wd["pos"]
+		if String(wd.get("kind", "wreck")) == "cargo":
 			var pr: float = 9.0
-			c.draw_arc(ap, pr, 0.0, TAU, 20, Color(0.95, 0.8, 0.3), 2.0)
-			c.draw_line(ap + Vector2(-pr - 4, 0), ap + Vector2(pr + 4, 0), Color(0.95, 0.8, 0.3), 1.5)
-			c.draw_line(ap + Vector2(0, -pr - 4), ap + Vector2(0, pr + 4), Color(0.95, 0.8, 0.3), 1.5)
-			c.draw_string(_font, ap + Vector2(13, 4), "X  %dm" % int(player_pos.distance_to(apos)),
-				HORIZONTAL_ALIGNMENT_LEFT, -1, FONT_TINY, Color(0.95, 0.85, 0.5))
-	# wreck marker (souls-like corpse)
-	var corpse: Variant = pl.get("corpse", null)
-	if corpse is Dictionary:
-		var cpos: Vector2 = (corpse as Dictionary).get("pos", Vector2.ZERO)
-		var cp: Vector2 = centre + (cpos - player_pos) * sc
-		if area.has_point(cp):
-			c.draw_line(cp + Vector2(-6, -6), cp + Vector2(6, 6), C_WRECK, 2.5)
-			c.draw_line(cp + Vector2(6, -6), cp + Vector2(-6, 6), C_WRECK, 2.5)
-			c.draw_string(_font, cp + Vector2(9, 4), "wreck %dg" % int((corpse as Dictionary).get("gold", 0)),
-				HORIZONTAL_ALIGNMENT_LEFT, -1, FONT_TINY, Color(0.85, 0.6, 0.45))
+			c.draw_arc(wp, pr, 0.0, TAU, 20, Color(0.95, 0.8, 0.3), 2.0)
+			c.draw_line(wp + Vector2(-pr - 4, 0), wp + Vector2(pr + 4, 0), Color(0.95, 0.8, 0.3), 1.5)
+			c.draw_line(wp + Vector2(0, -pr - 4), wp + Vector2(0, pr + 4), Color(0.95, 0.8, 0.3), 1.5)
+			c.draw_string(_font, wp + Vector2(13, 5), "X  %dm" % int(player_pos.distance_to(wd["wpos"])),
+				HORIZONTAL_ALIGNMENT_LEFT, -1, FONT_MARK, Color(0.95, 0.85, 0.5))
+		else:
+			c.draw_line(wp + Vector2(-6, -6), wp + Vector2(6, 6), C_WRECK, 2.5)
+			c.draw_line(wp + Vector2(6, -6), wp + Vector2(-6, 6), C_WRECK, 2.5)
+			c.draw_string(_font, wp + Vector2(10, 5), String(wd["text"]),
+				HORIZONTAL_ALIGNMENT_LEFT, -1, FONT_MARK, Color(0.85, 0.6, 0.45))
 
 ## A metre bar: ticks at both ends and at the middle, the distance written above it.
 func _draw_scale_bar(c: CanvasItem, panel: Rect2, sc: Dictionary) -> void:
@@ -840,14 +1427,21 @@ func _draw_north(c: CanvasItem, area: Rect2) -> void:
 
 func _draw_header(c: CanvasItem, L: Dictionary) -> void:
 	var area: Rect2 = L["area"]
+	var sz: Vector2 = L["size"]
 	var region: String = "Open Sea"
 	if world != null:
 		region = String(world.region(player_pos.x, player_pos.y).get("name", "Open Sea"))
-	c.draw_string(_font_bold, Vector2(area.position.x, 58), "CHART", HORIZONTAL_ALIGNMENT_LEFT, -1, 24, C_GOLD)
-	c.draw_string(_font, Vector2(area.position.x + 100, 56), "%s   ·   %0.0f m across" % [region, range_m],
+	# the header band sits between the HUD top bar (56) and the plate (96)
+	var base: float = area.position.y - 12.0
+	c.draw_string(_font_bold, Vector2(area.position.x, base), "CHART", HORIZONTAL_ALIGNMENT_LEFT, -1, 24, C_GOLD)
+	var sub: String = "%s   ·   %0.0f m across   ·   YOU %s" % [region, range_m, String(L["marker"]["compass"])]
+	c.draw_string(_font, Vector2(area.position.x + 100, base - 2), sub,
 		HORIZONTAL_ALIGNMENT_LEFT, -1, 14, C_MUTED)
-	# stops left of the 64 px close button in the top-right corner
-	c.draw_string(_font, Vector2(area.end.x - 280, 56), "M / ESC to close", HORIZONTAL_ALIGNMENT_RIGHT, 180, 13, C_MUTED)
+	# stops left of the 64 px close button (which ends 28 px in from the right edge)
+	var hint_w: float = 190.0
+	var hint_x: float = sz.x - CLOSE_INSET - CLOSE_SIZE - hint_w - 12.0
+	c.draw_string(_font, Vector2(hint_x, base - 2), "M / ESC to close", HORIZONTAL_ALIGNMENT_RIGHT,
+		hint_w, 13, C_MUTED)
 
 func _draw_legend(c: CanvasItem, panel: Rect2, legend: Array) -> void:
 	c.draw_rect(panel, Color(0.05, 0.08, 0.09, 0.9))

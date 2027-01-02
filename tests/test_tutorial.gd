@@ -9,7 +9,6 @@ extends SceneTree
 
 const Tutorial = preload("res://scripts/quest/tutorial.gd")
 const Screen = preload("res://scripts/ui/tutorial_screen.gd")
-const Boarding = preload("res://scripts/combat/boarding.gd")
 
 const IDS := ["throttle", "helm_course", "wind_rose", "chart_course", "provisions",
 	"engage", "broadside", "prize"]
@@ -729,23 +728,36 @@ func _test_screen() -> void:
 
 # ---------------------------------------------------------------- card text vs check
 # HIGH 3: the card has to say what the check wants. Step 6 used to promise "BOARD or your
-# guns" while `engaged` could only ever come from a duel or a grapple, and step 8 used to
-# say "press BOARD" while a live deck fight passed it.
+# guns" while `engaged` could only ever come from a duel, and the sea guns could not open
+# one; the card now names the button that really opens the fight (ENGAGE inside 400 m) and
+# step 8 asks for a decided deck fight, which is what its check reads.
 
 func _test_card_text_matches_check() -> void:
 	var steps: Array = Tutorial.new().steps()
 	var e6: Dictionary = steps[5]
 	var txt6: String = String(e6["text"])
 	var tgt6: String = String(e6["target"])
-	ok(txt6.to_lower().find("board") != -1, "step 6 card names BOARD as the way in")
-	ok(txt6.find("70") != -1, "step 6 card names the grapple range the game uses")
+	ok(txt6.to_lower().find("board") != -1, "step 6 card names BOARD as the control")
+	ok(txt6.to_lower().find("engage") != -1, "step 6 card names the ENGAGE label inside range")
+	ok(txt6.find("400") != -1, "step 6 card names the 400 m the check uses")
+	ok(txt6.find("70") == -1, "step 6 card no longer speaks the dead 70 m grapple range")
+	ok(txt6.to_lower().find("side view") != -1, "step 6 card says the fight moves to the side view")
 	ok(txt6.to_lower().find("your guns") == -1, "step 6 card no longer promises the guns as the engagement")
+	ok(txt6.to_lower().find("port") == -1 and txt6.find("STBD") == -1,
+		"step 6 card does not send the player to the removed sea guns")
 	ok(tgt6.to_lower().find("auto-helm") != -1, "step 6 target names the AUTO-HELM hand-off")
+	ok(tgt6.find("400") != -1, "step 6 target names the 400 m range")
 	ok(txt6.to_lower().find("auto-helm") != -1, "step 6 text names the AUTO-HELM hand-off")
 	ok(txt6.to_lower().find("faster") != -1, "step 6 tells the player she is the slower hull")
+	var e7: Dictionary = steps[6]
+	ok(String(e7["text"]).to_lower().find("fire") != -1,
+		"step 7 card names FIRE, the control the broadside check reads")
+	ok(String(e7["text"]).to_lower().find("port") == -1 and String(e7["text"]).find("STBD") == -1,
+		"step 7 card does not mention PORT/STBD, which no longer fire")
 	var e8: Dictionary = steps[7]
 	ok(String(e8["text"]).to_lower().find("repulsed") != -1, "step 8 card says a repulsed board takes nothing")
 	ok(String(e8["text"]).to_lower().find("win") != -1, "step 8 card asks for a won deck fight")
+	ok(String(e8["text"]).to_lower().find("grapple") != -1, "step 8 card names the GRAPPLE label")
 	ok(String(e8["target"]).to_lower().find("win") != -1, "step 8 target asks for the win, not the grapple")
 	# the check agrees with the text: a grapple under way is progress, a win is the pass
 	var t = Tutorial.new()
@@ -816,17 +828,41 @@ func _test_main_wiring() -> void:
 	ok(c0.has("boarding_won"), "wiring: the live ctx publishes boarding_won")
 	ok(typeof(c0.get("boarding_won", null)) == TYPE_BOOL, "wiring: boarding_won is a bool")
 	ok(bool(c0.get("boarding_won", true)) == false, "wiring: no deck fight won at boot")
-	# a repulse must not latch, a won deck fight must
-	main._tut_boarding_won = false
-	main._boarding_target = null
-	main._boarding = Boarding.new([], main.sim.crew_alive(), 1.0)
-	main._boarding_step(0.01)
-	ok(not main._tut_boarding_won, "wiring: a repulsed board does not set boarding_won")
-	ok(main._boarding == null, "wiring: the repulse ends the grapple")
-	ok(not bool(main._tutorial_ctx(0.1).get("boarding_won", true)), "wiring: the ctx still reads false after a repulse")
-	main._boarding = Boarding.new(main.sim.crew_alive(), [], 1.0)
-	main._boarding_step(0.01)
-	ok(main._tut_boarding_won, "wiring: a won deck fight sets boarding_won")
+	# the deck is carried inside the side-view duel now (there is no sea-side boarding),
+	# so both outcomes are driven through duel.boarding_round + main._watch_duel —
+	# which is exactly what the frame loop calls while the action is open.
+	var foe0 = _living_tutorial_foes()[0] if _living_tutorial_foes().size() > 0 else null
+	ok(foe0 != null, "wiring: there is a lesson hull to grapple")
+	if foe0 != null:
+		main.sim.ship.pos = (foe0.sim.ship.pos as Vector2) + Vector2(20.0, 0.0)
+		main._open_duel(foe0)
+		ok(main.duel != null, "wiring: ENGAGE opens the side-view duel")
+		ok(float(main.duel.state().get("range", 0.0)) <= 25.0 + 0.001,
+			"wiring: a 20 m ENGAGE arrives at point-blank range",
+			"%.1f m" % float(main.duel.state().get("range", 0.0)))
+		var g: Dictionary = main.duel.grapple()
+		ok(bool(g.get("ok", false)) and main.duel.grappled(), "wiring: the grapple locks the hulls")
+		# an empty deck cannot carry anything: nothing latches
+		var crew_bak: Array = main.sim.ship["crew"]
+		main.sim.ship["crew"] = []
+		main.duel.boarding_round(0.25)
+		main._watch_duel(main.duel.state())
+		ok(not main._tut_boarding_won, "wiring: a repulsed board does not set boarding_won")
+		ok(not bool(main._tutorial_ctx(0.1).get("boarding_won", true)), "wiring: the ctx still reads false after a repulse")
+		# a carried deck does
+		main.sim.ship["crew"] = crew_bak
+		(foe0.sim.ship as Dictionary)["crew"] = []
+		var carried: Dictionary = main.duel.boarding_round(0.25)
+		main._watch_duel(main.duel.state())
+		ok(String(carried.get("winner", "")) == "me" or main._tut_boarding_won,
+			"wiring: the duel carries the deck against an empty one", String(carried.get("winner", "")))
+		ok(main._tut_boarding_won, "wiring: a won deck fight sets boarding_won")
+		main.duel = null
+		if main.combat != null:
+			main.combat.close()
+		# the rest of this suite reads the chase from ~300 m (the tip test needs her
+		# outside 120 m), so put the ship back where the engage test left her
+		main.sim.ship.pos = (foe0.sim.ship.pos as Vector2) + Vector2(300.0, 0.0)
 	ok(bool(main._tutorial_ctx(0.1).get("boarding_won", false)), "wiring: the ctx publishes the won boarding")
 	# and that same ctx is what closes step 8 in the mission module
 	var t8 = Tutorial.new()

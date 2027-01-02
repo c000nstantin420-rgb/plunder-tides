@@ -397,7 +397,7 @@ func tick(dt: float) -> Dictionary:
 
 
 ## { "open": bool, "buttons": { ID: [x, y, w, h] }, ... } — the controls on
-## screen right now (FIRE, CHAIN, GRAPE, BOARD, GRAPPLE, TAKE, CEASE, X) plus
+## screen right now (FIRE, CHAIN, GRAPE, BOARD, GRAPPLE, TAKE, BREAK OFF, X) plus
 ## the effect counters the tests read.
 func state() -> Dictionary:
 	var buttons: Dictionary = {}
@@ -548,12 +548,20 @@ func _make_buttons() -> void:
 		["board", "BOARD", true],
 		["grapple", "GRAPPLE", true],
 		["take", "TAKE", true],
-		["cease", "CEASE", false],
+		# The way out of a fight you are losing. The id stays "cease" (the tests and the
+		# web bridge address the control by id), but it is labelled with what it does:
+		# main's `_break_off` then separates the two hulls 180..260 m and starts the
+		# 12 s gun reload, so the loss of the fight is survivable.
+		["cease", "BREAK OFF", false],
 		["x", "X", false]
 	]
 	for s in specs:
 		var id: String = String(s[0])
 		var btn := _mk_btn(String(s[1]), bool(s[2]))
+		if id == "cease":
+			# the longest label in the band: 15 px keeps "BREAK OFF" whole on an 88 px
+			# phone button while the rest of the band stays at 19.
+			btn.add_theme_font_size_override("font_size", 15)
 		btn.name = "%s_btn" % id.capitalize()
 		btn.pressed.connect(_act.bind(id))
 		_btns[id] = btn

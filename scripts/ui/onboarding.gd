@@ -56,7 +56,7 @@ const STEPS := [
 	{
 		"id": "board",
 		"title": "BOARD & ENGAGE",
-		"text": "Alongside a prize, BOARD grapples her.",
+		"text": "Inside 400 m BOARD reads ENGAGE and opens the side fight.",
 		"target": "board_button",
 	},
 	{

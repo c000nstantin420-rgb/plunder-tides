@@ -34,7 +34,7 @@ var joy: Control
 var joy_vec: Vector2 = Vector2.ZERO
 var joy_center: Vector2
 var joy_radius: float = 76.0
-var fire_flags: Dictionary = {"port": false, "stbd": false, "board": false, "pump": false}
+var fire_flags: Dictionary = {"board": false, "pump": false}
 var _touch_btns: Dictionary = {}      # id -> Button, published to the web test bridge
 var _bust_cache: Dictionary = {}
 var _font: Font
@@ -80,6 +80,15 @@ func _process(_delta: float) -> void:
 		if main != null and main.has_method("whale_hint"):
 			in_reach = String(main.whale_hint()) != ""
 		iron.visible = in_reach and dialog.is_empty()
+	# The action control says what a press WILL do — BOARD when she is out of range,
+	# ENGAGE inside 400 m, GRAPPLE alongside. The label comes from the same function the
+	# press uses (main.engage_label), so a test can hold the HUD to the game's own rule
+	# without the button ever lying. It is state, not paint, hence here and not in _draw.
+	var act_btn := get_node_or_null("ActionBtn")
+	if act_btn is Button and main != null and main.has_method("engage_label"):
+		var lab: String = String(main.call("engage_label"))
+		if String((act_btn as Button).text) != lab:
+			(act_btn as Button).text = lab
 	if root_ctl != null:
 		root_ctl.queue_redraw()
 	if joy != null:
@@ -257,10 +266,14 @@ func _minimap_ship(c: CanvasItem, p: Vector2, hdg: float, col: Color, r: float, 
 		c.draw_line(mp2 - side * B * 0.4, mp2 + side * B * 0.4, Color(0.95, 0.95, 0.85, 0.9), 1.0)
 
 func _make_buttons() -> void:
-	var b_port := _mk_btn("PORT", -258, -150, -160, -52, true)
-	var b_stbd := _mk_btn("STBD", -146, -150, -48, -52, true)
-	var b_board := _mk_btn("BOARD", -258, -256, -160, -158)
-	var b_pump := _mk_btn("PUMP", -146, -256, -48, -158)
+	# ONE action control. The PORT/STBD pair that used to sit here loosed the sea guns
+	# (round shot from the sailing map) and is gone with them: the sea view decides a
+	# fight, it does not fight one. This button is BOARD / ENGAGE / GRAPPLE, painted
+	# from main.engage_action() every frame, and it is the widest target on the screen
+	# because it is the one that starts the side-view action.
+	var b_board := _mk_btn("BOARD", -258, -150, -48, -52, true)
+	b_board.name = "ActionBtn"
+	var b_pump := _mk_btn("PUMP", -258, -256, -160, -158)
 	var b_dock := _mk_btn("DOCK  [E]", -258, -366, -48, -306)
 	var b_crew := _mk_btn("CREW  [C]", -258, -476, -158, -426)
 	var b_chart := _mk_btn("CHART  [M]", -146, -476, -48, -426)
@@ -354,10 +367,6 @@ func _make_buttons() -> void:
 	b_harpoon.pressed.connect(func():
 		if main != null and main.has_method("_whale_harpoon"):
 			main.call("_whale_harpoon"))
-	b_port.button_down.connect(func(): fire_flags["port"] = true)
-	b_port.button_up.connect(func(): fire_flags["port"] = false)
-	b_stbd.button_down.connect(func(): fire_flags["stbd"] = true)
-	b_stbd.button_up.connect(func(): fire_flags["stbd"] = false)
 	b_board.button_down.connect(func(): fire_flags["board"] = true)
 	b_board.button_up.connect(func(): fire_flags["board"] = false)
 	b_pump.button_down.connect(func(): fire_flags["pump"] = true)
@@ -377,7 +386,7 @@ func _make_buttons() -> void:
 	b_cr5.pressed.connect(func(): _course_act("nudge", 5.0))
 	b_auto.pressed.connect(func(): _course_act("auto", not _course_on))
 	b_set.pressed.connect(func(): _course_act("set"))
-	_touch_btns = {"port": b_port, "stbd": b_stbd, "board": b_board, "pump": b_pump,
+	_touch_btns = {"board": b_board, "pump": b_pump,
 		"dock": b_dock, "crew": b_crew, "chart": b_chart, "dig": b_dig, "helm": b_helm,
 		"zoom_in": b_zoom_in, "zoom_out": b_zoom_out, "help": b_help,
 		"settings": b_settings, "harpoon": b_harpoon,
@@ -700,6 +709,41 @@ func _draw_hud() -> void:
 	if bool(st.get("in_combat", false)):
 		c.draw_rect(Rect2(0, 54, sz.x, 3), C_DANGER)
 		c.draw_string(_font, Vector2(sz.x * 0.5 - 60, 104), "COMBAT", HORIZONTAL_ALIGNMENT_CENTER, 120, 16, C_DANGER)
+
+	# --- ONE COMBAT, and the sea view says so.
+	#     (a) the action button's colour: gold when a press opens a fight
+	var act: String = String(st.get("action", "none"))
+	var actb = _touch_btns.get("board")
+	if actb != null and is_instance_valid(actb):
+		var live: bool = act == "engage" or act == "grapple"
+		actb.add_theme_color_override("font_color", C_GOLD if live else C_TEXT)
+	# (b) the range readout: the number the ENGAGE rule and the step-6 card both speak.
+	#     Sits in the free band between the region strip and the minimap.
+	var edist: float = _num(st.get("enemy_dist_m", -1.0), -1.0)
+	var erange: float = _num(st.get("engage_range", 400.0), 400.0)
+	if edist >= 0.0 and erange > 0.0:
+		var in_r: bool = edist < erange
+		var xr: float = sz.x - 306.0
+		c.draw_rect(Rect2(xr - 6.0, 62, 156, 26), C_BG_SOFT)
+		c.draw_string(_font, Vector2(xr, 80), "ENEMY  %d m" % int(round(edist)),
+			HORIZONTAL_ALIGNMENT_RIGHT, 144, 14, C_GOLD if in_r else C_MUTED)
+	# (c) the muted prompt: inside 400 m the water itself says ENGAGE, so the player
+	#     learns that the fight moved to the side view without reading a button.
+	var ep: String = String(st.get("engage_prompt", ""))
+	if ep != "" and dialog.is_empty():
+		var pw: float = clampf(sz.x - 810.0, 180.0, 460.0)
+		var px0: float = maxf(8.0, sz.x - 270.0 - pw)
+		var py0: float = sz.y - 216.0
+		c.draw_rect(Rect2(px0, py0, pw, 36), Color(0.05, 0.11, 0.15, 0.55))
+		c.draw_rect(Rect2(px0, py0, pw, 36), Color(C_MUTED.r, C_MUTED.g, C_MUTED.b, 0.45), false, 1.0)
+		c.draw_string(_font, Vector2(px0, py0 + 24), ep, HORIZONTAL_ALIGNMENT_CENTER, pw, 15,
+			Color(C_MUTED.r + 0.10, C_MUTED.g + 0.10, C_MUTED.b + 0.08, 0.95))
+	# (d) the one line under the action button: why BOARD does nothing, or what ENGAGE
+	#     will do, or how long the BREAK OFF reload has left.
+	var ehint: String = String(st.get("action_hint", ""))
+	if ehint != "":
+		c.draw_string(_font, Vector2(sz.x - 258.0, sz.y - 34.0), ehint,
+			HORIZONTAL_ALIGNMENT_RIGHT, 210, 11, C_MUTED)
 
 	# --- log toasts
 	var logs: Array = st.get("log", [])
