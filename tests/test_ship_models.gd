@@ -223,6 +223,7 @@ func _run() -> void:
 	_test_rigging()
 	_test_furniture()
 	_test_sails()
+	_test_sail_read()
 	_test_budget()
 	_test_no_degenerate()
 	_test_determinism()
@@ -692,6 +693,112 @@ func _test_budget() -> void:
 		var b: Dictionary = built[s["cls"]]
 		ok(int(b["tris"]) < SHIP_MAX_TRIS, "%s stays under %d triangles" % [s["cls"], SHIP_MAX_TRIS],
 			str(b["tris"]))
+
+# --------------------------------------------------------------- sail readability
+
+## Sail cloth must read from the gameplay camera on every heading, not only from astern.
+## The camera is fixed north (rotation -pitch about x), so the ship's own heading is what
+## puts the cloth at an angle: a square yard braced square is a sliver exactly when the ship
+## runs north or south, which is the view every old frame showed. Measured here on the
+## committed vertices with the same camera model the rig renders with: the projected sail
+## area as a share of the projected ship (what the pixel census counts as "sail-coloured"),
+## and the horizontal extent of the cloth on screen (the band a player actually sees).
+const SAIL_READ_MIN := 0.12
+const SAIL_BAND_MIN := 35.0
+const CAM_HEADINGS := [0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0]
+
+
+func tri_area2(a: Vector2, b: Vector2, c: Vector2) -> float:
+	return absf((b - a).cross(c - a)) * 0.5
+
+
+## Projected area of one mesh at a heading, in screen pixels squared. `cull` drops the
+## back-facing half of a closed shell, which is what a z-buffer leaves on screen; cloth is
+## single-sided geometry drawn from both sides, so it is never culled here.
+func mesh_area_px(mesh: ArrayMesh, hdg: float, cam: Array, cull: bool) -> float:
+	if mesh == null or mesh.get_surface_count() == 0:
+		return 0.0
+	var arr: Array = mesh.surface_get_arrays(0)
+	var vs: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
+	var ns := PackedVector3Array()
+	if arr.size() > Mesh.ARRAY_NORMAL:
+		ns = arr[Mesh.ARRAY_NORMAL]
+	var b := Basis(Vector3.UP, deg_to_rad(90.0 - hdg))
+	var eye: Vector3 = cam[0]
+	var area: float = 0.0
+	var i: int = 0
+	while i + 2 < vs.size():
+		var p0: Vector3 = b * vs[i]
+		var p1: Vector3 = b * vs[i + 1]
+		var p2: Vector3 = b * vs[i + 2]
+		if cull and ns.size() == vs.size():
+			var n: Vector3 = b * ns[i]
+			var c: Vector3 = (p0 + p1 + p2) / 3.0
+			if n.dot(eye - c) <= 0.0:
+				i += 3
+				continue
+		area += tri_area2(project(p0, cam), project(p1, cam), project(p2, cam))
+		i += 3
+	return area
+
+
+func _test_sail_read() -> void:
+	var cam: Array = cam_axes()
+	var worst_share: float = 1.0
+	var worst_band: float = INF
+	for s in SHIPS:
+		var cls: String = s["cls"]
+		if String(built[cls]["sail_kind"]) != "square":
+			continue
+		var b: Dictionary = built[cls]
+		var c_share: float = 1.0
+		var c_band: float = INF
+		var sail_vs: PackedVector3Array = verts_of(b["sails"])
+		for hdg in CAM_HEADINGS:
+			var sail_a: float = mesh_area_px(b["sails"], float(hdg), cam, false)
+			var hull_a: float = mesh_area_px(b["hull"], float(hdg), cam, true)
+			var share: float = sail_a / maxf(sail_a + hull_a, 0.001)
+			# the band is the cloth's own on-screen width: the x extent of the sail vertices
+			var mn: float = INF
+			var mx: float = -INF
+			var hdgb := Basis(Vector3.UP, deg_to_rad(90.0 - float(hdg)))
+			for v in sail_vs:
+				var p: Vector2 = project(hdgb * v, cam)
+				mn = minf(mn, p.x)
+				mx = maxf(mx, p.x)
+			var band: float = mx - mn
+			c_share = minf(c_share, share)
+			c_band = minf(c_band, band)
+		worst_share = minf(worst_share, c_share)
+		worst_band = minf(worst_band, c_band)
+		ok(c_share >= SAIL_READ_MIN,
+			"%s sails hold >= %.0f %% of its pixels from every heading at 120 m" % [cls, SAIL_READ_MIN * 100.0],
+			"worst %.1f %%" % (c_share * 100.0))
+		ok(c_band >= SAIL_BAND_MIN,
+			"%s sail band is >= %.0f px wide from every heading at 120 m" % [cls, SAIL_BAND_MIN],
+			"worst %.1f px" % c_band)
+		print("MEASURE %-9s sail_read worst share=%.1f%% band=%.1f px" % [cls, c_share * 100.0, c_band])
+	# the mechanism itself: a square yard is braced off the hull axis, so its normal is
+	# not the centreline any more (otherwise the cloth would still be edge-on abeam)
+	var max_axial: float = 0.0
+	for s in SHIPS:
+		if String(built[s["cls"]]["sail_kind"]) != "square":
+			continue
+		var plan: Array = ShipMesh.sail_plan(float(s["L"]), float(s["B"]),
+			float(built[s["cls"]]["deck_y"]),
+			ShipMesh.mast_layout(float(s["L"]), int(built[s["cls"]]["masts"].size()),
+				ShipMesh.CLASSES[s["cls"]]), "square", ShipMesh.CLASSES[s["cls"]])
+		for item in plan:
+			var sp: Dictionary = item
+			if String(sp["kind"]) != "quad":
+				continue
+			var pts: Array = sp["pts"]
+			var n: Vector3 = ((pts[1] as Vector3) - (pts[0] as Vector3)) \
+				.cross((pts[3] as Vector3) - (pts[0] as Vector3)).normalized()
+			max_axial = maxf(max_axial, absf(n.x))
+	ok(max_axial < 0.80, "square yards are braced off the centreline (max |normal.x| < 0.80)",
+		"%.3f" % max_axial)
+	print("MEASURE sail_read worst share=%.1f%% band=%.1f px" % [worst_share * 100.0, worst_band])
 
 
 # ------------------------------------------------------------- mesh integrity

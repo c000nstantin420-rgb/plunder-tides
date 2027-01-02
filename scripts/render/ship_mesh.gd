@@ -53,6 +53,14 @@ const LID_DEG := 34.0
 const PORT_DEPTH := 0.0045
 ## Brace angle for fore-and-aft cloth, degrees off the centreline.
 const BRACE_DEG := 21.0
+## Brace angle for a square yard, degrees off the centreline. A square sail is a vertical
+## plane whose normal is the hull axis, so braced square it collapses to a sliver from a
+## heading at right angles to that axis — exactly the view the fixed-north gameplay camera
+## (pitch 56, dist 120, looking from +z) gets whenever the ship runs north or south.
+## 45 deg splits the loss evenly: from any of the four cardinal headings the yard is 45 deg
+## off the line of sight, so every sail keeps sin(45) of its projected width instead of 0.
+## The fore-and-aft cloth keeps its own, tighter brace.
+const SQUARE_BRACE_DEG := 45.0
 
 ## The gameplay camera, mirrored from scripts/render/camera_rig.gd and ocean.gd.
 const GAMEPLAY_CAM_DIST := 120.0
@@ -1064,9 +1072,9 @@ static func sail_plan(L: float, B: float, deck_y: float, layout: Array, kind: St
 		if kind == "square":
 			var tiers: int = int(prof["per_mast"])
 			for k in tiers:
-				var yb: float = deck_y + h * (0.24 + 0.235 * float(k))
-				var yt: float = yb + h * 0.185
-				var hb: float = B * 0.47 * fore * (1.0 - 0.10 * float(k))
+				var yb: float = deck_y + h * (0.24 + 0.245 * float(k))
+				var yt: float = yb + h * 0.215
+				var hb: float = B * 0.56 * fore * (1.0 - 0.10 * float(k))
 				var ht: float = hb * 0.94
 				var x: float = mx + L * 0.045
 				out.append({
@@ -1077,6 +1085,7 @@ static func sail_plan(L: float, B: float, deck_y: float, layout: Array, kind: St
 					"billow_dir": Vector3(1.0, 0.0, 0.0),
 					"spar": [Vector3(mx, yt, -ht), Vector3(mx, yt, ht)],
 					"si": out.size(), "tier": k + mi,
+					"mx": mx, "brace": SQUARE_BRACE_DEG,
 				})
 		else:
 			# fore-and-aft: a triangular lug or a gaff quad, hung in the x-y plane
@@ -1123,24 +1132,30 @@ static func sail_plan(L: float, B: float, deck_y: float, layout: Array, kind: St
 	# collapses onto a 2 px line and the ship reads as a brown dot. A working lug
 	# is braced to the wind, so the yard and the cloth are trimmed ~26 deg off the
 	# centreline; the sail then keeps real area from every heading while still
-	# being a fore-and-aft rig up close. Square sails (normal along the hull) are
-	# already face-on from astern and stay untouched.
+	# being a fore-and-aft rig up close. Square sails are a vertical plane too, and
+	# harder hit: their normal is the hull axis, so from abeam they are exactly
+	# edge-on and vanish. Both kinds are therefore rotated about the mast (the
+	# pivot is the yard's own centre, so the yard stays on the masthead), each by
+	# its own brace angle: BRACE_DEG for the fore-and-aft cloth, SQUARE_BRACE_DEG
+	# for the yards. The belly normal is braced with the cloth, or it would push
+	# sideways out of the plane instead of filling it.
 	for item in out:
 		var p: Dictionary = item
 		if not p.has("mx"):
 			continue
 		var mx2: float = float(p["mx"])
-		p["pts"] = _brace_pts(p["pts"], mx2)
-		p["spar"] = _brace_pts(p["spar"], mx2)
+		var ang: float = float(p.get("brace", BRACE_DEG))
+		var basis := Basis(Vector3.UP, deg_to_rad(ang))
+		p["pts"] = _brace_pts(p["pts"], mx2, basis)
+		p["spar"] = _brace_pts(p["spar"], mx2, basis)
+		p["billow_dir"] = basis * (p["billow_dir"] as Vector3)
 	return out
 
 
-## Rotate a list of points about the vertical axis through (mx, *, 0) by the
-## brace angle. Physical, not cosmetic: the pivot is the mast, so the boom swings
-## outboard while the head of the sail stays on the yard.
-static func _brace_pts(pts: Array, mx: float) -> Array:
-	var ang: float = deg_to_rad(BRACE_DEG)
-	var basis := Basis(Vector3.UP, ang)
+## Rotate a list of points about the vertical axis through (mx, *, 0) by the brace
+## basis. Physical, not cosmetic: the pivot is the mast, so the yard swings outboard
+## while the cloth stays hung from it.
+static func _brace_pts(pts: Array, mx: float, basis: Basis) -> Array:
 	var out: Array = []
 	for p in pts:
 		var v: Vector3 = p
