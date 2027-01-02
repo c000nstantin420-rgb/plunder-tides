@@ -74,6 +74,17 @@ const C_MUTED := Color(0.58, 0.62, 0.62)
 const C_DIM := Color(0.42, 0.47, 0.47)
 const C_BLUE := Color(0.27, 0.55, 0.72)
 const C_DANGER := Color(0.85, 0.35, 0.25)
+const C_PLATE := Color(0.02, 0.05, 0.07, 0.98)
+
+## The reset warning sits in its own band INSIDE the panel plate, at a readable size.
+## Playtest 2 (U18): it used to be drawn 28 px under the last row at 11 px, which put it
+## over the game HUD on a short window and made it a 11 px footnote. It is now a plate
+## band from the last row to the 16 px inset, 14 px, and state() publishes its rect and
+## font size so the layout suite can assert both.
+const FOOTER_FONT := 14
+const FOOTER_MIN_H := 36.0
+const FOOTER_PAD := 10.0
+const WARNING_TEXT := "RESET GAME erases the save and starts a new captain. Sliders are stored on this device."
 
 signal settings_changed(settings: Dictionary)
 signal tutorial_replay
@@ -210,6 +221,25 @@ func state() -> Dictionary:
 		"replays": _replayed,
 		"onboarded_cleared": _onboarded_cleared,
 		"min_row": MIN_ROW,
+		"warning": warning_state(),
+	}
+
+## The reset warning's own rect (inside the panel plate) and its font size, so the suite
+## and the web bridge can check the band the panel draws. `rect` is [] when the panel is
+## too short for the band at all (the panel then draws no warning rather than one outside
+## the plate).
+func warning_state() -> Dictionary:
+	var sz: Vector2 = _lay.get("size", Vector2.ZERO)
+	if sz.x < 100.0:
+		sz = _canvas_size()
+	var r: Rect2 = footer_rect(sz, _lay.get("rows", []))
+	var panel: Rect2 = Rect2(Vector2.ZERO, sz)
+	return {
+		"rect": [r.position.x, r.position.y, r.size.x, r.size.y] if r.size.x > 0.0 else [],
+		"font": FOOTER_FONT,
+		"text": WARNING_TEXT,
+		"inside_panel": r.size.x > 0.0 and panel.encloses(r),
+		"min_font": FOOTER_FONT,
 	}
 
 func reset_label() -> String:
@@ -324,6 +354,33 @@ func reset_game() -> void:
 ## Every row rect for a viewport. One column while nine rows fit the height, two columns
 ## on a short window (a phone held sideways is 500 px tall), and never a column so narrow
 ## that three quality buttons would drop below 56 px.
+## The warning band: directly under the last row, panel width minus the pad, and only as
+## tall as the warning needs (one or two 14 px lines) — never a stretched void and never
+## outside the panel. Pure: no nodes.
+static func footer_rect(sz: Vector2, rows: Array) -> Rect2:
+	if sz.x < 100.0 or sz.y < 100.0:
+		return Rect2()
+	var bottom: float = HEADER_H
+	for r in rows:
+		if r is Dictionary and (r as Dictionary).get("rect", null) is Rect2:
+			bottom = maxf(bottom, (r as Dictionary)["rect"].end.y)
+	var top: float = bottom + 8.0
+	var w: float = sz.x - PAD * 2.0
+	if w < 120.0:
+		return Rect2()
+	var inner: float = w - 2.0 * FOOTER_PAD
+	var chars: int = int(inner / 7.0)
+	var lines: int = 1
+	if chars > 0 and WARNING_TEXT.length() > chars:
+		lines = 2
+	var h: float = maxf(FOOTER_PAD * 2.0 + float(FOOTER_FONT) * 1.35 * float(lines), FOOTER_MIN_H)
+	if (sz.y - PAD) - top < h:
+		# a short window: one line is still better than a warning outside the plate
+		h = maxf(FOOTER_PAD * 2.0 + float(FOOTER_FONT) * 1.35, FOOTER_MIN_H)
+		if (sz.y - PAD) - top < h:
+			return Rect2()
+	return Rect2(PAD, top, w, h)
+
 static func layout_for(sz: Vector2) -> Dictionary:
 	var n: int = ROW_DEFS.size()
 	var bottom: float = sz.y - PAD
@@ -684,16 +741,19 @@ func _draw_shake_row(r: Dictionary, idx: int) -> void:
 		HORIZONTAL_ALIGNMENT_LEFT, maxf(rect.size.x - 140.0, 40.0), 10, C_MUTED)
 
 func _draw_footer(sz: Vector2, rows: Array) -> void:
-	var bottom: float = HEADER_H
-	for r in rows:
-		var rect: Rect2 = (r as Dictionary)["rect"]
-		bottom = maxf(bottom, rect.end.y)
-	var y: float = bottom + 28.0
-	if y > sz.y - 10.0:
+	var r: Rect2 = footer_rect(sz, rows)
+	if r.size.x <= 0.0 or r.size.y <= 0.0:
 		return
-	_root.draw_string(_font, Vector2(PAD, y),
-		"RESET GAME erases the save and starts a new captain. Sliders are stored on this device.",
-		HORIZONTAL_ALIGNMENT_LEFT, sz.x - PAD * 2.0, 11, C_DIM)
+	# the band is painted as a plate of its own INSIDE the panel: never over the game HUD,
+	# never outside the panel rect, and at a size that can be read at arm's length
+	_root.draw_rect(r, C_PLATE)
+	_root.draw_rect(Rect2(r.position, Vector2(r.size.x, 1.0)), C_GOLD_DIM)
+	_root.draw_rect(Rect2(r.position + Vector2(0.0, r.size.y - 1.0), Vector2(r.size.x, 1.0)),
+		C_GOLD_DIM)
+	_root.draw_rect(Rect2(r.position, Vector2(3.0, r.size.y)), Color(0.85, 0.69, 0.29, 0.18))
+	_root.draw_multiline_string(_font, r.position + Vector2(FOOTER_PAD, FOOTER_PAD + FOOTER_FONT),
+		WARNING_TEXT, HORIZONTAL_ALIGNMENT_LEFT, r.size.x - 2.0 * FOOTER_PAD, FOOTER_FONT, 2,
+		Color(0.64, 0.68, 0.68))
 
 func _value_text(id: String) -> String:
 	match id:

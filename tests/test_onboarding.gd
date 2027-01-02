@@ -13,6 +13,7 @@ extends SceneTree
 
 const Onboarding = preload("res://scripts/ui/onboarding.gd")
 const HUD = preload("res://scripts/ui/hud.gd")
+const SettingsScreen = preload("res://scripts/ui/settings_screen.gd")
 
 const VP := Vector2(1280, 800)
 const EXPECTED_IDS := ["throttle", "helm", "chart", "board", "provisions", "combat"]
@@ -60,6 +61,30 @@ const EXPECTED_CONTROLS := {
 
 class FakeGame extends Node:
 	var player: Dictionary = {}
+
+## A stand-in for the mission's own card (scripts/ui/tutorial_screen.gd): a CanvasLayer
+## that can be open (is_open) while hidden, which is exactly the state the onboarding
+## has to produce — the mission keeps its place, only its visibility is suppressed.
+class FakeMission extends CanvasLayer:
+	var open_flag: bool = true
+
+	func is_open() -> bool:
+		return open_flag
+
+## A stand-in for main.title_menu (scripts/ui/title_menu.gd): is_open() plus the panel
+## rect its state() publishes.
+class FakeTitle extends Node:
+	var open_flag: bool = false
+
+	func is_open() -> bool:
+		return open_flag
+
+	func state() -> Dictionary:
+		return {"panel": [0.0, 0.0, 1280.0, 800.0], "open": open_flag}
+
+## A stand-in for the orchestrator carrying the title menu the way main will after wiring.
+class FakeMain extends Node:
+	var title_menu = null
 
 ## Signal counters. A GDScript lambda captures locals by value, so an int would not
 ## survive; an object reference does.
@@ -468,10 +493,188 @@ func _run() -> void:
 	save_node.set("player", {})
 	ok(ob.should_show(), "a save without the flag counts as untaught")
 
+	# ---------------------------------------- one teacher at a time (playtest 2, W7/U17)
+	# The overlay has to yield to every modal panel (crew, market, dock, chart, settings),
+	# come back afterwards, never paint its arrow over a panel, and hide the mission card
+	# while it is up so the two teaching layers cannot cover each other.
+	var mission := FakeMission.new()
+	root.add_child(mission)
+	mission.visible = true
+	var ob2 = Onboarding.new()
+	ob2.game_override = save_node
+	ob2.mission_node = mission
+	ob2.hud_rects = LIVE
+	root.add_child(ob2)
+	await process_frame
+	var modal_open := {"name": "", "rect": Rect2()}
+	ob2.modal_probe = func():
+		if String(modal_open["name"]) == "":
+			return {}
+		return {String(modal_open["name"]): (modal_open["rect"] as Rect2)}
+	save_node.set("player", {"onboarded": false})
+	ok(ob2.show_if_needed(), "the overlay opens for a fresh save")
+	await process_frame
+	ok(ob2.is_open() and ob2.visible, "the overlay is visible with no modal open")
+	ok(bool(ob2.state()["mission_hidden"]), "the overlay reports the mission card hidden")
+	ok(not mission.visible, "the mission card is hidden while the onboarding is open")
+	ok(mission.is_open(), "the mission card stays OPEN underneath — only its visibility is suppressed")
+	var st_clean: Dictionary = ob2.state()
+	ok(not bool(st_clean["suppressed"]) and (st_clean["modals"] as Array).is_empty(),
+		"no modal open means no suppression")
+	ok(bool(st_clean["arrow_drawn"]) and not bool(st_clean["arrow_blocked"]),
+		"step 1 draws its arrow with no modal open")
+
+	# every modal the playtest named hides the overlay and brings it back
+	for mname in ["crew", "market", "chart", "dock", "settings"]:
+		modal_open["name"] = mname
+		modal_open["rect"] = Rect2(0.0, 0.0, 1280.0, 800.0)
+		await process_frame
+		var stm: Dictionary = ob2.state()
+		ok(bool(stm["suppressed"]) and not ob2.visible,
+			"a %s modal hides the overlay" % mname)
+		ok((stm["modals"] as Array).has(mname) and not bool(stm["arrow_drawn"])
+				and (stm["arrow"] as Array).is_empty(),
+			"a %s modal stops the arrow and is published by name" % mname)
+		modal_open["name"] = ""
+		await process_frame
+		ok(ob2.visible and not bool(ob2.state()["suppressed"]),
+			"the overlay comes back when the %s modal closes" % mname)
+
+	# a modal that opens on the arrow's own frame: the overlay stays hidden and, if it
+	# were drawn, the arrow's box is tested against the panel rect (never painted over it)
+	ok(ob2._arrow_hits_modals({"rect": Rect2(0.0, 0.0, 120.0, 120.0)},
+			{"crew": Rect2(60.0, 60.0, 400.0, 400.0)}), "an arrow crossing a modal rect is blocked")
+	ok(not ob2._arrow_hits_modals({"rect": Rect2(0.0, 0.0, 120.0, 120.0)},
+			{"crew": Rect2(600.0, 600.0, 400.0, 100.0)}), "an arrow clear of a modal rect is not")
+	ok(not ob2._arrow_hits_modals({}, {"crew": Rect2(0.0, 0.0, 400.0, 400.0)}),
+		"no arrow geometry can never cross a modal")
+
+	# a step change while a modal is up must not flash the card
+	modal_open["name"] = "crew"
+	ob2._relayout()
+	ob2.next_step()
+	await process_frame
+	ok(not ob2.visible and bool(ob2.state()["suppressed"]),
+		"NEXT under a modal does not flash the card")
+	modal_open["name"] = ""
+	ob2.sync_modals()
+	await process_frame
+	ok(ob2.visible and int(ob2.state()["step"]) == 2,
+		"the step advanced quietly and the card returns", str(int(ob2.state()["step"])))
+
+	# a mission card (re)opened while the overlay is up is hidden again
+	mission.visible = true
+	await process_frame
+	ok(not mission.visible, "a mission card shown behind the overlay is hidden again")
+
+	# closing the overlay hands the mission card back
+	ob2.close()
+	await process_frame
+	ok(mission.visible, "the mission card comes back when the onboarding closes")
+	ok(not bool(ob2.state()["mission_hidden"]), "the mission_hidden flag clears on close")
+
+	# card 6 (the combat explainer) must not point at a control that does not exist — even
+	# if someone plants FIRE/CHAIN/GRAPE rects in the HUD map, its target list is empty
+	ob2.open()
+	ob2.hud_rects = LIVE.duplicate(true)
+	ob2.hud_rects["fire"] = [100.0, 100.0, 120.0, 56.0]
+	ob2.hud_rects["chain"] = [240.0, 100.0, 120.0, 56.0]
+	ob2.hud_rects["grape"] = [380.0, 100.0, 120.0, 56.0]
+	ob2.step_index = 5
+	ob2._relayout()
+	ob2.modal_probe = Callable()
+	ob2.sync_modals()
+	await process_frame
+	var st6: Dictionary = ob2.state()
+	ok(not bool(st6["has_target"]), "card 6 publishes no target, even with shot-type rects planted")
+	ok(not bool(st6["has_arrow"]) and not bool(st6["arrow_drawn"]), "card 6 draws no arrow")
+	ok((st6["target_rect"] as Array).is_empty() and (st6["arrow"] as Array).is_empty()
+			and (st6["arrow_end"] as Array).is_empty(),
+		"card 6 publishes empty target/arrow/arrow_end")
+	ok(bool(st6["has_inset"]), "card 6 teaches with its inset instead of an arrow")
+	ob2.hud_rects = {}
+	ob2.close()
+
+	# the title menu is a screen too: while main.title_menu is up the overlay is hidden
+	# (the HUD's own 0.75 s auto-open must never pop over the entry point), and it comes
+	# back the frame the title closes
+	var fake_main := FakeMain.new()
+	root.add_child(fake_main)
+	var fake_title := FakeTitle.new()
+	root.add_child(fake_title)
+	fake_main.title_menu = fake_title
+	var ob3 = Onboarding.new()
+	ob3.game_override = save_node
+	ob3.hud_rects = LIVE
+	ob3.main = fake_main
+	root.add_child(ob3)
+	await process_frame
+	save_node.set("player", {"onboarded": false})
+	ob3.open()
+	await process_frame
+	ok(ob3.is_open() and ob3.visible, "the overlay is visible with the title closed")
+	fake_title.open_flag = true
+	await process_frame
+	var stt: Dictionary = ob3.state()
+	ok(bool(stt["suppressed"]) and not ob3.visible, "the title menu hides the overlay")
+	ok((stt["modals"] as Array).has("title"), "the title is published among the modals", str(stt["modals"]))
+	ok(not bool(stt["arrow_drawn"]) and (stt["arrow"] as Array).is_empty(),
+		"no arrow is drawn behind the title")
+	fake_title.open_flag = false
+	await process_frame
+	ok(ob3.visible and not bool(ob3.state()["suppressed"]),
+		"the overlay returns after the title closes")
+	ob3.close()
+	await process_frame
+
+	# ------------------------------------- U18: the settings reset warning inside the plate
+	# Playtest 2: the warning used to be drawn 28 px under the last row at 11 px, which
+	# put it outside the panel plate over the game HUD. It now has its own band inside the
+	# plate, at 14 px, and state() publishes the rect and the font size.
+	for sz4 in [VP, Vector2(1024, 768), Vector2(700, 500), Vector2(720, 1280)]:
+		var tag4: String = "%dx%d" % [int(sz4.x), int(sz4.y)]
+		var slay: Dictionary = SettingsScreen.layout_for(sz4)
+		var spanel := Rect2(Vector2.ZERO, sz4)
+		var fr: Rect2 = SettingsScreen.footer_rect(sz4, slay["rows"])
+		ok(fr.size.x > 0.0, "%s: the settings panel has a warning band" % tag4)
+		ok(spanel.encloses(fr), "%s: the warning band is INSIDE the panel plate" % tag4)
+		ok(fr.end.y <= sz4.y - SettingsScreen.PAD + 0.01 and fr.position.x >= SettingsScreen.PAD - 0.01,
+			"%s: the band keeps the panel's 16 px inset" % tag4)
+		ok(SettingsScreen.FOOTER_FONT >= 13, "the warning font is %d px (>= 13)" % SettingsScreen.FOOTER_FONT)
+		var over: Array = []
+		for r4 in (slay["rows"] as Array):
+			if fr.intersects((r4 as Dictionary)["rect"]):
+				over.append(String((r4 as Dictionary)["id"]))
+		ok(over.is_empty(), "%s: the warning band covers no row" % tag4, str(over))
+		ok(fr.size.y <= SettingsScreen.FOOTER_MIN_H * 3.0,
+			"%s: the warning band is compact (%.0f px), not a stretched void" % [tag4, fr.size.y])
+	# the live panel publishes the same numbers through state()
+	var sw_panel = SettingsScreen.new()
+	sw_panel.settings_path = ""
+	sw_panel.save_path = "user://__warning_suite_no_such_save.json"
+	root.add_child(sw_panel)
+	await process_frame
+	sw_panel.open({})
+	var sw: Dictionary = sw_panel.state()["warning"]
+	var sw_size := Vector2(float(sw_panel.state()["size"][0]), float(sw_panel.state()["size"][1]))
+	ok(int(sw["font"]) >= 13, "the live panel publishes a >= 13 px warning font", str(int(sw["font"])))
+	ok(bool(sw["inside_panel"]) and Rect2(Vector2.ZERO, sw_size).encloses(rect_of(sw["rect"])),
+		"the live panel's warning rect is inside its plate")
+	ok(String(sw["text"]).find("RESET GAME erases the save") != -1,
+		"the warning still says the reset erases the save")
+	sw_panel.close()
+	sw_panel.queue_free()
+	await process_frame
+
 	# ---------------------------------------------------------------- source guards
 	var src: String = FileAccess.get_file_as_string("res://scripts/ui/onboarding.gd")
 	ok(src.contains("\"onboarded\""), "the overlay writes the onboarded flag")
 	ok(src.contains("func skip()") and src.contains("func next_step()"), "skip and next are public")
+	ok(src.contains("func sync_modals()") and src.contains("func modal_rects()"),
+		"the overlay publishes the modal rule (sync_modals / modal_rects)")
+	ok(src.contains("func _hide_mission(") and src.contains("func mission_card()"),
+		"the overlay hides the mission card while it is open")
+	ok(src.contains("arrow_drawn"), "the overlay publishes whether an arrow is drawn")
 	var hud_src: String = FileAccess.get_file_as_string("res://scripts/ui/hud.gd")
 	ok(hud_src.contains("signal onboarding_requested"), "the HUD exposes onboarding_requested")
 	ok(hud_src.contains("func show_onboarding_if_needed()"), "the HUD can trigger it for a new save")

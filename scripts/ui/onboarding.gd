@@ -23,6 +23,14 @@ extends CanvasLayer
 ## the HUD's own button) routes to open(). state() publishes step/total/target_rect so
 ## the headless suite can check the geometry without a renderer.
 ##
+## One teacher at a time (playtest 2, W7 / U17): while ANY modal panel owns the screen —
+## crew, the dock/market sheet, the chart, the settings panel or the side-view combat —
+## the overlay is HIDDEN (`suppressed`) and comes back the frame the last modal closes;
+## it never paints its arrow over a modal rect even if one opens on the draw frame, and
+## while the overlay is open the mission card is hidden so the six-card tutorial and the
+## ten-step mission cannot sit on top of each other. state() publishes `suppressed`,
+## `visible`, `modals`, `arrow_drawn` and `mission_hidden`.
+##
 ## Like chart.gd this file never names Game in code: autoloads are not registered in a
 ## `--script` SceneTree run and naming one would fail at parse time. The save is reached
 ## through /root/Game (or `game_override`, which the tests set).
@@ -119,6 +127,12 @@ const STEP_CONTROLS := {
 
 var main = null
 var game_override = null          # test seam: a node carrying `player`
+## Test seam for the modal rule: a Callable returning {name: Rect2} (or an Array of
+## names) for the modals open right now. Empty / invalid means "ask main's own panels".
+var modal_probe: Callable = Callable()
+## Test seam for the mission card: normally `main.tutorial_screen`. A node carrying
+## `visible` (and optionally `is_open()`) is enough.
+var mission_node = null
 var root_ctl: Control
 var step_index: int = 0
 var _open: bool = false
@@ -128,10 +142,19 @@ var _btn_next: Button
 var _btn_skip: Button
 var _last_size := Vector2.ZERO
 var _events: Array = []
+## Modal rule state: `_suppressed` is true while a modal hides the overlay, `_modals` is
+## the {name: rect} snapshot behind it, `_mission_hidden` says this overlay is the reason
+## the mission card is invisible and `_mission_was_open` whether to bring it back.
+var _suppressed: bool = false
+var _modals: Dictionary = {}
+var _mission_hidden: bool = false
+var _mission_was_open: bool = false
+var _mission_hooked = null
 
 func _ready() -> void:
 	layer = 30
 	visible = false
+	set_process(true)
 	_font = load("res://assets/fonts/DejaVuSans.ttf")
 	_font_bold = load("res://assets/fonts/DejaVuSerif-Bold.ttf")
 	if _font == null:
@@ -148,6 +171,182 @@ func _ready() -> void:
 	_btn_skip.pressed.connect(skip)
 	_btn_next = _mk_button("NEXT", NEXT_W, NEXT_H, true)
 	_btn_next.pressed.connect(next_step)
+
+# ---------------------------------------------------------------------- modal rule
+
+## Every rendered frame while open: the modals that own the screen right now decide
+## whether the overlay is visible. Cheap (a handful of `is_open()` calls), and the rule
+## has to hold without anyone remembering to call it.
+func _process(_delta: float) -> void:
+	if _open:
+		sync_modals()
+
+## Re-read the modal probe and apply the rule. Returns true when the overlay is hidden by
+## a modal. Public so a step change or a caller can flush the state without waiting a frame.
+func sync_modals() -> bool:
+	_modals = modal_rects()
+	_suppressed = _open and not _modals.is_empty()
+	if _open:
+		if _suppressed:
+			if visible:
+				visible = false
+		else:
+			if not visible:
+				visible = true
+				_relayout()
+			else:
+				if root_ctl != null:
+					root_ctl.queue_redraw()
+		_hide_mission(true)
+	return _suppressed
+
+func is_suppressed() -> bool:
+	return _suppressed
+
+## The modals open right now, as {name: rect}: "settings", "crew", "chart", "combat",
+## "title" (the parchment title menu, `main.title_menu`), "dock" (the port sheet) and
+## "market" (the same sheet while its dialog is the market).
+func modal_rects() -> Dictionary:
+	if modal_probe.is_valid():
+		var got: Variant = modal_probe.call()
+		if got is Dictionary:
+			return _clean_modals(got)
+		if got is Array:
+			var names: Dictionary = {}
+			for n in got:
+				names[String(n)] = Rect2()
+			return names
+		return {}
+	var out: Dictionary = {}
+	var m = main
+	if m == null or not is_instance_valid(m):
+		return out
+	for pair in [["settings", "settings_screen"], ["crew", "crew_screen"],
+			["chart", "chart"], ["combat", "combat"], ["title", "title_menu"]]:
+		var n: Variant = m.get(String(pair[1]))
+		if n != null and is_instance_valid(n) and n.has_method("is_open") and bool(n.call("is_open")):
+			out[String(pair[0])] = _panel_rect(n)
+	var h: Variant = m.get("hud")
+	if h != null and is_instance_valid(h):
+		var pm: Variant = h.get("port_menu")
+		var sheet_open: bool = bool(h.get("modal_open"))
+		if pm != null and is_instance_valid(pm) and pm.has_method("is_open"):
+			sheet_open = sheet_open or bool(pm.call("is_open"))
+		var dlg: Variant = h.get("dialog")
+		if sheet_open:
+			out["dock"] = _sheet_rect(pm)
+		if dlg is Dictionary and not (dlg as Dictionary).is_empty():
+			var title: String = String((dlg as Dictionary).get("title", "")).to_lower()
+			if title.find("market") != -1 or not sheet_open:
+				out["market"] = _sheet_rect(pm)
+	return out
+
+func _clean_modals(d: Dictionary) -> Dictionary:
+	var out: Dictionary = {}
+	for k in d.keys():
+		var v: Variant = d[k]
+		if v is Rect2:
+			out[String(k)] = v
+		else:
+			out[String(k)] = Rect2()
+	return out
+
+## A modal's own published panel rect, or the whole viewport when it publishes none.
+func _panel_rect(n: Variant) -> Rect2:
+	if n != null and is_instance_valid(n) and n.has_method("state"):
+		var st: Variant = n.call("state")
+		if st is Dictionary:
+			for key in ["panel", "plate", "rect"]:
+				var v: Variant = (st as Dictionary).get(key, null)
+				if v is Rect2:
+					return v
+				if v is Array and (v as Array).size() == 4:
+					var a: Array = v
+					return Rect2(float(a[0]), float(a[1]), float(a[2]), float(a[3]))
+	if is_inside_tree() and get_viewport() != null:
+		return Rect2(Vector2.ZERO, get_viewport().get_visible_rect().size)
+	return Rect2(0.0, 0.0, 1280.0, 800.0)
+
+func _sheet_rect(pm: Variant) -> Rect2:
+	if pm != null and is_instance_valid(pm):
+		var p: Variant = pm.get("plate")
+		if p is Rect2 and (p as Rect2).size.x > 0.0:
+			return p
+	return _panel_rect(pm)
+
+## The arrow's drawn box against the open modal rects. A modal with no published rect
+## still counts through `suppressed`; this is the second guard for a modal that opens on
+## the same frame an arrow would be painted.
+func _arrow_hits_modals(arrow: Dictionary, mods: Dictionary) -> bool:
+	if arrow.is_empty():
+		return false
+	var r: Rect2 = arrow.get("rect", Rect2())
+	if r.size.x <= 0.0 or r.size.y <= 0.0:
+		return false
+	for k in mods.keys():
+		var m: Rect2 = mods[k]
+		if m.size.x > 0.0 and m.size.y > 0.0 and r.intersects(m):
+			return true
+	return false
+
+## The mission card: the ten-step mission's own overlay, hidden while this overlay is up.
+func mission_card():
+	if mission_node != null and is_instance_valid(mission_node):
+		return mission_node
+	var m = main
+	if m != null and is_instance_valid(m):
+		var t: Variant = m.get("tutorial_screen")
+		if t != null and is_instance_valid(t):
+			return t
+	return null
+
+## Watch the mission card's visibility while this overlay is open: main opens the card
+## again on every new step, and a one-frame flash of it over the six-card tutorial is the
+## defect (W7). The signal re-hides it the instant it is shown.
+func _bind_mission(card) -> void:
+	if _mission_hooked == card:
+		return
+	if _mission_hooked != null and is_instance_valid(_mission_hooked):
+		if _mission_hooked.is_connected("visibility_changed", Callable(self, "_on_mission_visibility")):
+			_mission_hooked.disconnect("visibility_changed", Callable(self, "_on_mission_visibility"))
+	_mission_hooked = card
+	if card != null and is_instance_valid(card) and card.has_signal("visibility_changed"):
+		if not card.is_connected("visibility_changed", Callable(self, "_on_mission_visibility")):
+			card.connect("visibility_changed", Callable(self, "_on_mission_visibility"))
+
+func _on_mission_visibility() -> void:
+	if not _open:
+		return
+	if _mission_hooked == null or not is_instance_valid(_mission_hooked):
+		return
+	if _mission_hooked.visible:
+		_mission_hooked.visible = false
+
+func _hide_mission(hide: bool) -> void:
+	var card = mission_card()
+	if card == null:
+		_mission_hidden = false
+		_mission_was_open = false
+		return
+	_bind_mission(card)
+	if hide:
+		if not _mission_hidden:
+			_mission_was_open = _card_open(card)
+			_mission_hidden = true
+		if card.visible:
+			card.visible = false
+		return
+	if _mission_hidden:
+		_mission_hidden = false
+		if _mission_was_open or _card_open(card):
+			card.visible = true
+	_mission_was_open = false
+
+func _card_open(card) -> bool:
+	if card.has_method("is_open"):
+		return bool(card.call("is_open"))
+	return card.visible
+
 
 ## ESC dismisses the overlay. It is consumed here so `main`'s own ESC handler does not
 ## also close a chart or a dialog underneath; dismissing counts as a skip, so the same
@@ -437,6 +636,7 @@ func open() -> void:
 	_open = true
 	visible = true
 	_relayout()
+	sync_modals()
 	if root_ctl != null:
 		root_ctl.queue_redraw()
 
@@ -450,6 +650,9 @@ func show_if_needed() -> bool:
 func close() -> void:
 	_open = false
 	visible = false
+	_suppressed = false
+	_modals = {}
+	_hide_mission(false)
 	closed.emit()
 
 func is_open() -> bool:
@@ -466,6 +669,7 @@ func next_step() -> void:
 		return
 	step_index += 1
 	_relayout()
+	sync_modals()
 
 func skip() -> void:
 	if not _open:
@@ -478,6 +682,9 @@ func finish(was_skipped: bool) -> void:
 	_mark_onboarded()
 	_open = false
 	visible = false
+	_suppressed = false
+	_modals = {}
+	_hide_mission(false)
 	_events.append("skip" if was_skipped else "done")
 	if was_skipped:
 		skipped.emit()
@@ -518,6 +725,16 @@ func state() -> Dictionary:
 	var joy_r: Rect2 = control_rect(live_hud_rects(), "joy")
 	if joy_r.size.x <= 0.0:
 		joy_r = Rect2(26.0, sz.y - 238.0, 204.0, 204.0)
+	# One teacher at a time: the arrow is only DRAWN when the step resolved a target, the
+	# overlay is not hidden by a modal and the arrow does not cross a modal rect. The
+	# published "arrow" is [] whenever nothing is drawn.
+	var mods: Dictionary = modal_rects()
+	var arrow_blocked: bool = (not mods.is_empty()) or _arrow_hits_modals(L["arrow"], mods)
+	var arrow_drawn: bool = has_target and not arrow_blocked
+	var modal_names: Array = []
+	for k in mods.keys():
+		modal_names.append(String(k))
+	modal_names.sort()
 	var out: Dictionary = {
 		"open": _open,
 		"step": int(L["step"]),
@@ -528,7 +745,10 @@ func state() -> Dictionary:
 		"text": String(L["text"]),
 		"target_id": String((STEPS[clampi(step_index, 0, TOTAL - 1)] as Dictionary)["target"]),
 		"target_controls": L["target_controls"],
-		"has_arrow": has_target,
+		"has_target": has_target,
+		"has_arrow": arrow_drawn,
+		"arrow_drawn": arrow_drawn,
+		"arrow_blocked": arrow_blocked,
 		"has_inset": bool(L["has_inset"]),
 		"inset": [ir.position.x, ir.position.y, ir.size.x, ir.size.y] if bool(L["has_inset"]) else [],
 		"card": [cr.position.x, cr.position.y, cr.size.x, cr.size.y],
@@ -537,11 +757,15 @@ func state() -> Dictionary:
 		"joystick": [joy_r.position.x, joy_r.position.y, joy_r.size.x, joy_r.size.y],
 		"onboarded": is_onboarded(),
 		"size": [sz.x, sz.y],
+		"visible": visible,
+		"suppressed": _suppressed,
+		"modals": modal_names,
+		"mission_hidden": _mission_hidden,
 	}
 	# No target rect is published at all when the step cannot resolve one: an empty array
 	# is the contract that says "no arrow", never a fallback rectangle.
 	out["target_rect"] = [tr.position.x, tr.position.y, tr.size.x, tr.size.y] if has_target else []
-	if has_target:
+	if arrow_drawn:
 		var a: Dictionary = L["arrow"]
 		var ar: Rect2 = a["rect"]
 		var ae: Vector2 = a["end"]
@@ -556,20 +780,27 @@ func state() -> Dictionary:
 
 func _draw_overlay() -> void:
 	var c: Control = root_ctl
-	if c == null:
+	if c == null or not _open or _suppressed:
 		return
 	var sz: Vector2 = c.size
 	var L: Dictionary = layout(sz)
 	var target: Rect2 = L["target"]
 	var card: Rect2 = L["card"]
 	var has_target: bool = bool(L["has_target"])
+	# Never paint an arrow (or its target highlight) over an open modal panel: the overlay
+	# is normally hidden while a modal is up (sync_modals), and this guard covers the same
+	# frame a modal opens. With a modal up the scrim is a plain full-screen dim instead of
+	# a hole around the taught control.
+	var mods: Dictionary = modal_rects()
+	var blocked: bool = (not mods.is_empty()) or _arrow_hits_modals(L["arrow"], mods)
+	var arrow_ok: bool = has_target and not blocked
 	var hole: Rect2 = Rect2()
-	if has_target:
+	if arrow_ok:
 		hole = target.grow(8.0).intersection(Rect2(Vector2.ZERO, sz))
 		if hole.size.x <= 0.0:
 			hole = Rect2()
 	_draw_scrim(c, sz, hole)
-	if has_target:
+	if arrow_ok:
 		_draw_target(c, target)
 		_draw_arrow(c, L["arrow"])
 	_draw_card(c, card, L)
