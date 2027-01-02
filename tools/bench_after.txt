@@ -3,13 +3,13 @@ engine=4.7.2-stable (official)  renderer=gl_compatibility
 window=1280x800  vsync=0
 
 --- frame times over 300 frames (true interval, ms) ---
-avg      = 459.672 ms   (2.2 fps)
-median   = 443.956 ms
-p95      = 664.734 ms
-p99      = 759.613 ms
-worst    = 837.703 ms  (frame 134, at 59793 ms into the window)
-TIME_PROCESS     avg 439.598 ms  p95 622.235  max 747.804
-TIME_PHYSICS     avg 5.238 ms  p95 9.076  max 18.236
+avg      = 452.873 ms   (2.2 fps)
+median   = 447.444 ms
+p95      = 521.101 ms
+p99      = 600.183 ms
+worst    = 652.524 ms  (frame 5, at 2800 ms into the window)
+TIME_PROCESS     avg 439.290 ms  p95 535.012  max 590.066
+TIME_PHYSICS     avg 4.432 ms  p95 5.654  max 7.233
 
 --- render monitors (last frame) ---
 draw_calls_in_frame    = 176
@@ -17,7 +17,7 @@ primitives_in_frame    = 48065
 objects_in_frame       = 871
 
 --- same-run control (60 frames each) ---
-ocean_hidden_avg = 204.841 ms  -> ocean sheet share of the frame = 254.831 ms (55%)
+ocean_hidden_avg = 210.330 ms  -> ocean sheet share of the frame = 242.543 ms (54%)
 
 --- geometry (verts / tris) ---
 ocean sheet            = 7921 / 15488
@@ -27,12 +27,12 @@ player ship            = 1566 / 522
 total (ocean+land+town+ship) = 179329 verts
 
 --- cpu cost of one build (best of 3) ---
-water.rebuild          = 14.40 ms  (sheet 7921 verts)
+water.rebuild          = 14.50 ms  (sheet 7921 verts)
 wake.rebuild_now       = 0.01 ms
-port_town.build_info   = 55.92 ms  (cold, first port)
-port_town all ports    = 4 ports, mean 161.90 ms, worst 385.42 ms
-terrain 3x3 ring       = 7 chunks, mean 37.27 ms, worst 57.94 ms, max 8343 verts
-ship_mesh.build        = 2.38 ms  (cold, 12 m sloop)
+port_town.build_info   = 56.47 ms  (cold, first port)
+port_town all ports    = 4 ports, mean 163.30 ms, worst 388.76 ms
+terrain 3x3 ring       = 7 chunks, mean 37.28 ms, worst 58.09 ms, max 8343 verts
+ship_mesh.build        = 2.23 ms  (cold, 12 m sloop)
 world.height           = 0.0120 ms per sample
 
 --- scene totals ---

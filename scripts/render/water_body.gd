@@ -60,11 +60,16 @@ const _HC_MAX: int = 150000
 func setup(p_world, p_size: float = 420.0, p_cell: int = 88) -> void:
 	world = p_world
 	size = p_size
-	cell = maxi(p_cell, 8)
+	# past CENTRE_CELLS the grid lines are closer than the lattice step, so snapping
+	# them to it would fold lines together; 128 is the uniform grid and the top end
+	cell = clampi(p_cell, 8, CENTRE_CELLS)
 	centre_step = size / float(CENTRE_CELLS)
 	# the centre step is fixed, so the only free parameter is how fast the cells grow
 	grade = clampf(centre_step * float(cell) / size, 0.10, 1.0)
 	_build_lines()
+	# a new world means new heights: the cache is keyed on the lattice, not on the
+	# world, so it has to go
+	_hc.clear()
 	_mat = ShaderMaterial.new()
 	_mat.shader = load("res://scripts/render/water.gdshader")
 	material_override = _mat
@@ -75,17 +80,17 @@ func setup(p_world, p_size: float = 420.0, p_cell: int = 88) -> void:
 	rebuild(Vector2.ZERO)
 
 
-## World xz offset of grid line `i` from the sheet centre: a cubic that is linear
-## (and therefore exactly the old uniform spacing) at u = 0 and reaches
-## (3 - 2 * grade) times that spacing at the rim. Each line is then SNAPPED to the
-## fine lattice (see _build_lines), so every vertex of every rebuild lands on the
-## same global 3.28 m lattice and the height cache is exact rather than approximate.
-func _offset(i: int, _n: int) -> float:
-	return float(_line_cells[i]) * centre_step
-
-
-## Grid-line offsets, in fine cells, for the current size / cell / grade. Monotonic,
-## duplicate-free, and symmetric: cells[-1] == -cells[0] == half the sheet in cells.
+## Grid-line offsets, in fine cells, for the current size / cell / grade.
+##
+## The offset of line `i` is `0.5 * size * (grade * u + (1 - grade) * u^3)` with
+## `u = -1 + 2i/n`: linear (and therefore exactly the old uniform spacing) at the
+## centre, growing to `(3 - 2 * grade)` times that spacing at the rim. Every line is
+## then SNAPPED to the fine lattice, so every vertex of every rebuild lands on the
+## same global `centre_step` lattice and the height cache is exact rather than
+## approximate.
+##
+## Monotonic and duplicate-free, and symmetric: cells[0] == -cells[-1] == the half
+## sheet in cells.
 func _build_lines() -> void:
 	var n: int = cell
 	_line_cells.resize(n + 1)

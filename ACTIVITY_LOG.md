@@ -428,3 +428,60 @@ frames).
   `_test_card_text_matches_check` and a booted-scene `_test_main_wiring` that drives 1..5 live,
   checks the lesson hull, both boarding outcomes, the 0.8 s flash, both tips and the replay).
   `tests/test_main_glue.gd` 131 passed. Tree `ALL SUITES OK`.
+
+## Render pass: the ocean sheet, measured (bench_render.gd, before vs after)
+
+Machine: Pi 5, 4 cores, software GL (llvmpipe), 1280x800, 300 frames after 120 warm frames,
+`tools/bench_render.gd`. The box carried six other writers throughout, so absolute ms are only
+comparable within one run — the bench therefore measures its own control (the ocean hidden for 60
+frames) in the same process. Both files are in the tree: `tools/bench_before.txt` (HEAD) and
+`tools/bench_after.txt`.
+
+- **Frame: avg 593.6 -> 452.9 ms (-23.7 %), median 599.1 -> 447.4, p95 729.3 -> 521.1,
+  p99 804.7 -> 600.2, worst 871.6 -> 652.5 ms.** `TIME_PROCESS` 568.5 -> 439.3 ms;
+  `TIME_PHYSICS_PROCESS` 4.6 -> 4.4 ms, i.e. physics was never the problem.
+- **`primitives_in_frame` 65345 -> 48065 (-26 %), draw calls 176 -> 176** (nothing was batched;
+  the win is geometry, not state changes).
+- **The ocean sheet was 58 % of the frame** (342 ms, measured by hiding it for 60 frames in the
+  same process). Split, the sheet is roughly half geometry and half fragment: `cheap_vert`
+  (16641 verts, passthrough vertex stage) and `cheap_frag` (same mesh, trivial fragment) bracket
+  it at ~120 ms and ~185 ms. So both ends had to be attacked.
+- **Water sheet: graded grid.** `water_body.gd` keeps the shipped 3.28 m spacing at the centre
+  (where the ship, the wake and every foam measurement live) and grows the cells to 6.56 m at the
+  rim, where the vertex shader already fades the 4.2 m octave out by 210 m. 128 x 128 = 16641
+  verts / 32768 tris -> 88 x 88 = 7921 / 15488 (**-52 %**), with `center_step` fixed at
+  `size / 128` for every `cell` value. Each grid line is snapped to the 3.28 m lattice so every
+  vertex of every rebuild sits on the same global lattice.
+- **Ocean fragment: per-frame constants hoisted to varyings.** `wind_vec()`, its perpendicular,
+  `chop_scale() * wave_amp`, the foam `cover`, the 3.4 s shore pulse, the swell scale, the sun in
+  view space and the two 90 m / 280 m foam patches were each re-derived per pixel (2 pow, a cos,
+  two length/divide pairs, 2 vnoise). They depend only on uniforms, so they now arrive from the
+  vertex stage; 16 varyings, within the GL compatibility limit.
+- **Verified pixel-exact:** the before and after shaders rendered at the same camera, same wind
+  and same wave clock differ by **mean 0.000017/255, max 1/255, 0 pixels differing by > 2/255**
+  (`shots/perf_ab_before.png` vs `shots/perf_ab_after.png`). Foam census identical: 1.89 % of the
+  frame both.
+- **Water rebuild: 241 ms -> 14.5 ms hot, 100 -> 50 ms cold** (`world.height()` is 12 us and the
+  old rebuild re-sampled all 16641 of them every 92 m of travel — a visible stutter). The sheet
+  now caches `world.height` per absolute lattice cell: a 92.4 m move re-samples **3115 of 7921**
+  cells instead of 7921, and a rebuild at the same spot samples none. Cache is dropped in
+  `setup()` (a new world means new heights) and capped at 150k cells.
+- **Terrain chunk build: 45.0 -> 26.5 ms mean, 101.8 -> 65.3 ms worst** on the same 21-chunk set
+  (`tools/probe_terrain_ms.gd`). Two causes: `_emit_tri` built a 3-element `Array` per emitted
+  triangle (~1000 per chunk) that only the shore-band branch reads, and `_count_band` did a String
+  compare plus a Dictionary store per vertex. **The emitted geometry is byte-identical**: 21
+  chunks, 0 differing vertices (worst delta 0.000000000 m), identical stats and band counts.
+- **No win found in:** `ship_mesh.build` (2.23 ms cold, already cached per class), `wake.rebuild`
+  (0.01 ms), the town build (55.9 -> 56.5 ms first port, 160 -> 163 ms mean, 380 -> 389 ms worst
+  — unchanged, and it is the next target), draw calls.
+- **Foam census, wind 13 / 16 on the real scene:** 1081 / 2181 cap pixels with the graded sheet
+  vs 1102 / 2240 with the uniform 128-cell grid — identical within 2 %, so the tessellation does
+  not move the foam. Note the absolute number is 0.11 % of the frame at wind 13 and 0.33 % of the
+  sea crop at wind 16 with a near-neutral > 0.62 threshold, which does not reproduce the 2.44 %
+  recorded at wind 16 in this file; the crop and the threshold need pinning down before foam is
+  tuned against that number.
+- Owned suites after the change: 16 suites, **3389 assertions, 0 failed** (`test_ocean` 505,
+  `test_terrain_art` 66, `test_city_art` 310, `test_ship_art` 250, `test_ship_models` 582,
+  `test_harpoon_fx` 216, `test_whale` 191, `test_leviathan` 80, `test_combat_fx` 166,
+  `test_lighting` 71, `test_foam_ring` 54, `test_wake_trail` 70, `test_wake_model` 149,
+  `test_whale_spawner` 218, `test_whaling` 308, `test_monster_art` 153).
