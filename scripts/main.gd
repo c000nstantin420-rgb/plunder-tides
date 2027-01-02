@@ -22,6 +22,7 @@ const CrewGenScript = preload("res://scripts/crew/crew_gen.gd")
 const MerchantAI = preload("res://scripts/ai/merchant.gd")
 const NavyAI = preload("res://scripts/ai/navy.gd")
 const DirectorAI = preload("res://scripts/ai/director.gd")
+const EngagementMod = preload("res://scripts/ai/engagement.gd")
 const MarketMod = preload("res://scripts/econ/market.gd")
 const YardMod = preload("res://scripts/econ/shipyard.gd")
 const TavernMod = preload("res://scripts/econ/tavern.gd")
@@ -105,6 +106,14 @@ var _omen_t: float = -100.0
 var _board_cd: float = 0.0
 ## Seconds until the guns can bear again after a BREAK OFF (both crews reloading).
 var _reload_t: float = 0.0
+## AI-initiated engagement: the hostile side of the one combat. A hostile that gets
+## in range bears down, telegraphs for 3 s and then opens the duel herself — without
+## this the player could sail through every pirate and every patrol without a fight.
+var _ai_engage = EngagementMod.new()
+var _ai_engage_target = null
+var _ai_prev_heading: float = 0.0
+## The one-line warning the HUD carries while the telegraph runs ("he means to fight").
+var _ai_warn: String = ""
 ## Duel volleys this action, latched so the mission sees the shot a duel ended on.
 var _tut_duel_shots: int = 0
 
@@ -500,6 +509,9 @@ func _physics_process(delta: float) -> void:
 	_drive_player(delta)
 	sim.step(delta)
 	_ai_step(delta)
+	# The other half of one combat: a hostile that closes inside her own range bears
+	# down, warns for 3 s and then opens the duel herself.
+	_ai_engagement_step(delta)
 	_beast_step(delta)
 	_whale_step(delta)
 	_spawn_enemies(delta)
@@ -847,6 +859,225 @@ func _engage() -> void:
 			_add_log("Grappling irons out — the two hulls are locked", Color(0.95, 0.7, 0.4))
 
 
+# ------------------------------------------- hostile captains start fights too
+
+## One frame of the OTHER half of one combat. `engage_action()` is the player's way
+## in: a press inside 400 m. This is the way in from the other side of the water — a
+## hostile that closes inside her faction's range (navy 180 m, pirates 220 m,
+## provoked merchant 200 m) bears down, warns for 3 s and then opens the same duel
+## herself. Without it a hostile sail was a free pass: never press ENGAGE and sail on.
+func _ai_engagement_step(delta: float) -> void:
+	if _ai_engage == null or sim == null or sim.ship.is_empty():
+		return
+	_ai_engage.tick(delta)
+	var foe_speed: float = float(sim.ship.speed)
+	# The player's helm this frame is the chase's only real variable: a captain
+	# turning into the wind is a captain the pursuer can catch.
+	var turn_rate: float = 0.0
+	if delta > 0.0001:
+		turn_rate = absf(wrapf(float(sim.ship.heading) - _ai_prev_heading, -PI, PI)) / delta
+	_ai_prev_heading = float(sim.ship.heading)
+	# A fight is already running — the player's press or one opened here. The duel
+	# owns both sims, so nothing here may add a second one.
+	if duel != null or (combat != null and combat.is_open()):
+		_cancel_ai_telegraph()
+		return
+
+	# 1 — the warning runs. Nobody opens a duel during it, not even the captain who
+	#     asked for it: these 3 s are the run the player is given.
+	if _ai_engage.telegraphing():
+		var t = _ai_engage_target
+		if not _ai_target_alive(t):
+			_cancel_ai_telegraph()
+			return
+		(t as Dictionary)["approach"] = true
+		_ai_warn = _ai_engage_warning(t)
+		if not _ai_engage.ready_to_open():
+			return
+		# The warning is spent: the side screen opens on this frame.
+		var d_open: float = sim.ship.pos.distance_to((t as Dictionary).sim.ship.pos)
+		_cancel_ai_telegraph()
+		if d_open <= ENGAGE_RANGE_M:
+			_open_duel(t)
+		return
+
+	_ai_warn = ""
+	if _ai_engage.blocked():
+		# 15 s after a fight, 25 s after a BREAK OFF: she does not come straight back
+		# at the same range, and a chase she has lost is still a chase she can drop.
+		return
+	# No fight is started over a dialog, a chart, the crew screen or inside a harbour:
+	# the player is busy, and a screen opened underneath one is not a fight, it is a
+	# bug. She still bears down out there — she just waits for the player to be at sea.
+	if _ai_engage_held_by_ui():
+		return
+
+	# 2 — nothing is fighting and nothing is cooling down: the closest willing
+	#     hostile bears down, and inside her faction's range she asks for the duel.
+	var best = null
+	var best_d: float = INF
+	for e in enemies:
+		if bool((e as Dictionary).get("dead", false)):
+			continue
+		var kind: String = String((e as Dictionary).get("kind", ""))
+		var provoked: bool = bool((e as Dictionary).get("provoked", false))
+		if not _ai_engage.is_hostile(kind, provoked):
+			(e as Dictionary)["approach"] = false
+			continue
+		var ed: float = sim.ship.pos.distance_to((e as Dictionary).sim.ship.pos)
+		var in_chase: bool = bool((e as Dictionary).get("approach", false))
+		var close_enough: bool = _ai_engage.should_approach(kind, provoked, ed)
+		if not close_enough and not in_chase:
+			(e as Dictionary)["approach"] = false
+			continue
+		var rate: float = _ai_range_rate(e, ed, delta)
+		var own_speed: float = float((e as Dictionary).get("speed", 5.0))
+		# A chase she has plainly lost — outrun, still opening the range — is dropped
+		# at 320 m with a line in the log, not followed to the edge of the map.
+		if in_chase and _ai_engage.should_give_up(kind, provoked, ed, own_speed,
+				foe_speed, turn_rate, rate):
+			(e as Dictionary)["approach"] = false
+			_add_log("%s — %s" % [String((e as Dictionary).get("name", "The sail")),
+				EngagementMod.FALL_OFF_LINE], Color(0.8, 0.78, 0.6))
+			continue
+		(e as Dictionary)["approach"] = true
+		# Only a captain who can actually hold the chase asks for the fight: inside her
+		# faction's range AND faster, or facing a player who is stopped or turning.
+		if ed <= _ai_engage.threshold_for(kind) and _ai_engage.should_initiate(kind,
+				provoked, ed, own_speed, foe_speed, turn_rate, rate, false) \
+				and (best == null or ed < best_d):
+			best = e
+			best_d = ed
+	if best != null and _ai_engage.begin_telegraph(String((best as Dictionary).get("kind", ""))):
+		_ai_engage_target = best
+		_ai_warn = _ai_engage_warning(best)
+		_add_log(EngagementMod.BEARS_DOWN_LINE % String((best as Dictionary).get("name", "The sail")),
+			Color(0.95, 0.62, 0.32))
+		var guns_line: String = _ai_engage_guns_line(best)
+		if guns_line != "":
+			_add_log(guns_line, Color(0.9, 0.5, 0.35))
+
+
+## The player is not at sea right now: a dialog, the chart, the crew screen or a
+## harbour. A fight opened on top of one of those is a bug, not a fight.
+func _ai_engage_held_by_ui() -> bool:
+	if not _near_port.is_empty():
+		return true
+	if _chart_open:
+		return true
+	if crew_screen != null and crew_screen.is_open():
+		return true
+	if hud != null and not hud.dialog.is_empty():
+		return true
+	return false
+
+
+## Metres per second the range to this hull is changing (+ = she is falling back).
+## Kept per enemy, so a turn by one captain does not read as the other's speed.
+func _ai_range_rate(e, dist: float, delta: float) -> float:
+	var rate: float = 0.0
+	var prev: Variant = (e as Dictionary).get("range_prev", null)
+	if prev is float and delta > 0.0001:
+		rate = (dist - float(prev)) / delta
+	(e as Dictionary)["range_prev"] = dist
+	return rate
+
+
+## Is the duel the telegraph promised still possible? A ship that sank or vanished
+## while the warning ran does not get a fight out of it.
+func _ai_target_alive(e) -> bool:
+	if e == null or not (e is Dictionary):
+		return false
+	var d: Dictionary = e
+	if bool(d.get("dead", false)):
+		return false
+	if d.get("sim", null) == null:
+		return false
+	return true
+
+
+## Drop the warning and the bears-down order. Called when the duel opens, when the
+## player starts her own fight, and when a fight is already running.
+func _cancel_ai_telegraph() -> void:
+	var t = _ai_engage_target
+	if t != null and t is Dictionary:
+		(t as Dictionary)["approach"] = false
+	_ai_engage_target = null
+	_ai_warn = ""
+	if _ai_engage != null:
+		_ai_engage.clear_telegraph()
+
+
+## The guns each side can actually serve, the same figure duel.broadside() reports
+## (cannon slots with hp left, capped by the hands to serve them), so "he outguns you
+## N guns to M" is not a hull score and not a promise the screen contradicts.
+func _ai_gun_count(ship: Dictionary) -> int:
+	var alive: int = 0
+	var cannons: Array = ship.get("cannons", [])
+	for c in cannons:
+		if float((c as Dictionary).get("hp", 1.0)) > 0.0:
+			alive += 1
+	if alive <= 0:
+		return 0
+	var hands: int = 0
+	for m in (ship.get("crew", []) as Array):
+		if float((m as Dictionary).get("health", 0.0)) > 0.0:
+			hands += 1
+	return maxi(1, mini(alive, hands))
+
+
+## The line the telegraph speaks when the fight is not worth picking: the same
+## wording `_open_duel` uses once the screen is up, with RUN in place of the
+## break-off advice. Empty when the guns are even enough to say nothing.
+func _ai_engage_guns_line(e) -> String:
+	if e == null or not (e is Dictionary):
+		return ""
+	var theirs: int = _ai_gun_count((e as Dictionary).sim.ship)
+	var mine: int = _ai_gun_count(sim.ship)
+	if _ai_engage.outgunned(theirs, mine):
+		return _ai_engage.outgun_line(theirs, mine)
+	return ""
+
+
+## The one-line HUD warning for the telegraph: the outgun sentence when she is much
+## stronger, otherwise the plain "he means to fight".
+func _ai_engage_warning(e) -> String:
+	var guns: String = _ai_engage_guns_line(e)
+	if guns != "":
+		return guns
+	var who: String = String((e as Dictionary).get("name", "A sail")) if e is Dictionary else "A sail"
+	return "%s bears down — he means to fight" % who
+
+
+## Test/HUD face of the state machine: is a hostile warning right now, how long is
+## left of it, what the chip says, and what the two cooldowns still hold.
+func ai_telegraph_s() -> float:
+	return _ai_engage.telegraph_left() if _ai_engage != null else 0.0
+
+
+func ai_warning() -> String:
+	return _ai_warn
+
+
+func ai_duel_pending() -> bool:
+	return _ai_engage != null and _ai_engage.telegraphing()
+
+
+func ai_cooldowns() -> Dictionary:
+	if _ai_engage == null:
+		return {"duel": 0.0, "break": 0.0}
+	return {"duel": _ai_engage.duel_cooldown(), "break": _ai_engage.break_cooldown()}
+
+
+## The provocation path. A merchant does not start fights — she is a prize, not a
+## brawler — but a player who has fired on her (opening the action) or grappled her
+## is a lawful target from then on, and she will come for you.
+func _provoke(e) -> void:
+	if e == null or not (e is Dictionary):
+		return
+	(e as Dictionary)["provoked"] = true
+
+
 func _spawn_tracer(from: Vector2, dir_deg: float, speed: float, target) -> void:
 	var mi := MeshInstance3D.new()
 	var sm := SphereMesh.new()
@@ -1183,6 +1414,11 @@ func _fx_step(delta: float) -> void:
 func _open_duel(e) -> void:
 	if e == null or duel != null or combat == null:
 		return
+	# A merchant never starts a fight — she is a prize, not a brawler — but the player
+	# who opens the action on her has fired on her, and she remembers it: from here on
+	# she is a lawful target and will come for you (the heat/aggro path).
+	if String(e.get("kind", "")) == "merchant":
+		_provoke(e)
 	var edef: Dictionary = DB.ship(String(e.get("def_id", "")))
 	if edef.is_empty():
 		_add_log("No fight with that hull", Color(0.7, 0.7, 0.6))
@@ -1283,6 +1519,11 @@ func _finish_duel(ended: String) -> void:
 	_duel_target = null
 	if combat != null:
 		combat.close()
+	# The other side of the water waits as well: 15 s after any fight, 25 s after a
+	# BREAK OFF. She will not come straight back at the range she left.
+	if _ai_engage != null:
+		_ai_engage.end_duel(ended == "fled")
+	_ai_warn = ""
 
 
 ## Book a captured prize: purse, cargo into the hold (capacity rules apply), prisoners.
@@ -1615,6 +1856,16 @@ func _ai_step(delta: float) -> void:
 			var mode: String = String(act.get("mode", "wander"))
 			if mode == "flee" and absf(turn) < 0.05:
 				turn = _steer_towards(es, es.pos * 2.0 - player_ship.pos)
+			e["last_mode"] = mode
+			# A hostile that has priced the fight BEARS DOWN instead of holding the
+			# band she likes: full canvas and the bow at the player. A merchant only
+			# turns like that once she has been fired on (the aggro path `_provoke`
+			# opens); a pirate or a patrol that is running knows better and keeps
+			# running even when the flag says she meant to fight.
+			if bool(e.get("approach", false)) and not bool(e.get("dead", false)):
+				if String(e.get("kind", "")) == "merchant" or (mode != "flee" and mode != "retreat"):
+					throttle = maxf(throttle, 0.95)
+					turn = _steer_towards(es, player_ship.pos)
 			if bool(act.get("surrender", false)):
 				_plunder(e)
 				continue
@@ -3129,6 +3380,8 @@ func _spawn_ship(kind: String, def_id: String, pos: Vector2) -> void:
 		"turn": float(def.get("turn", 1.1)), "dead": false,
 		"draft": float(built.get("draft", 1.5)), "length": float(built.get("length", 12.0)),
 		"ai": _make_ai(kind, def), "ai_state": {},
+		# hostile engagement state: has the player fired on her, and is she closing in
+		"provoked": false, "approach": false,
 	})
 
 func _make_ai(kind: String, def: Dictionary):
@@ -3252,6 +3505,12 @@ func _dock_logic() -> void:
 func _update_tip() -> void:
 	_tip = ""
 	if sim == null or sim.ship.is_empty():
+		return
+	# A hostile that has just decided to fight outranks the sailing advice: this chip
+	# is the HUD warning of the 3 s telegraph, and it carries the outgun sentence when
+	# the fight is one the player should run from.
+	if _ai_warn != "":
+		_tip = _ai_warn
 		return
 	if String(Game.player.get("point_of_sail", "")) == "in_irons":
 		_tip = "IN IRONS  ·  wind dead ahead — fall off the wind"
@@ -4555,6 +4814,15 @@ func hud_state() -> Dictionary:
 		"grapple_range": GRAPPLE_RANGE_M,
 		"enemy_dist_m": _enemy_dist_m(),
 		"reload_s": _reload_t,
+		# --- the hostile half of the one combat (AI-initiated engagement) ---
+		# `ai_telegraph` is the 3 s window before she opens the side screen herself,
+		# `ai_warning` the chip text (the outgun sentence when she is much stronger),
+		# the two cooldown figures are what still stops her coming straight back.
+		"ai_telegraph": ai_duel_pending(),
+		"ai_telegraph_s": ai_telegraph_s(),
+		"ai_warning": _ai_warn,
+		"ai_duel_cd": float(ai_cooldowns().get("duel", 0.0)),
+		"ai_break_cd": float(ai_cooldowns().get("break", 0.0)),
 		"log": log_lines, "speed": s.speed,
 		"dig_ready": _dig_ready(),
 		"stash": float(Game.player.get("stash", 0.0)),
