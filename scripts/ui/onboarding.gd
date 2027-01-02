@@ -1,11 +1,22 @@
 extends CanvasLayer
 ## Six-step onboarding overlay — wave 11 contract §C.2.
 ##
-## It teaches, in order: throttle, helm & course, chart, board/engage, provisions and the
-## side-view combat. Each step is one title, one line of text, and a gold arrow from the
-## card to the control it explains, with a spotlight: the taught control stays at full
-## brightness and everything else is dimmed by a scrim drawn AROUND it (four rects, not
-## one overlay), so the joystick is never covered or dimmed while it is being explained.
+## It teaches, in order: throttle, helm & course, chart, the ActionBtn (one board:
+## BOARD over 400 m, ENGAGE under 400 m, GRAPPLE under 25 m), provisions and the
+## side-view combat — FIRE/CHAIN/GRAPE, BREAK OFF costs 12 s of reload, and hostiles
+## bear down on their own inside 180-220 m (3 s to run). Each step is one title, a short
+## wrapped body, and a gold arrow from the card to the control it explains, with a
+## spotlight: the taught control stays at full brightness and everything else is dimmed
+## by a scrim drawn AROUND it (four rects, not one overlay), so the joystick is never
+## covered or dimmed while it is being explained.
+##
+## Arrow rules (wave 14): a step may only draw its arrow when every control it names is
+## a LIVE, VISIBLE rect published by hud.touch_rects() at the moment the card is shown.
+## No default geometry is ever used as a target: a step whose control is missing (the
+## duel's FIRE/CHAIN/GRAPE row only exists with the side screen open) publishes NO target
+## and no arrow, and carries an illustrative inset instead. Two defects this closes:
+## the BOARD step used to point at the PUMP button (a stale hand-written rect), and the
+## combat step used to point at empty sea HUD under the provisions panel.
 ##
 ## It shows once per save — `Game.player["onboarded"]` — and can be re-opened from the
 ## pause/help control: the HUD emits `onboarding_requested`, which the orchestrator (or
@@ -22,7 +33,22 @@ signal closed
 
 const TOTAL := 6
 const CARD_W := 460.0
-const CARD_H := 182.0
+const CARD_H := 246.0
+## The combat lesson has no control on the sea HUD to point at (FIRE/CHAIN/GRAPE live in
+## the side-view screen, which is not open when the card is shown), so it is a full-card
+## explanation: wider and taller, with the three shot types drawn as an inset.
+const COMBAT_CARD_W := 620.0
+const COMBAT_CARD_H := 350.0
+const INSET_H := 96.0
+const INSET_TOP := 148.0
+const TEXT_PAD := 24.0
+const TEXT_W := 412.0
+const COMBAT_TEXT_W := 572.0
+const TEXT_Y := 62.0
+const TEXT_LINE_H := 18.0
+const TEXT_MAX_LINES := 4
+const DOTS_Y := 150.0
+const ESC_Y := 170.0
 const NEXT_W := 132.0
 const NEXT_H := 56.0
 const SKIP_W := 96.0
@@ -34,6 +60,11 @@ const C_PANEL := Color(0.07, 0.06, 0.04, 0.97)
 const C_SCRIM := Color(0.01, 0.03, 0.04, 0.58)
 
 ## The six steps, in teaching order. `target` names the control the arrow points at.
+## `STEP_CONTROLS` is the authoritative map from step id to the live HUD control ids it
+## may highlight: `joy` is the joystick, `board` is the one ActionBtn (BOARD/ENGAGE/
+## GRAPPLE), `auto`/`set_course`/`course_*` are the helm-strip buttons, `chart`/`crew`
+## are the buttons of that name. A step with an EMPTY list is a full-card explanation and
+## publishes no target at all.
 const STEPS := [
 	{
 		"id": "throttle",
@@ -44,7 +75,7 @@ const STEPS := [
 	{
 		"id": "helm",
 		"title": "HELM & COURSE",
-		"text": "The stick steers; the buttons nudge the course.",
+		"text": "The helm strip steers: -1, +1 or SET nudges the course, AUTO keeps it.",
 		"target": "helm_strip",
 	},
 	{
@@ -56,22 +87,35 @@ const STEPS := [
 	{
 		"id": "board",
 		"title": "BOARD & ENGAGE",
-		"text": "Inside 400 m BOARD reads ENGAGE and opens the side fight.",
+		"text": "One board: BOARD over 400 m, ENGAGE under 400 m, GRAPPLE under 25 m.",
 		"target": "board_button",
 	},
 	{
 		"id": "provisions",
 		"title": "PROVISIONS",
-		"text": "Food and water burn down in days.",
-		"target": "provisions_panel",
+		"text": "CREW counts every hand and the stores. Take stores on at a port: a number must move.",
+		"target": "crew_button",
 	},
 	{
 		"id": "combat",
 		"title": "SIDE-VIEW COMBAT",
-		"text": "A duel is broadside: FIRE, CHAIN, GRAPE.",
-		"target": "combat_band",
+		"text": "One board: ENGAGE under 400 m, GRAPPLE under 25 m. FIRE, CHAIN, GRAPE. BREAK OFF costs 12 s of reload; enemies bear down on their own inside 180-220 m, 3 s to run.",
+		"target": "",
 	},
 ]
+
+## Step id -> live HUD control ids it is allowed to point at. Sourced from hud.gd's own
+## touch_rects() names. A step whose list is empty (or whose controls are not on the
+## sea HUD right now) draws NO arrow: never a fallback rect.
+const STEP_CONTROLS := {
+	"throttle": ["joy"],
+	"helm": ["auto", "set_course", "course_left5", "course_left1", "course_right1",
+		"course_right5"],
+	"chart": ["chart"],
+	"board": ["board"],
+	"provisions": ["crew"],
+	"combat": [],
+}
 
 var main = null
 var game_override = null          # test seam: a node carrying `player`
@@ -143,50 +187,109 @@ func view_size() -> Vector2:
 		return root_ctl.size
 	return Vector2(1280, 800)
 
-## The joystick exactly as hud.gd places it (offsets 26 / -238 / 230 / -34). Kept here as
-## a function so a step can never be laid out over the ship's controls.
-func joystick_rect(sz: Vector2) -> Rect2:
-	return Rect2(26.0, sz.y - 238.0, 204.0, 204.0)
+## Live touch rects of the HUD, in canvas coordinates. `touch_rects()` only publishes
+## controls that exist and are visible right now, which is exactly the rule: a hidden
+## DOCK/DIG/HARPOON button cannot become an arrow target. The overlay reads them from
+## main.hud (the HUD that owns it); `hud_rects` is the headless test seam.
+var hud_rects: Dictionary = {}
 
-func helm_rect(sz: Vector2) -> Rect2:
-	return Rect2(sz.x - 268.0, sz.y - 599.0, 248.0, 56.0)
+func live_hud_rects() -> Dictionary:
+	if not hud_rects.is_empty():
+		return hud_rects
+	var m = main
+	if m != null and is_instance_valid(m):
+		var h = m.get("hud")
+		if h != null and is_instance_valid(h) and h.has_method("touch_rects"):
+			var got = h.call("touch_rects")
+			if typeof(got) == TYPE_DICTIONARY:
+				return got
+	return {}
 
-func chart_rect(sz: Vector2) -> Rect2:
-	return Rect2(sz.x - 146.0, sz.y - 476.0, 98.0, 50.0)
+## The rect of one published control, or Rect2() when the HUD has no such live rect.
+func control_rect(live: Dictionary, name: String) -> Rect2:
+	if not live.has(name):
+		return Rect2()
+	var raw = live[name]
+	if not (raw is Array) or (raw as Array).size() != 4:
+		return Rect2()
+	var a: Array = raw
+	var r := Rect2(float(a[0]), float(a[1]), float(a[2]), float(a[3]))
+	if r.size.x <= 1.0 or r.size.y <= 1.0:
+		return Rect2()
+	return r
 
-func board_rect(sz: Vector2) -> Rect2:
-	return Rect2(sz.x - 258.0, sz.y - 256.0, 98.0, 98.0)
+## Resolve a step's target from LIVE HUD rects. Returns
+## {"rect": Rect2, "controls": [names]} or {} when the control it names is not on screen.
+## The rect is the union of the step's controls (one button, or the whole helm strip).
+## Callers must treat {} as "draw no arrow"; there is no default target.
+func resolve_target(id: String, live: Dictionary) -> Dictionary:
+	var names: Array = (STEP_CONTROLS.get(id, []) as Array)
+	if names.is_empty():
+		return {}
+	var lo := Vector2(INF, INF)
+	var hi := Vector2(-INF, -INF)
+	var found: Array = []
+	for n in names:
+		var r: Rect2 = control_rect(live, String(n))
+		if r.size.x <= 0.0:
+			continue
+		found.append(String(n))
+		lo = Vector2(minf(lo.x, r.position.x), minf(lo.y, r.position.y))
+		hi = Vector2(maxf(hi.x, r.end.x), maxf(hi.y, r.end.y))
+	if found.is_empty():
+		return {}
+	return {"rect": Rect2(lo, hi - lo), "controls": found}
 
-func provisions_rect(sz: Vector2) -> Rect2:
-	return Rect2(254.0 + 284.0, sz.y - 250.0 + 58.0, 258.0, 126.0)
+## True when the step is the arrowless full-card explanation with the shot inset.
+func is_explainer(id: String) -> bool:
+	return (STEP_CONTROLS.get(id, []) as Array).is_empty()
 
-## Middle of the duel's action band: the FIRE/CHAIN/GRAPE/BOARD row the combat screen
-## lays out at sz.y - 28 - 64 with five 10 px gaps.
-func combat_rect(sz: Vector2) -> Rect2:
-	var bw: float = clampf((sz.x - 20.0 * 2.0 - 10.0 * 4.0) / 5.0, 88.0, 176.0)
-	return Rect2(20.0 + 3.0 * (bw + 10.0), sz.y - 28.0 - 64.0, bw, 64.0)
+func card_size_for(id: String, sz: Vector2) -> Vector2:
+	var w: float = minf(CARD_W, sz.x - 32.0)
+	var h: float = CARD_H
+	if id == "combat":
+		w = minf(COMBAT_CARD_W, sz.x - 32.0)
+		h = COMBAT_CARD_H
+	h = minf(h, maxf(CARD_H, sz.y - 2.0 * 56.0))
+	return Vector2(maxf(PANEL_MIN_FLOOR, w), h)
 
-func target_rect_for(sz: Vector2, id: String) -> Rect2:
-	match id:
-		"joystick":
-			return joystick_rect(sz)
-		"helm_strip":
-			return helm_rect(sz)
-		"chart_button":
-			return chart_rect(sz)
-		"board_button":
-			return board_rect(sz)
-		"provisions_panel":
-			return provisions_rect(sz)
-		"combat_band":
-			return combat_rect(sz)
-	return Rect2()
+## The inset the combat lesson draws in its card: the three shot types and what each one
+## does. Rect only; the drawing lives in _draw_inset.
+func combat_inset_rect(card: Rect2) -> Rect2:
+	return Rect2(card.position.x + TEXT_PAD, card.position.y + INSET_TOP,
+		card.size.x - 2.0 * TEXT_PAD, INSET_H)
+
+const PANEL_MIN_FLOOR := 220.0
+
+
+## Lines the card's body wraps to at the card's own width, measured with the font the card
+## draws with. The headless suite asserts every step stays inside TEXT_MAX_LINES, so a
+## longer lesson can never be clipped on screen. `width` 0 means the default text column.
+func body_lines(txt: String, width: float = 0.0) -> int:
+	if _font == null:
+		_font = load("res://assets/fonts/DejaVuSans.ttf")
+		if _font == null:
+			_font = ThemeDB.fallback_font
+	if _font == null or txt == "":
+		return 1
+	var w: float = TEXT_W if width <= 0.0 else width
+	var measured: Vector2 = _font.get_multiline_string_size(txt, HORIZONTAL_ALIGNMENT_LEFT,
+		w, 14)
+	return maxi(1, int(ceil(measured.y / maxf(1.0, _font.get_height(14)))))
+
+
+## True when the body fits the card (dots and ESC line sit below it).
+func body_fits(txt: String, width: float = 0.0) -> bool:
+	return body_lines(txt, width) <= TEXT_MAX_LINES
+
 
 ## The card sits in the top band, shifted left of the helm panel when that panel would
 ## clip it. It is never placed near the joystick (bottom-left) at any viewport size.
-func card_rect(sz: Vector2) -> Rect2:
-	var w: float = minf(CARD_W, sz.x - 32.0)
-	var h: float = CARD_H
+## The combat lesson is a full-card explanation, so it is wider and taller than the rest.
+func card_rect(sz: Vector2, id: String = "") -> Rect2:
+	var dim: Vector2 = card_size_for(id, sz)
+	var w: float = dim.x
+	var h: float = dim.y
 	var x: float = sz.x * 0.5 - w * 0.5
 	x = clampf(x, 16.0, maxf(16.0, sz.x - w - 16.0))
 	var r := Rect2(x, 92.0, w, h)
@@ -262,22 +365,30 @@ func arrow_geometry(card: Rect2, target: Rect2) -> Dictionary:
 	}
 
 ## Layout of the current step. Pure: given a viewport it returns every rect the drawing
-## and the state dictionary need.
+## and the state dictionary need. The target comes from live HUD rects only; a step whose
+## control is absent gets an empty target, an empty arrow and (for the combat explainer)
+## an inset.
 func layout(sz: Vector2 = Vector2.ZERO) -> Dictionary:
 	if sz.x < 10.0:
 		sz = view_size()
 	var step: Dictionary = STEPS[clampi(step_index, 0, TOTAL - 1)]
-	var target: Rect2 = target_rect_for(sz, String(step["target"]))
-	var card: Rect2 = card_rect(sz)
-	var arrow: Dictionary = arrow_geometry(card, target)
+	var id: String = String(step["id"])
+	var resolved: Dictionary = resolve_target(id, live_hud_rects())
+	var has_target: bool = not resolved.is_empty()
+	var target: Rect2 = resolved.get("rect", Rect2())
+	var card: Rect2 = card_rect(sz, id)
+	var arrow: Dictionary = arrow_geometry(card, target) if has_target else {}
+	var inset: Rect2 = combat_inset_rect(card) if id == "combat" else Rect2()
 	var next_pos := Vector2(card.end.x - 24.0 - NEXT_W, card.end.y - 14.0 - NEXT_H)
 	var skip_pos := Vector2(next_pos.x - 12.0 - SKIP_W, card.end.y - 14.0 - SKIP_H)
 	return {
 		"size": sz, "target": target, "card": card, "arrow": arrow,
+		"has_target": has_target, "target_controls": resolved.get("controls", []),
+		"inset": inset, "has_inset": id == "combat",
 		"next": Rect2(next_pos, Vector2(NEXT_W, NEXT_H)),
 		"skip": Rect2(skip_pos, Vector2(SKIP_W, SKIP_H)),
 		"step": clampi(step_index, 0, TOTAL - 1) + 1, "total": TOTAL,
-		"id": String(step["id"]), "title": String(step["title"]), "text": String(step["text"]),
+		"id": id, "title": String(step["title"]), "text": String(step["text"]),
 	}
 
 # ------------------------------------------------------------------------- save glue
@@ -395,13 +506,19 @@ func _relayout() -> void:
 func state() -> Dictionary:
 	var sz: Vector2 = _last_size if _last_size.x > 10.0 else view_size()
 	var L: Dictionary = layout(sz)
-	var arrow: Dictionary = L["arrow"]
-	var ar: Rect2 = arrow["rect"]
+	var has_target: bool = bool(L["has_target"])
 	var tr: Rect2 = L["target"]
 	var cr: Rect2 = L["card"]
 	var nr: Rect2 = L["next"]
 	var sr: Rect2 = L["skip"]
-	return {
+	var ir: Rect2 = L["inset"]
+	# The joystick is published from the LIVE HUD rect when one exists (the same rect the
+	# cards are audited against); the fallback is only for a headless layout call with no
+	# HUD, and it is a probe rect, never a target.
+	var joy_r: Rect2 = control_rect(live_hud_rects(), "joy")
+	if joy_r.size.x <= 0.0:
+		joy_r = Rect2(26.0, sz.y - 238.0, 204.0, 204.0)
+	var out: Dictionary = {
 		"open": _open,
 		"step": int(L["step"]),
 		"index": clampi(step_index, 0, TOTAL - 1),
@@ -409,17 +526,31 @@ func state() -> Dictionary:
 		"id": String(L["id"]),
 		"title": String(L["title"]),
 		"text": String(L["text"]),
-		"target_rect": [tr.position.x, tr.position.y, tr.size.x, tr.size.y],
 		"target_id": String((STEPS[clampi(step_index, 0, TOTAL - 1)] as Dictionary)["target"]),
+		"target_controls": L["target_controls"],
+		"has_arrow": has_target,
+		"has_inset": bool(L["has_inset"]),
+		"inset": [ir.position.x, ir.position.y, ir.size.x, ir.size.y] if bool(L["has_inset"]) else [],
 		"card": [cr.position.x, cr.position.y, cr.size.x, cr.size.y],
-		"arrow": [ar.position.x, ar.position.y, ar.size.x, ar.size.y],
-		"arrow_end": [arrow["end"].x, arrow["end"].y],
 		"next": [nr.position.x, nr.position.y, nr.size.x, nr.size.y],
 		"skip": [sr.position.x, sr.position.y, sr.size.x, sr.size.y],
-		"joystick": [26.0, sz.y - 238.0, 204.0, 204.0],
+		"joystick": [joy_r.position.x, joy_r.position.y, joy_r.size.x, joy_r.size.y],
 		"onboarded": is_onboarded(),
 		"size": [sz.x, sz.y],
 	}
+	# No target rect is published at all when the step cannot resolve one: an empty array
+	# is the contract that says "no arrow", never a fallback rectangle.
+	out["target_rect"] = [tr.position.x, tr.position.y, tr.size.x, tr.size.y] if has_target else []
+	if has_target:
+		var a: Dictionary = L["arrow"]
+		var ar: Rect2 = a["rect"]
+		var ae: Vector2 = a["end"]
+		out["arrow"] = [ar.position.x, ar.position.y, ar.size.x, ar.size.y]
+		out["arrow_end"] = [ae.x, ae.y]
+	else:
+		out["arrow"] = []
+		out["arrow_end"] = []
+	return out
 
 # ------------------------------------------------------------------------- drawing
 
@@ -431,12 +562,16 @@ func _draw_overlay() -> void:
 	var L: Dictionary = layout(sz)
 	var target: Rect2 = L["target"]
 	var card: Rect2 = L["card"]
-	var hole: Rect2 = target.grow(8.0).intersection(Rect2(Vector2.ZERO, sz))
-	if hole.size.x <= 0.0:
-		hole = Rect2()
+	var has_target: bool = bool(L["has_target"])
+	var hole: Rect2 = Rect2()
+	if has_target:
+		hole = target.grow(8.0).intersection(Rect2(Vector2.ZERO, sz))
+		if hole.size.x <= 0.0:
+			hole = Rect2()
 	_draw_scrim(c, sz, hole)
-	_draw_target(c, target)
-	_draw_arrow(c, L["arrow"])
+	if has_target:
+		_draw_target(c, target)
+		_draw_arrow(c, L["arrow"])
 	_draw_card(c, card, L)
 	c.draw_rect(Rect2(0, sz.y - 2, sz.x, 2), Color(0.85, 0.69, 0.29, 0.35))
 
@@ -465,6 +600,8 @@ func _draw_target(c: Control, target: Rect2) -> void:
 		c.draw_line(p, p + Vector2(0.0, t * sy), Color(1, 0.95, 0.72, 0.9), 3.0)
 
 func _draw_arrow(c: Control, arrow: Dictionary) -> void:
+	if arrow.is_empty():
+		return
 	var a: Vector2 = arrow["start"]
 	var b: Vector2 = arrow["end"]
 	var dir: Vector2 = arrow["dir"]
@@ -486,20 +623,51 @@ func _draw_card(c: Control, card: Rect2, L: Dictionary) -> void:
 	c.draw_rect(card, C_PANEL)
 	c.draw_rect(card, C_GOLD, false, 2.0)
 	c.draw_rect(Rect2(card.position + Vector2(10, 10), Vector2(card.size.x - 20, 2)), Color(0.85, 0.69, 0.29, 0.45))
-	c.draw_string(_font_bold, card.position + Vector2(24, 38), String(L["title"]).to_upper(),
+	c.draw_string(_font_bold, card.position + Vector2(TEXT_PAD, 38), String(L["title"]).to_upper(),
 		HORIZONTAL_ALIGNMENT_LEFT, card.size.x - 48, 19, C_GOLD)
-	c.draw_string(_font, card.position + Vector2(24, 72), String(L["text"]),
-		HORIZONTAL_ALIGNMENT_LEFT, card.size.x - 48, 14, Color(0.90, 0.88, 0.80))
-	# progress dots: where you are in the six
+	# The body wraps: the combat steps carry three facts each (ENGAGE/GRAPPLE, BREAK OFF's
+	# 12 s, the 180-220 m enemy attack) and one unwrapped line would clip them.
+	var text_w: float = COMBAT_TEXT_W if bool(L["has_inset"]) else TEXT_W
+	c.draw_multiline_string(_font, card.position + Vector2(TEXT_PAD, TEXT_Y + 14.0),
+		String(L["text"]), HORIZONTAL_ALIGNMENT_LEFT, text_w, 14, TEXT_MAX_LINES,
+		Color(0.90, 0.88, 0.80))
+	if bool(L["has_inset"]):
+		_draw_inset(c, L["inset"])
+	# progress dots: where you are in the six. They sit at the card's own bottom so the
+	# taller combat card does not drag them over its inset.
+	var dots_y: float = card.end.y - (CARD_H - DOTS_Y)
+	var esc_y: float = card.end.y - (CARD_H - ESC_Y)
 	var n: int = int(L["total"])
 	for i in n:
-		var x: float = card.position.x + 24.0 + float(i) * 16.0
-		var y: float = card.position.y + 100.0
+		var x: float = card.position.x + TEXT_PAD + float(i) * 16.0
 		if i + 1 == int(L["step"]):
-			c.draw_circle(Vector2(x + 5.0, y), 5.0, C_GOLD)
+			c.draw_circle(Vector2(x + 5.0, dots_y), 5.0, C_GOLD)
 		else:
-			c.draw_arc(Vector2(x + 5.0, y), 4.5, 0.0, TAU, 12, Color(0.55, 0.60, 0.60, 0.8), 1.2)
-	c.draw_string(_font, card.position + Vector2(24 + float(n) * 16.0 + 8.0, 105.0),
+			c.draw_arc(Vector2(x + 5.0, dots_y), 4.5, 0.0, TAU, 12, Color(0.55, 0.60, 0.60, 0.8), 1.2)
+	c.draw_string(_font, card.position + Vector2(TEXT_PAD + float(n) * 16.0 + 8.0, dots_y - card.position.y + 5.0),
 		"%d / %d" % [int(L["step"]), n], HORIZONTAL_ALIGNMENT_LEFT, -1, 12, C_MUTED)
-	c.draw_string(_font, card.position + Vector2(24, 132), "ESC closes",
+	c.draw_string(_font, card.position + Vector2(TEXT_PAD, esc_y - card.position.y), "ESC closes",
 		HORIZONTAL_ALIGNMENT_LEFT, -1, 11, Color(0.55, 0.58, 0.58, 0.85))
+
+## The combat lesson has no sea-HUD control to highlight, so it explains itself: the three
+## shot types and what each one does, drawn as an inset inside the card. This is the
+## replacement for the arrow that used to point at empty water below the provisions panel.
+func _draw_inset(c: Control, r: Rect2) -> void:
+	if r.size.x <= 0.0 or r.size.y <= 0.0:
+		return
+	c.draw_rect(r, Color(0.03, 0.05, 0.06, 0.92))
+	c.draw_rect(r, Color(0.85, 0.69, 0.29, 0.45), false, 1.0)
+	c.draw_string(_font_bold, r.position + Vector2(12, 18), "THE THREE SHOTS — FIRED FROM THE SIDE VIEW",
+		HORIZONTAL_ALIGNMENT_LEFT, r.size.x - 24, 12, C_GOLD)
+	var rows := [
+		["FIRE", "hulls her — round shot into the hull"],
+		["CHAIN", "cuts her sails — she cannot run"],
+		["GRAPE", "sweeps her deck — crew and morale"],
+	]
+	for i in rows.size():
+		var row: Array = rows[i]
+		var y: float = r.position.y + 42.0 + float(i) * 20.0
+		c.draw_string(_font_bold, Vector2(r.position.x + 12.0, y), String(row[0]),
+			HORIZONTAL_ALIGNMENT_LEFT, 64.0, 13, C_GOLD)
+		c.draw_string(_font, Vector2(r.position.x + 80.0, y), String(row[1]),
+			HORIZONTAL_ALIGNMENT_LEFT, r.size.x - 92.0, 13, C_TEXT)

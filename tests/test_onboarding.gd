@@ -18,6 +18,46 @@ const VP := Vector2(1280, 800)
 const EXPECTED_IDS := ["throttle", "helm", "chart", "board", "provisions", "combat"]
 const EXPECTED_TITLES := ["THROTTLE", "HELM & COURSE", "CHART", "BOARD & ENGAGE", "PROVISIONS", "SIDE-VIEW COMBAT"]
 
+## Keyword -> live HUD control ids. A step whose text names a keyword must point at one of
+## that keyword's live controls; a step that names a control which is NOT on the sea HUD
+## (FIRE/CHAIN/GRAPE only exist with the side view open) must publish NO target at all.
+## This is the map that catches a wrong arrow: 'board' -> ['board'] fails when the target
+## is the PUMP rect, and 'fire' -> ['fire'] fails a target inside the sea HUD.
+const KEYWORD_CONTROLS := {
+	"pump": ["pump"],
+	"fire": ["fire"],
+	"chain": ["chain"],
+	"grape": ["grape"],
+	"break off": ["break"],
+	"chart": ["chart"],
+	"crew": ["crew"],
+	"board": ["board"],
+	"engage": ["board"],
+	"grapple": ["board"],
+	"stick": ["joy"],
+	"sail": ["joy"],
+	"course": ["auto", "set_course", "course_left1", "course_right1", "course_left5",
+		"course_right5"],
+	"stores": ["crew"],
+	"provisions": ["crew"],
+	"rations": ["crew"],
+	"water": ["crew"],
+	"hold": ["crew"],
+}
+
+## The control(s) each step is allowed to highlight, independently of the shipped map.
+## Every one of these must be a live rect published by hud.touch_rects(); the published
+## target must be exactly their union. A target on any other control fails.
+const EXPECTED_CONTROLS := {
+	"throttle": ["joy"],
+	"helm": ["auto", "set_course", "course_left5", "course_left1", "course_right1",
+		"course_right5"],
+	"chart": ["chart"],
+	"board": ["board"],
+	"provisions": ["crew"],
+	"combat": [],
+}
+
 class FakeGame extends Node:
 	var player: Dictionary = {}
 
@@ -44,6 +84,43 @@ func ok(cond: bool, name: String, detail: String = "") -> void:
 func rect_of(a: Array) -> Rect2:
 	return Rect2(float(a[0]), float(a[1]), float(a[2]), float(a[3]))
 
+
+## An empty published target_rect / arrow is the "no arrow" contract: it must be [], never
+## a zero rectangle that would quietly land on whatever happens to be at 0,0.
+func rect_or_empty(a) -> Rect2:
+	if not (a is Array) or (a as Array).size() != 4:
+		return Rect2()
+	return rect_of(a)
+
+
+func union_of(live: Dictionary, names: Array) -> Rect2:
+	var lo := Vector2(INF, INF)
+	var hi := Vector2(-INF, -INF)
+	var found: int = 0
+	for n in names:
+		if not live.has(String(n)):
+			continue
+		var r: Rect2 = rect_of(live[String(n)])
+		if r.size.x <= 0.0:
+			continue
+		found += 1
+		lo = Vector2(minf(lo.x, r.position.x), minf(lo.y, r.position.y))
+		hi = Vector2(maxf(hi.x, r.end.x), maxf(hi.y, r.end.y))
+	if found == 0:
+		return Rect2()
+	return Rect2(lo, hi - lo)
+
+
+## Every KEYWORD_CONTROLS key the text names (lower-cased, spaces kept).
+func keywords_in(txt: String) -> Array:
+	var low: String = txt.to_lower()
+	var out: Array = []
+	for k in KEYWORD_CONTROLS.keys():
+		if low.find(String(k)) != -1:
+			out.append(String(k))
+	return out
+
+
 func _run() -> void:
 	# The save this suite drives. When the project autoloads are registered (they are in
 	# 4.7 even under --script) this is the real Game node; otherwise it is a stand-in with
@@ -61,6 +138,39 @@ func _run() -> void:
 	root.add_child(ob)
 	await process_frame
 
+	# A real HUD supplies the LIVE control rects every arrow must resolve against. Its own
+	# onboarding points at a separate, already-taught save so its 0.75 s auto-open cannot
+	# pop over this suite.
+	var hud_save := FakeGame.new()
+	hud_save.name = "HudSave"
+	root.add_child(hud_save)
+	hud_save.set("player", {"onboarded": true})
+	var hud = HUD.new()
+	root.add_child(hud)
+	await process_frame
+	hud.onboarding.game_override = hud_save
+	var LIVE: Dictionary = hud.touch_rects()
+	ok(not LIVE.is_empty(), "the live HUD publishes its control rects", "%d rects" % LIVE.size())
+	ok(LIVE.has("board") and LIVE.has("pump") and LIVE.has("crew") and LIVE.has("chart"),
+		"the live HUD publishes the board/pump/crew/chart rects the audit compares")
+	ob.hud_rects = LIVE
+
+	# ------------------------------------------------- the keyword -> control audit
+	# Every keyword a card may name resolves to a real sea-HUD rect, and the words that
+	# belong to the side view (FIRE / CHAIN / GRAPE) are NOT on the sea HUD at all — which
+	# is why their step is an explainer. This is the audit that catches a wrong arrow: the
+	# pump rect is a real rect, so a BOARD card pointing at it would pass a "some rect"
+	# check and still be wrong.
+	ok(LIVE.has("pump") and LIVE.has("chart") and LIVE.has("crew") and LIVE.has("joy"),
+		"the sea HUD publishes the pump/chart/crew/joystick rects the keywords resolve to")
+	ok(not LIVE.has("fire") and not LIVE.has("chain") and not LIVE.has("grape"),
+		"FIRE/CHAIN/GRAPE are not sea-HUD controls, so they can never be a target")
+	ok(not rect_of(LIVE["pump"]).intersects(rect_of(LIVE["board"])),
+		"the PUMP rect and the BOARD/ENGAGE rect are different controls")
+	for kw in ["pump", "chart", "crew", "sail", "stick"]:
+		var lname: String = String((KEYWORD_CONTROLS[kw] as Array)[0])
+		ok(LIVE.has(lname), "keyword '%s' resolves to the live '%s' rect" % [kw, lname])
+
 	# ---------------------------------------------------------------- the six steps
 	ok(ob.total_steps() == 6, "the tutorial has six steps", str(ob.total_steps()))
 	ok(Onboarding.STEPS.size() == 6, "six step definitions exist")
@@ -75,6 +185,59 @@ func _run() -> void:
 	ok(ids == EXPECTED_IDS, "the steps teach in the contracted order", str(ids))
 	ok(titles == EXPECTED_TITLES, "the steps carry their titles", str(titles))
 
+	# ---------------------------------------------------------------- the same combat truth
+	# One board: ENGAGE under 400 m, GRAPPLE under 25 m, FIRE/CHAIN/GRAPE inside the side
+	# screen, BREAK OFF costs 12 s of reload and hostiles bear down on their own inside
+	# 180-220 m. The overlay must not teach the removed sea guns or a second fight.
+	var board_txt: String = String((Onboarding.STEPS[3] as Dictionary)["text"])
+	ok(board_txt.find("BOARD") != -1, "the board step still names the button")
+	ok(board_txt.find("ENGAGE") != -1, "the board step names ENGAGE under 400 m")
+	ok(board_txt.find("400") != -1, "the board step carries the 400 m range")
+	ok(board_txt.find("GRAPPLE") != -1, "the board step names GRAPPLE")
+	ok(board_txt.find("25") != -1, "the board step carries the 25 m grapple range")
+	ok(board_txt.to_lower().find("one board") != -1, "the board step says there is one board")
+	var combat_txt: String = String((Onboarding.STEPS[5] as Dictionary)["text"])
+	ok(combat_txt.find("One board") != -1, "the combat step repeats that there is one board")
+	ok(combat_txt.find("ENGAGE") != -1 and combat_txt.find("GRAPPLE") != -1,
+		"the combat step carries ENGAGE and GRAPPLE")
+	ok(combat_txt.find("FIRE") != -1 and combat_txt.find("CHAIN") != -1 and combat_txt.find("GRAPE") != -1,
+		"the combat step carries the three shot types")
+	ok(combat_txt.find("BREAK OFF") != -1, "the combat step names BREAK OFF")
+	ok(combat_txt.find("12 s") != -1, "the combat step says BREAK OFF costs 12 s")
+	ok(combat_txt.find("180-220") != -1, "the combat step says enemies attack inside 180-220 m")
+	ok(combat_txt.to_lower().find("on their own") != -1, "the combat step says enemies attack on their own")
+	ok(combat_txt.find("3 s") != -1, "the combat step carries the 3 s telegraph")
+	ok(combat_txt.to_lower().find("reload") != -1, "the combat step says the 12 s is a reload")
+	var sea_guns: int = 0
+	var gun_words: int = 0
+	for s in Onboarding.STEPS:
+		var body: String = String((s as Dictionary)["text"])
+		if body.find("PORT") != -1 or body.find("STBD") != -1:
+			sea_guns += 1
+	ok(sea_guns == 0, "no onboarding step sends the player to PORT/STBD", str(sea_guns))
+	# the chart step says 'ports' (harbours); the combat steps must not use the word at all
+	for i in [3, 5]:
+		if String((Onboarding.STEPS[i] as Dictionary)["text"]).to_lower().find("port") != -1 \
+				or String((Onboarding.STEPS[i] as Dictionary)["text"]).find("STBD") != -1:
+			gun_words += 1
+	ok(gun_words == 0, "the board and combat steps never mention the removed sea guns", str(gun_words))
+	# the bodies wrap inside the card instead of clipping: measured with the real font
+	var clipped: Array = []
+	for s in Onboarding.STEPS:
+		var sd2: Dictionary = s
+		if not ob.body_fits(String(sd2["text"])):
+			clipped.append("%s:%d" % [String(sd2["id"]), ob.body_lines(String(sd2["text"]))])
+	ok(clipped.is_empty(), "every onboarding body fits the card in %d lines" % Onboarding.TEXT_MAX_LINES,
+		str(clipped))
+	ok(ob.body_lines(combat_txt) >= 2, "the combat lesson really wraps", str(ob.body_lines(combat_txt)))
+	ok(ob.body_lines(combat_txt) <= Onboarding.TEXT_MAX_LINES, "the combat lesson wraps inside the card")
+	ok(Onboarding.CARD_H >= Onboarding.TEXT_Y + float(Onboarding.TEXT_MAX_LINES) * Onboarding.TEXT_LINE_H,
+		"the card is tall enough for its wrapped body")
+	ok(Onboarding.DOTS_Y > Onboarding.TEXT_Y + float(Onboarding.TEXT_MAX_LINES) * Onboarding.TEXT_LINE_H,
+		"the progress dots sit below the wrapped body")
+	ok(Onboarding.CARD_H - 14.0 - Onboarding.NEXT_H > Onboarding.ESC_Y,
+		"Next and Skip sit below the ESC line")
+
 	# ---------------------------------------------------------------- first run
 	ok(ob.should_show(), "a fresh save is offered the tutorial")
 	ok(ob.show_if_needed(), "show_if_needed opens it for a fresh save")
@@ -86,23 +249,22 @@ func _run() -> void:
 	ob.skipped.connect(func(): hits.skipped += 1)
 
 	# ---------------------------------------------------------------- walk the steps
+	# Every target is audited against the LIVE HUD rect of the control the card names:
+	# the published target must be exactly the union of that control's own rect, the
+	# arrow must land on it, and no control outside the named set may be highlighted.
 	for i in 6:
 		var st: Dictionary = ob.state()
 		var sz := Vector2(float(st["size"][0]), float(st["size"][1]))
 		var view := Rect2(Vector2.ZERO, sz)
+		var id := String(st["id"])
 		ok(int(st["total"]) == 6, "step %d publishes total 6" % (i + 1))
 		ok(int(st["step"]) == i + 1, "the overlay is on step %d" % (i + 1), str(int(st["step"])))
-		ok(String(st["id"]) == String(EXPECTED_IDS[i]), "step %d is '%s'" % [i + 1, EXPECTED_IDS[i]], String(st["id"]))
+		ok(id == String(EXPECTED_IDS[i]), "step %d is '%s'" % [i + 1, EXPECTED_IDS[i]], id)
 
 		var view_at_1280: Dictionary = ob.layout(VP)
-		var target := rect_of(st["target_rect"])
-		var target1280 := rect_of([(view_at_1280["target"] as Rect2).position.x, (view_at_1280["target"] as Rect2).position.y,
-			(view_at_1280["target"] as Rect2).size.x, (view_at_1280["target"] as Rect2).size.y])
-		ok(view.grow(0.5).encloses(target), "step %d targets a rect inside the viewport" % (i + 1),
-			"%.0fx%.0f at %.0f,%.0f" % [target.size.x, target.size.y, target.position.x, target.position.y])
-		ok(Rect2(Vector2.ZERO, VP).encloses(target1280), "step %d targets a rect inside 1280x800" % (i + 1),
-			"%.0f,%.0f" % [target1280.position.x, target1280.position.y])
-
+		var has_arrow: bool = bool(st["has_arrow"])
+		var target := rect_or_empty(st["target_rect"])
+		var expected: Array = EXPECTED_CONTROLS[id]
 		var card := rect_of(st["card"])
 		var card1280: Rect2 = view_at_1280["card"]
 		ok(view.grow(0.5).encloses(card), "step %d keeps its card inside the viewport" % (i + 1))
@@ -112,11 +274,94 @@ func _run() -> void:
 		ok(not card1280.intersects(rect_of([26.0, VP.y - 238.0, 204.0, 204.0])),
 			"step %d does not cover the joystick at 1280x800" % (i + 1))
 
-		var arrow := rect_of(st["arrow"])
+		var pump_r := rect_of(LIVE["pump"])
+		ok(not target.intersects(pump_r),
+			"step %d does not point at the PUMP button" % (i + 1),
+			"target=%s" % str(target))
+
+		if expected.is_empty():
+			# the side-view combat lesson: full-card explainer, no arrow at all
+			ok(not has_arrow and (st["target_rect"] as Array).is_empty() and (st["arrow"] as Array).is_empty(),
+				"step %d is an explainer with NO target rect and NO arrow" % (i + 1),
+				"target=%s arrow=%s" % [str(st["target_rect"]), str(st["arrow"])])
+			# ...because every control its text names lives in the side view, not the sea HUD
+			var cnamed: Array = keywords_in(String(st["text"]))
+			ok(cnamed.has("fire") and cnamed.has("chain") and cnamed.has("grape"),
+				"step %d names the three shot types" % (i + 1), str(cnamed))
+			var clive: Array = []
+			for ck in cnamed:
+				for cc in (KEYWORD_CONTROLS[ck] as Array):
+					if LIVE.has(String(cc)):
+						clive.append(String(cc))
+			ok(clive.has("board"),
+				"step %d also names the sea board control (ENGAGE/GRAPPLE), but no arrow" % (i + 1),
+				str(clive))
+			ok(bool(st["has_inset"]),
+				"step %d teaches side-view controls, so it is the inset explainer, not an arrow" % (i + 1))
+			var inset := rect_or_empty(st["inset"])
+			ok(inset.size.x >= 300.0 and inset.size.y >= 80.0,
+				"step %d inset is big enough to read" % (i + 1),
+				"%.0fx%.0f" % [inset.size.x, inset.size.y])
+			ok(card.encloses(inset), "step %d keeps the inset inside the card" % (i + 1))
+			ok(card.size.x > Onboarding.CARD_W and card.size.y > Onboarding.CARD_H,
+				"step %d is a full card, not a 460x246 step card" % (i + 1),
+				"%.0fx%.0f" % [card.size.x, card.size.y])
+			var next6 := rect_of(st["next"])
+			var skip6 := rect_of(st["skip"])
+			ok(next6.size.y >= 56.0 and skip6.size.y >= 48.0,
+				"step %d keeps finger-sized Next/Skip on the big card" % (i + 1))
+			ok(card.grow(0.5).encloses(next6) and card.grow(0.5).encloses(skip6),
+				"step %d keeps Next and Skip inside the big card" % (i + 1))
+			ob._btn_next.pressed.emit()
+			await process_frame
+			continue
+
+		ok(has_arrow, "step %d publishes a target" % (i + 1))
+		ok(expected == Onboarding.STEP_CONTROLS[id],
+			"step %d's control map is the shipped one" % (i + 1))
+		var want := union_of(LIVE, expected)
+		ok(want.size.x > 0.0, "step %d names a live HUD control" % (i + 1))
+		ok(target.position.distance_to(want.position) < 0.01 and target.size.distance_to(want.size) < 0.01,
+			"step %d target is exactly the rect of the control its text names" % (i + 1),
+			"target=%s want=%s" % [str(target), str(want)])
+		ok(view.grow(0.5).encloses(target), "step %d targets a rect inside the viewport" % (i + 1),
+			"%.0fx%.0f at %.0f,%.0f" % [target.size.x, target.size.y, target.position.x, target.position.y])
+
+		var arrow := rect_or_empty(st["arrow"])
 		ok(view.grow(0.5).encloses(arrow), "step %d arrow rect is inside the viewport" % (i + 1),
 			"%.0fx%.0f" % [arrow.size.x, arrow.size.y])
 		var end := Vector2(float(st["arrow_end"][0]), float(st["arrow_end"][1]))
 		ok(target.grow(8.0).has_point(end), "step %d arrow lands on the control it explains" % (i + 1))
+
+		# No control outside the step's named set may be hit, even partly.
+		var intruders: Array = []
+		for cname in LIVE.keys():
+			if expected.has(String(cname)):
+				continue
+			var other := rect_of(LIVE[String(cname)])
+			if target.intersects(other) and not other.encloses(target):
+				intruders.append(String(cname))
+		ok(intruders.is_empty(), "step %d highlights no control its text does not name" % (i + 1),
+			str(intruders))
+
+		# keyword guard: every control word in the body must be one of the live controls the
+		# target intersects, and a control word with no sea-HUD rect forbids a target.
+		var named: Array = keywords_in(String(st["text"]))
+		var live_named: Array = []
+		for k in named:
+			for c in (KEYWORD_CONTROLS[k] as Array):
+				if LIVE.has(String(c)) and not live_named.has(String(c)):
+					live_named.append(String(c))
+		ok(not named.is_empty(), "step %d names a control keyword" % (i + 1), str(named))
+		ok(not live_named.is_empty(), "step %d names a control that exists on the sea HUD" % (i + 1))
+		var union := union_of(LIVE, live_named)
+		ok(union.intersects(target), "step %d target is on a control its text names" % (i + 1),
+			"%s vs %s" % [str(target), str(union)])
+		# the arrow lands on EVERY live control the text names and on nothing else
+		ok(target.position.distance_to(union.position) < 0.01
+				and target.size.distance_to(union.size) < 0.01,
+			"step %d target is exactly the union of every control its text names" % (i + 1),
+			"target=%s named=%s" % [str(target), str(union)])
 
 		var next := rect_of(st["next"])
 		var skip := rect_of(st["skip"])
@@ -128,6 +373,41 @@ func _run() -> void:
 
 		ob._btn_next.pressed.emit()
 		await process_frame
+
+	# ---------------------------------------------------------------- the arrow audit
+	# 1. The shipped map is the contract the guard checks, step by step.
+	for id in EXPECTED_IDS:
+		ok(Onboarding.STEP_CONTROLS.get(id, []) == EXPECTED_CONTROLS[id],
+			"the shipped control map for '%s' names only its real control" % String(id))
+	# 2. No live HUD rect -> no arrow at all, for every step. The old code's fallback rect
+	#    (the PUMP button for BOARD, the bottom band for combat) must never come back.
+	ob.close()
+	ob.hud_rects = {}
+	ob.open()
+	for i in 6:
+		ob.step_index = i
+		ob._relayout()
+		await process_frame
+		var st2: Dictionary = ob.state()
+		ok(not bool(st2["has_arrow"]) and (st2["target_rect"] as Array).is_empty()
+				and (st2["arrow"] as Array).is_empty(),
+			"step %d publishes no target without a live HUD rect" % (i + 1))
+		if i == 5:
+			ok(bool(st2["has_inset"]), "the combat explainer still carries its inset without a HUD")
+	ob.close()
+	ob.hud_rects = LIVE
+	# 3. One missing control kills exactly that step's arrow (no fallback to a neighbour).
+	ob.open()
+	ob.hud_rects = LIVE.duplicate(true)
+	ob.hud_rects.erase("chart")
+	ob.step_index = 2
+	ob._relayout()
+	await process_frame
+	var st3: Dictionary = ob.state()
+	ok(not bool(st3["has_arrow"]) and (st3["target_rect"] as Array).is_empty(),
+		"a chart step with no live chart button draws no arrow")
+	ob.close()
+	ob.hud_rects = LIVE
 
 	ok(not ob.is_open(), "the overlay closes on the last step")
 	ok(bool((save_node.get("player") as Dictionary).get("onboarded", false)),
@@ -163,9 +443,8 @@ func _run() -> void:
 	ok(bool((save_node.get("player") as Dictionary).get("onboarded", false)), "ESC counts as taught")
 
 	# ---------------------------------------------------------------- re-open from help
-	var hud = HUD.new()
-	root.add_child(hud)
-	await process_frame
+	# `hud` was created at the top of the suite to supply the live rects, and its own
+	# onboarding is pointed at a separate save; here it is re-pointed at this one.
 	hud.onboarding.game_override = save_node
 	save_node.set("player", {"onboarded": true})
 	ok(not hud.show_onboarding_if_needed(), "a taught save does not get the tutorial on load")

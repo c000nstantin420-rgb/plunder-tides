@@ -41,6 +41,11 @@ const ROW_H := 64.0
 const MAX_ROWS := 10
 const MARGIN := 16.0
 const SIDE_W := 284.0
+## 64 px close target 24 px in from the corner, and the first body row starts below it:
+## the old y = 74 put the roster's and the side column's top edge under the button.
+const CLOSE_PX := 64.0
+const CLOSE_INSET := 24.0
+const BODY_TOP := 96.0
 const SKILL_KEYS := ["sailor", "gunner", "carpenter", "fighter", "cook", "charisma"]
 const SKILL_MARKS := ["SAI", "GUN", "CAR", "FIG", "COO", "CHA"]
 
@@ -50,6 +55,7 @@ var ship: Dictionary = {}
 var state: Dictionary = {}
 var _open: bool = false
 var _root: Control
+var _block: Control
 var _font: Font
 var _font_bold: Font
 
@@ -68,6 +74,14 @@ func _ready() -> void:
 	_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	add_child(_root)
 	_root.draw.connect(_draw_screen)
+	# The crew screen is a modal: an invisible full-screen STOP under its own drawing
+	# keeps the HUD buttons behind it (layer 10) from being pressed while it is open.
+	# Without this a tap on the panel's empty water hit the CREW / CHART / ZOOM row
+	# underneath and opened whatever was there.
+	_block = Control.new()
+	_block.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_block.mouse_filter = Control.MOUSE_FILTER_STOP
+	_root.add_child(_block)
 	# Touch-first: the screen could only be left with ESC or the CREW toggle. Add a real
 	# 64 px close target so it always has a visible way out.
 	var close_btn := Button.new()
@@ -159,15 +173,19 @@ func _draw_screen() -> void:
 ## right and the muster strip pinned under the roster. A short window shows fewer rows
 ## instead of pushing the muster strip off screen.
 func layout_for(sz: Vector2) -> Dictionary:
-	var rows_fit: int = int(floor((sz.y - 74.0 - 12.0 - 58.0 - 8.0) / ROW_H))
+	var rows_fit: int = int(floor((sz.y - BODY_TOP - 12.0 - 58.0 - 8.0) / ROW_H))
 	var visible: int = clampi(rows_fit, 1, MAX_ROWS)
-	var roster := Rect2(MARGIN, 74.0, sz.x - MARGIN * 2.0 - SIDE_W - MARGIN, ROW_H * float(visible))
-	var side := Rect2(sz.x - MARGIN - SIDE_W + 4.0, 74.0, SIDE_W - 8.0, 372.0)
+	var roster := Rect2(MARGIN, BODY_TOP, sz.x - MARGIN * 2.0 - SIDE_W - MARGIN, ROW_H * float(visible))
 	var muster_y: float = minf(roster.position.y + roster.size.y + 12.0, sz.y - 58.0 - 8.0)
+	# the side column stops above the muster strip: ending it at the screen bottom put
+	# its last 20 px under the muster plate
+	var side := Rect2(sz.x - MARGIN - SIDE_W + 4.0, BODY_TOP, SIDE_W - 8.0, maxf(120.0, muster_y - 12.0 - BODY_TOP))
 	return {
 		"roster": roster,
 		"side": side,
 		"muster": Rect2(MARGIN, muster_y, sz.x - MARGIN * 2.0, 58.0),
+		# 64 px close target, 24 px in from the top-right corner — the chart's numbers.
+		"close": Rect2(sz.x - CLOSE_INSET - CLOSE_PX, CLOSE_INSET, CLOSE_PX, CLOSE_PX),
 		"visible": visible
 	}
 
@@ -194,8 +212,12 @@ func _draw_header(c: Control, sz: Vector2, visible_rows: int) -> void:
 		HORIZONTAL_ALIGNMENT_LEFT, 420, 10, C_MUTED)
 	var clock := String(state.get("clock", ""))
 	if clock != "":
-		c.draw_string(_font, Vector2(sz.x - MARGIN - 220, 34), "DAY %d · %s" % [int(state.get("day", 1)), clock],
-			HORIZONTAL_ALIGNMENT_RIGHT, 220, 14, C_MUTED)
+		# right-aligned into the slot that ends left of the close button, so the button
+		# never sits on the day/clock line
+		var slot_w: float = 220.0
+		var slot_x: float = sz.x - CLOSE_INSET - CLOSE_PX - 24.0 - slot_w
+		c.draw_string(_font, Vector2(slot_x, 34), "DAY %d · %s" % [int(state.get("day", 1)), clock],
+			HORIZONTAL_ALIGNMENT_RIGHT, slot_w, 14, C_MUTED)
 
 # ---------------------------------------------------------------------------
 # roster rows

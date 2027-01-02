@@ -11,9 +11,15 @@ const Tutorial = preload("res://scripts/quest/tutorial.gd")
 const Screen = preload("res://scripts/ui/tutorial_screen.gd")
 
 const IDS := ["throttle", "helm_course", "wind_rose", "chart_course", "provisions",
-	"engage", "broadside", "prize"]
-const TOTAL := 8
-const EXPECT_TOTAL := {"gold": 120, "renown": 30, "rations": 6, "water": 4}
+	"engage", "broadside", "escape", "grapple", "prize"]
+const TOTAL := 10
+const EXPECT_TOTAL := {"gold": 135, "renown": 40, "rations": 6, "water": 4}
+## The eight original rewards, unchanged: the two new lessons pay their own.
+const BASE_REWARDS := {
+	"throttle": {"gold": 10}, "helm_course": {"gold": 15}, "wind_rose": {"rations": 2},
+	"chart_course": {"gold": 20}, "provisions": {"rations": 4, "water": 4},
+	"engage": {"gold": 25}, "broadside": {"renown": 10}, "prize": {"gold": 50, "renown": 20},
+}
 const REWARD_KEYS := ["gold", "rations", "water", "renown"]
 
 var passes: int = 0
@@ -46,6 +52,7 @@ func drive(t, upto: int, log: Dictionary = {}) -> Dictionary:
 		log["rewards"] = []
 	var ctx: Dictionary = {}
 	var opened: bool = false
+	var prov_polled: bool = false
 	var guard: int = 0
 	while t.index() < upto and guard < 400:
 		guard += 1
@@ -69,11 +76,17 @@ func drive(t, upto: int, log: Dictionary = {}) -> Dictionary:
 				else:
 					ctx["chart_open"] = false
 					ctx["course_port"] = "port_tortuga"
+					# a plotted course is not arrival: the live arrival signal is required
+					ctx["at_port"] = true
+					ctx["arrived_port"] = "port_tortuga"
 			"provisions":
 				ctx["crew_open"] = true
-				ctx["rations"] = 10.0
-				ctx["water"] = 10.0
 				ctx["crew_living"] = 3
+				ctx["cargo_used"] = 0
+				ctx["water"] = 10.0
+				# the first poll at the step latches the store baseline (and must fail);
+				# the second one loads a unit, so a number really moved
+				ctx["rations"] = 10.0 if not prov_polled else 11.0
 			"engage":
 				ctx["enemy_id"] = "merchant_1"
 				ctx["enemy_dist_m"] = 300.0
@@ -83,6 +96,20 @@ func drive(t, upto: int, log: Dictionary = {}) -> Dictionary:
 					ctx["shots_fired"] = 0
 			"broadside":
 				ctx["shots_fired"] = int(ctx.get("shots_fired", 0)) + 1
+			"escape":
+				# the player presses BREAK OFF: the action shuts, the hulls part 180..260 m
+				# and the 12 s gun clock starts
+				ctx["engaged"] = false
+				ctx["boarding"] = false
+				ctx["enemy_dist_m"] = 220.0
+				ctx["reload_s"] = 12.0
+			"grapple":
+				# she closes again inside 25 m and the rail locks
+				ctx["reload_s"] = 0.0
+				ctx["enemy_id"] = "merchant_1"
+				ctx["enemy_dist_m"] = 20.0
+				ctx["engaged"] = true
+				ctx["boarding"] = true
 			"prize":
 				ctx["prize_taken"] = true
 				ctx["boarding_won"] = true
@@ -90,6 +117,8 @@ func drive(t, upto: int, log: Dictionary = {}) -> Dictionary:
 			_:
 				break
 		var res: Dictionary = t.poll(ctx)
+		if id == "provisions":
+			prov_polled = true
 		for a in res.get("advanced", []):
 			log["adv"].append(String(a))
 		for r in res.get("rewards", []):
@@ -104,11 +133,13 @@ func _run() -> void:
 	_test_step_checks()
 	_test_latches_and_wind()
 	_test_broadside_baseline()
+	_test_step_guards()
 	_test_full_run()
 	_test_rewards_and_replay()
 	_test_robustness()
 	_test_screen()
 	_test_card_text_matches_check()
+	_test_combat_rules_taught()
 	await _test_main_wiring()
 	print("")
 	print("RESULT tutorial: %d passed, %d failed" % [passes, fails])
@@ -142,9 +173,9 @@ func _test_source() -> void:
 func _test_definition() -> void:
 	var t = Tutorial.new()
 	ok(t is RefCounted, "Tutorial.new() is RefCounted")
-	ok(t.total() == TOTAL, "total() is 8", "total=%d" % t.total())
+	ok(t.total() == TOTAL, "total() is 10", "total=%d" % t.total())
 	var steps: Array = t.steps()
-	ok(steps.size() == TOTAL, "steps() returns 8 definitions")
+	ok(steps.size() == TOTAL, "steps() returns 10 definitions")
 	var ids: Array = []
 	var titles: Dictionary = {}
 	var ok_fields: int = 0
@@ -192,7 +223,7 @@ func _test_initial_and_idle() -> void:
 	for key in ["step", "total", "text", "target", "id", "title", "reward", "done"]:
 		ok(st.has(key), "state() publishes '%s'" % key)
 	ok(int(st.get("step", 0)) == 1, "starts at step 1")
-	ok(int(st.get("total", 0)) == TOTAL, "state total is 8")
+	ok(int(st.get("total", 0)) == TOTAL, "state total is 10")
 	ok(String(st.get("id", "")) == "throttle", "first step is throttle")
 	ok(String(st.get("text", "")) == String(t.steps()[0]["text"]), "state text is the step text")
 	ok(String(st.get("target", "")) == String(t.steps()[0]["target"]), "state target is the step target")
@@ -210,7 +241,8 @@ func _test_initial_and_idle() -> void:
 		"helm_err_deg": 180.0, "point_of_sail": "", "chart_open": false, "course_port": "",
 		"crew_open": false, "rations": 0.0, "water": 0.0, "crew_living": 0,
 		"enemy_id": "", "enemy_dist_m": -1.0, "engaged": false, "shots_fired": 0,
-		"boarding": false, "boarding_won": false, "prize_taken": false, "struck": false, "dt": 0.0}
+		"boarding": false, "boarding_won": false, "prize_taken": false, "struck": false, "dt": 0.0,
+		"reload_s": 0.0, "break_off": false}
 	for id in IDS:
 		ok(not t.check_step(String(id), junk), "step '%s' fails on zeroed state" % String(id))
 		ok(not t.check_step(String(id), {"throttle": NAN, "speed_kn": NAN, "helm_err_deg": NAN,
@@ -265,7 +297,10 @@ func _test_step_checks() -> void:
 	ok(r2.get("advanced", []) == ["helm_course"], "poll advances step 2 when check passes")
 	ok(t2.index() == 2, "index is 2 after step 2")
 
-	# ---- step 4: chart + set course to a port
+	# ---- step 4: the chart step counts REAL ARRIVAL, not a set course
+	# BUG 3: the old check passed on chart-open + course-set, so the step completed while
+	# the player was still at sea. Every proxy below must fail; only the live harbour
+	# signal (main._near_port) closes the lesson.
 	var t4 = Tutorial.new()
 	drive(t4, 3)
 	ok(not t4.check({"course_port": "port_tortuga"}), "chart: course port without opening chart fails")
@@ -276,7 +311,22 @@ func _test_step_checks() -> void:
 	ok(t4.meter({"chart_open": true}) > 0.0 and t4.meter({"chart_open": true}) < 1.0,
 		"chart meter half after opening the chart")
 	var r4c: Dictionary = t4.poll({"chart_open": false, "course_port": "port_tortuga"})
-	ok(r4c.get("advanced", []) == ["chart_course"], "chart: course to a port after opening passes")
+	ok(r4c.get("advanced", []).is_empty() and t4.index() == 3,
+		"chart: a course merely set never passes (no arrival)")
+	ok(not t4.check({"course_port": "port_tortuga"}), "chart: course set, no harbour, no pass")
+	ok(not t4.check({"chart_open": true, "course_port": "port_tortuga"}),
+		"chart: the chart being open over a set course is not arrival")
+	var r4d: Dictionary = t4.poll({"at_port": true, "arrived_port": "port_tortuga"})
+	ok(r4d.get("advanced", []).is_empty() and t4.index() == 3,
+		"chart: arriving with no plotted course does not pass")
+	ok(not t4.check({"course_port": "port_tortuga", "at_port": true, "arrived_port": "port_otter"}),
+		"chart: arriving at another port than the course is not the lesson")
+	ok(t4.check({"course_port": "port_tortuga", "at_port": true}),
+		"chart: the harbour signal alone closes the lesson")
+	var r4e: Dictionary = t4.poll({"chart_open": false, "course_port": "port_tortuga",
+		"at_port": true, "arrived_port": "port_tortuga"})
+	ok(r4e.get("advanced", []) == ["chart_course"],
+		"chart: real arrival inside the plotted harbour passes")
 	ok(t4.index() == 4, "index is 4 after chart step")
 
 	# ---- step 5: provisions / crew
@@ -293,6 +343,23 @@ func _test_step_checks() -> void:
 	var r5d: Dictionary = t5.poll({"crew_open": false, "rations": 10.0, "water": 10.0, "crew_living": 3})
 	ok(r5d.get("advanced", []) == ["provisions"], "provisions: crew screen seen + stores passes")
 	ok(t5.index() == 5, "index is 5 after provisions step")
+
+	# BUG 3 guard: full stores that never move are NOT the lesson. The panel may be open
+	# and the numbers healthy; without a move the step stays open (the old proxy passed).
+	var tg = Tutorial.new()
+	drive(tg, 4)
+	tg.poll({"crew_open": true, "rations": 10.0, "water": 10.0, "crew_living": 3, "cargo_used": 2})
+	var still: Dictionary = tg.poll({"crew_open": false, "rations": 10.0, "water": 10.0,
+		"crew_living": 3, "cargo_used": 2})
+	ok(still.get("advanced", []).is_empty() and tg.index() == 4,
+		"provisions: full stores that never move never pass")
+	ok(not tg.check({"crew_open": true, "rations": 10.0, "water": 10.0, "crew_living": 3, "cargo_used": 2}),
+		"provisions: a static healthy store count is not the act")
+	ok(not tg.check({"crew_open": false, "rations": 10.0, "water": 10.0, "crew_living": 3,
+		"cargo_used": 2, "pumped": true}),
+		"provisions: the bilge pump moving water is not a store change")
+	tg.poll({"rations": 9.0, "water": 10.0, "crew_living": 3, "cargo_used": 2})
+	ok(tg.index() == 5, "provisions: one unit loaded or consumed closes the step")
 
 	# ---- step 6: a fight that was actually joined, inside 400 m
 	var t6 = Tutorial.new()
@@ -321,9 +388,81 @@ func _test_step_checks() -> void:
 	ok(r6.get("advanced", []) == ["engage"], "poll advances step 6 when check passes")
 	ok(t6.index() == 6, "index is 6 after engage step")
 
-	# ---- step 8: the deck fight has to be FINISHED, not merely grappled
+	# ---- step 8: BREAK OFF — the escape that costs 12 s of reload
+	var t7 = Tutorial.new()
+	drive(t7, 7)
+	ok(t7.index() == 7 and String(t7.current().get("id", "")) == "escape",
+		"escape: reached at index 7")
+	ok(not t7.check({}), "escape: empty ctx fails")
+	ok(not t7.check({"enemy_id": "m1", "enemy_dist_m": 220.0, "engaged": true, "shots_fired": 1}),
+		"escape: a fight still running never passes, however far off")
+	ok(not t7.check({"enemy_id": "m1", "enemy_dist_m": 220.0, "engaged": true, "reload_s": 9.0, "shots_fired": 1}),
+		"escape: the gun clock running while the action is still open fails")
+	ok(t7.check({"enemy_id": "m1", "enemy_dist_m": 220.0, "engaged": false, "reload_s": 12.0, "shots_fired": 1}),
+		"escape: the BREAK OFF gun clock (reload_s) passes")
+	ok(t7.check({"enemy_id": "m1", "enemy_dist_m": 220.0, "engaged": false, "break_off": true, "shots_fired": 1}),
+		"escape: a break_off latch passes too")
+	ok(t7.check({"enemy_id": "m1", "enemy_dist_m": 220.0, "engaged": false, "shots_fired": 1}),
+		"escape: 220 m apart with a shot fired passes on the legacy keys alone")
+	ok(not t7.check({"enemy_id": "m1", "enemy_dist_m": 300.0, "engaged": false, "shots_fired": 1}),
+		"escape: 300 m apart is not the separation BREAK OFF leaves")
+	ok(not t7.check({"enemy_id": "m1", "enemy_dist_m": 177.0, "engaged": false, "shots_fired": 1}),
+		"escape: 177 m fails (BREAK OFF leaves 180..260)")
+	ok(not t7.check({"enemy_id": "m1", "enemy_dist_m": 276.0, "engaged": false, "shots_fired": 1}),
+		"escape: 276 m fails")
+	ok(t7.check({"enemy_id": "m1", "enemy_dist_m": 700.0, "engaged": false, "reload_s": 8.0, "shots_fired": 1}),
+		"escape: the gun clock proves the BREAK OFF wherever the hulls drifted to")
+	ok(not t7.check({"enemy_id": "m1", "enemy_dist_m": 220.0, "engaged": false, "reload_s": 0.0, "shots_fired": 1}),
+		"escape: a wired reload_s at 0 with no skip is not a break off")
+	ok(t7.check({"enemy_id": "m1", "enemy_dist_m": 180.0, "engaged": false, "shots_fired": 1}),
+		"escape: 180 m passes (boundary)")
+	ok(t7.check({"enemy_id": "m1", "enemy_dist_m": 260.0, "engaged": false, "shots_fired": 1}),
+		"escape: 260 m passes (boundary)")
+	ok(not t7.check({"enemy_id": "m1", "enemy_dist_m": 220.0, "engaged": false, "shots_fired": 0}),
+		"escape: no shot fired this fight, no proof the fight was left")
+	ok(not t7.check({"enemy_id": "", "enemy_dist_m": 220.0, "engaged": false, "shots_fired": 1}),
+		"escape: no enemy in sight")
+	ok(t7.meter({"enemy_id": "m1", "enemy_dist_m": 220.0, "engaged": true, "shots_fired": 1}) > 0.0
+		and t7.meter({"enemy_id": "m1", "enemy_dist_m": 220.0, "engaged": true, "shots_fired": 1}) < 1.0,
+		"escape: meter is partial while the fight is still on")
+	ok(near(t7.meter({"enemy_id": "m1", "enemy_dist_m": 220.0, "engaged": false, "reload_s": 12.0, "shots_fired": 1}), 1.0),
+		"escape: meter 1 once clear")
+	var r7: Dictionary = t7.poll({"enemy_id": "m1", "enemy_dist_m": 220.0, "engaged": false, "reload_s": 12.0, "shots_fired": 1})
+	ok(r7.get("advanced", []) == ["escape"], "poll advances the escape step")
+	ok(t7.index() == 8, "index is 8 after the escape step")
+
+	# ---- step 9: GRAPPLE under 25 m, the fast way to a deck fight
+	var t9 = Tutorial.new()
+	drive(t9, 8)
+	ok(t9.index() == 8 and String(t9.current().get("id", "")) == "grapple",
+		"grapple: reached at index 8")
+	ok(not t9.check({}), "grapple: empty ctx fails")
+	ok(not t9.check({"enemy_id": "m1", "enemy_dist_m": 30.0, "boarding": true}),
+		"grapple: a lock at 30 m breaks the 25 m rule")
+	ok(not t9.check({"enemy_id": "m1", "enemy_dist_m": 25.0, "boarding": true}),
+		"grapple: 25 m is the edge, not inside it")
+	ok(t9.check({"enemy_id": "m1", "enemy_dist_m": 24.9, "boarding": true}),
+		"grapple: 24.9 m passes")
+	ok(not t9.check({"enemy_id": "", "enemy_dist_m": 20.0, "boarding": true}),
+		"grapple: a lock with no enemy named fails")
+	ok(t9.check({"boarding_won": true}), "grapple: a won boarding proves the grapple")
+	ok(not t9.check({"prize_taken": true}), "grapple: a prize taken by gunfire is not a locked rail")
+	ok(not t9.check({"prize": true}), "grapple: the 'prize' alias alone proves no grapple either")
+	ok(not t9.check({"struck": true}), "grapple: colours struck by gunfire is not a grapple")
+	ok(not t9.check({"engaged": true, "enemy_id": "m1", "enemy_dist_m": 20.0}),
+		"grapple: a duel open at 20 m is not a locked rail")
+	ok(near(t9.meter({"enemy_id": "m1", "enemy_dist_m": 20.0, "boarding": true}), 1.0),
+		"grapple meter 1 when the rail is locked")
+	ok(t9.meter({"enemy_id": "m1", "enemy_dist_m": 300.0, "engaged": true}) > 0.0
+		and t9.meter({"enemy_id": "m1", "enemy_dist_m": 300.0, "engaged": true}) < 1.0,
+		"grapple meter is partial inside the duel")
+	var r9: Dictionary = t9.poll({"enemy_id": "m1", "enemy_dist_m": 20.0, "boarding": true})
+	ok(r9.get("advanced", []) == ["grapple"], "poll advances the grapple step")
+	ok(t9.index() == 9, "index is 9 after the grapple step")
+
+	# ---- step 10: the deck fight has to be FINISHED, not merely grappled
 	var t8 = Tutorial.new()
-	drive(t8, 7)
+	drive(t8, 9)
 	ok(not t8.check({}), "prize: empty fails")
 	ok(not t8.check({"engaged": true, "enemy_dist_m": 50.0}), "prize: being engaged fails")
 	ok(not t8.check({"boarding": 1}), "prize: int is not a bool boarding")
@@ -334,18 +473,19 @@ func _test_step_checks() -> void:
 		"meter=%s" % t8.meter({"boarding": true}))
 	ok(t8.check({"boarding_won": true}), "prize: a won boarding passes")
 	ok(t8.check({"prize_taken": true}), "prize: prize taken passes")
+	ok(t8.check({"prize": true}), "prize: the 'prize' alias is read too")
 	ok(t8.check({"struck": true}), "prize: colours struck passes")
 	ok(near(t8.meter({"prize_taken": true}), 1.0), "prize meter 1 when satisfied")
 	var stuck: Dictionary = t8.poll({"boarding": true})
-	ok(stuck.get("advanced", []).is_empty() and t8.index() == 7,
+	ok(stuck.get("advanced", []).is_empty() and t8.index() == 9,
 		"poll does not advance on an unfinished boarding")
 	var repulse: Dictionary = t8.poll({"boarding": true, "boarding_won": false, "prize_taken": false, "struck": false})
-	ok(repulse.get("advanced", []).is_empty() and t8.index() == 7,
-		"a repulsed board never passes step 8")
+	ok(repulse.get("advanced", []).is_empty() and t8.index() == 9,
+		"a repulsed board never passes the prize step")
 	var r8: Dictionary = t8.poll({"boarding_won": true})
 	ok(r8.get("advanced", []) == ["prize"] and bool(r8.get("done", false)),
-		"step 8 completes the mission on a won boarding")
-	ok(t8.done() and t8.index() == TOTAL, "done() and index 8 after step 8")
+		"step 10 completes the mission on a won boarding")
+	ok(t8.done() and t8.index() == TOTAL, "done() and index 10 after the last step")
 	ok(t8.current().is_empty(), "current() is {} when done")
 	ok(not t8.check({"prize_taken": true}), "check() is false once done")
 
@@ -427,6 +567,7 @@ func _test_broadside_baseline() -> void:
 	var res: Dictionary = t.poll({"shots_fired": 0, "dt": 1.0})
 	ok(res.get("advanced", []).is_empty() and t.index() == 6, "broadside: polls with 0 shots do not advance")
 	ok(not t.check({"shots_fired": true}), "broadside: bool is not a shot count")
+	ok(t.check({"shots": 1}), "broadside: the short 'shots' alias is read too")
 	t.poll({"shots_fired": 1})
 	ok(t.index() == 7, "broadside: one shot fired advances")
 
@@ -460,22 +601,22 @@ func _test_broadside_baseline() -> void:
 func _test_full_run() -> void:
 	var t = Tutorial.new()
 	var log: Dictionary = {}
-	drive(t, 8, log)
+	drive(t, TOTAL, log)
 	ok(t.done(), "full run: done()")
-	ok(t.index() == TOTAL, "full run: index 8")
+	ok(t.index() == TOTAL, "full run: index 10")
 	ok(log["adv"] == IDS, "full run: steps advanced in order", str(log["adv"]))
 	ok(log["rewards"] == IDS, "full run: one reward event per step, in order", str(log["rewards"]))
 	var st: Dictionary = t.state()
 	ok(bool(st.get("done", false)) == true, "full run: state done true")
 	ok(int(st.get("step", 0)) == TOTAL and int(st.get("total", 0)) == TOTAL,
-		"full run: state step clamps to total 8")
+		"full run: state step clamps to total 10")
 	ok(String(st.get("id", "")) == "complete", "full run: state id complete")
 	ok(String(st.get("text", "")).length() > 20, "full run: completion text is published")
 	ok(String(st.get("target", "")) == "Mission complete", "full run: completion target")
 	ok((st.get("reward", {}) as Dictionary).is_empty(), "full run: no reward on the completion card")
-	ok(t.reward_total() == EXPECT_TOTAL, "full run: reward total is 120g/30 renown/6 rations/4 water", str(t.reward_total()))
+	ok(t.reward_total() == EXPECT_TOTAL, "full run: reward total is 135g/40 renown/6 rations/4 water", str(t.reward_total()))
 	var claims: Array = t.rewards_claimed()
-	ok(claims.size() == TOTAL, "full run: exactly 8 reward log entries")
+	ok(claims.size() == TOTAL, "full run: exactly 10 reward log entries")
 	var seen: Dictionary = {}
 	for c in claims:
 		seen[String((c as Dictionary).get("id", ""))] = int(seen.get(String((c as Dictionary).get("id", "")), 0)) + 1
@@ -501,8 +642,8 @@ func _test_rewards_and_replay() -> void:
 	var tb = Tutorial.new()
 	var la: Dictionary = {}
 	var lb: Dictionary = {}
-	drive(ta, 8, la)
-	drive(tb, 8, lb)
+	drive(ta, TOTAL, la)
+	drive(tb, TOTAL, lb)
 	ok(la["adv"] == lb["adv"] and la["rewards"] == lb["rewards"],
 		"determinism: identical scripts produce identical events")
 	ok(ta.state() == tb.state(), "determinism: identical final state()")
@@ -547,6 +688,17 @@ func _test_rewards_and_replay() -> void:
 		for k in w.keys():
 			sum[String(k)] = int(sum.get(String(k), 0)) + int(w[k])
 	ok(sum == EXPECT_TOTAL, "step rewards sum to the expected total", str(sum))
+	# the eight original rewards are untouched; only the two new lessons add to the total
+	var rew: Dictionary = {}
+	for s in Tutorial.new().steps():
+		rew[String(s["id"])] = s["reward"]
+	var same: int = 0
+	for id in BASE_REWARDS.keys():
+		if rew.get(id, {}) == BASE_REWARDS[id]:
+			same += 1
+	ok(same == BASE_REWARDS.size(), "the eight original rewards are unchanged", "%d/%d" % [same, BASE_REWARDS.size()])
+	ok(int((rew.get("escape", {}) as Dictionary).get("renown", 0)) == 10, "the escape lesson pays renown")
+	ok(int((rew.get("grapple", {}) as Dictionary).get("gold", 0)) == 15, "the grapple lesson pays gold")
 
 
 # ---------------------------------------------------------------- robustness
@@ -611,6 +763,10 @@ func _test_screen() -> void:
 	ok(String(ss.get("title", "")) == "Read the wind", "state() publishes the title")
 	ok(String(ss.get("text", "")) == String(ts.get("text", "")), "state() publishes the explanation text")
 	ok(String(ss.get("target", "")) == String(ts.get("target", "")), "state() publishes the target")
+	# the ten-step card is a card, not an arrow: it publishes no rect to point at, so it
+	# can never repeat the PUMP / empty-sea mis-point the onboarding overlay used to make
+	ok(not ss.has("target_rect") and not ss.has("arrow"),
+		"the mission card publishes no target rect and no arrow")
 	ok(near(float(ss.get("meter", -1.0)), 0.5), "state() publishes the meter")
 	ok(bool(ss.get("done", true)) == false, "state() publishes done")
 	var cr: Array = ss.get("close_rect", [0.0, 0.0, 0.0, 0.0])
@@ -699,13 +855,13 @@ func _test_screen() -> void:
 
 	# done card
 	var t2 = Tutorial.new()
-	drive(t2, 8)
+	drive(t2, TOTAL)
 	s.open(t2.state(), t2.meter({}))
 	var sd: Dictionary = s.state()
 	ok(bool(sd.get("done", false)) == true, "done card publishes done")
 	ok(String(sd.get("target", "")) == "Mission complete", "done card target")
 	ok(near(float(sd.get("meter", 0.0)), 1.0), "done card meter is full")
-	ok(int(sd.get("step", 0)) == TOTAL, "done card step is 8 / 8")
+	ok(int(sd.get("step", 0)) == TOTAL, "done card step is 10 / 10")
 
 	# defensive inputs
 	s.open({})
@@ -722,7 +878,7 @@ func _test_screen() -> void:
 		Screen.header_text(s.state()))
 	ok(Screen.header_text({"step": 3, "total": 8}) == "TUTORIAL 3 / 8", "no ack header is the step counter")
 	ok(Screen.header_text({"done": true}) == "TUTORIAL COMPLETE", "done header")
-	ok(Screen.header_text({}) == "TUTORIAL 1 / 8", "header_text is safe on an empty state")
+	ok(Screen.header_text({}) == "TUTORIAL 1 / 10", "header_text is safe on an empty state")
 	root.remove_child(s)
 
 
@@ -737,8 +893,7 @@ func _test_card_text_matches_check() -> void:
 	var e6: Dictionary = steps[5]
 	var txt6: String = String(e6["text"])
 	var tgt6: String = String(e6["target"])
-	ok(txt6.to_lower().find("board") != -1, "step 6 card names BOARD as the control")
-	ok(txt6.to_lower().find("engage") != -1, "step 6 card names the ENGAGE label inside range")
+	ok(txt6.find("ENGAGE") != -1, "step 6 card names ENGAGE, the label under 400 m")
 	ok(txt6.find("400") != -1, "step 6 card names the 400 m the check uses")
 	ok(txt6.find("70") == -1, "step 6 card no longer speaks the dead 70 m grapple range")
 	ok(txt6.to_lower().find("side view") != -1, "step 6 card says the fight moves to the side view")
@@ -754,14 +909,14 @@ func _test_card_text_matches_check() -> void:
 		"step 7 card names FIRE, the control the broadside check reads")
 	ok(String(e7["text"]).to_lower().find("port") == -1 and String(e7["text"]).find("STBD") == -1,
 		"step 7 card does not mention PORT/STBD, which no longer fire")
-	var e8: Dictionary = steps[7]
-	ok(String(e8["text"]).to_lower().find("repulsed") != -1, "step 8 card says a repulsed board takes nothing")
-	ok(String(e8["text"]).to_lower().find("win") != -1, "step 8 card asks for a won deck fight")
-	ok(String(e8["text"]).to_lower().find("grapple") != -1, "step 8 card names the GRAPPLE label")
-	ok(String(e8["target"]).to_lower().find("win") != -1, "step 8 target asks for the win, not the grapple")
+	var e10: Dictionary = steps[9]
+	ok(String(e10["text"]).to_lower().find("repulsed") != -1, "step 10 card says a repulsed board takes nothing")
+	ok(String(e10["text"]).to_lower().find("win") != -1, "step 10 card asks for a won deck fight")
+	ok(String(e10["text"]).find("TAKE") != -1, "step 10 card names the TAKE control")
+	ok(String(e10["target"]).to_lower().find("win") != -1, "step 10 target asks for the win, not the grapple")
 	# the check agrees with the text: a grapple under way is progress, a win is the pass
 	var t = Tutorial.new()
-	drive(t, 7)
+	drive(t, 9)
 	ok(not t.check({"boarding": true}), "text/check agree: a grapple in progress is not the win")
 	ok(t.check({"boarding_won": true}), "text/check agree: the won deck fight is the win")
 	ok(near(t.meter({"boarding": true}), 0.6), "text/check agree: the grapple shows as progress, not done")
@@ -769,6 +924,179 @@ func _test_card_text_matches_check() -> void:
 	var src: String = FileAccess.get_file_as_string("res://scripts/ui/tutorial_screen.gd")
 	ok(src.find("pressed.connect(close)") != -1, "the card's only control is HIDE")
 	ok(src.find("func advance") == -1 and src.find("func next_step") == -1, "the card has no advance control at all")
+
+
+# ---------------------------------------------------------------- the combat rules
+# The player cannot discover the combat rules alone, so each rule is a lesson of its own,
+# stated when it becomes relevant, and each is paired with a check that only passes on
+# real ctx. These assertions pin text to check, rule by rule, and fail if a card drifts
+# back to the removed sea guns (PORT / STBD), to the dead 70 m grapple, or to a rule
+# whose escape hatch has no check behind it.
+
+func count_of(hay: String, needle: String) -> int:
+	var n: int = 0
+	var at: int = hay.find(needle)
+	while at != -1:
+		n += 1
+		at = hay.find(needle, at + needle.length())
+	return n
+
+
+func _test_combat_rules_taught() -> void:
+	var steps: Array = Tutorial.new().steps()
+	var ids: Array = []
+	var txt: Array = []
+	var tgt: Array = []
+	for s in steps:
+		ids.append(String(s["id"]))
+		txt.append(String(s["text"]))
+		tgt.append(String(s["target"]))
+	var i_eng: int = ids.find("engage")
+	var i_shots: int = ids.find("broadside")
+	var i_esc: int = ids.find("escape")
+	var i_gra: int = ids.find("grapple")
+	var i_pri: int = ids.find("prize")
+
+	# --- the rules arrive in the order they become relevant
+	ok(i_eng == 5 and i_shots == 6 and i_esc == 7 and i_gra == 8 and i_pri == 9,
+		"the combat rules are taught in the order they matter", str(ids))
+	ok(i_esc < i_gra and i_gra < i_pri, "break off is taught before the grapple and the prize")
+	ok(i_eng < i_shots, "ENGAGE (under 400 m) is taught before the shots")
+
+	# --- (a) approach + ENGAGE under 400 m, (g) the merchant stays neutral until struck
+	ok(txt[i_eng].find("merchant") != -1, "step 6 says the target is a merchant")
+	ok(txt[i_eng].to_lower().find("neutral") != -1, "step 6 says a merchant stays neutral until struck")
+	ok(txt[i_eng].find("ENGAGE") != -1 and tgt[i_eng].find("ENGAGE") != -1,
+		"step 6 names ENGAGE in both the body and the target")
+	ok(tgt[i_eng].find("400") != -1, "step 6 target carries the 400 m ENGAGE range")
+	ok(Tutorial.ENGAGE_RANGE_M == 400.0, "ENGAGE_RANGE_M is the 400 m the card names")
+
+	# --- (c) FIRE / CHAIN / GRAPE and what each one is for
+	ok(txt[i_shots].find("FIRE") != -1 and txt[i_shots].find("CHAIN") != -1
+		and txt[i_shots].find("GRAPE") != -1, "step 7 names all three shot types")
+	ok(txt[i_shots].to_lower().find("hull") != -1, "step 7 says FIRE hulls her")
+	ok(txt[i_shots].to_lower().find("sail") != -1, "step 7 says CHAIN cuts her sails")
+	ok(txt[i_shots].to_lower().find("deck") != -1, "step 7 says GRAPE sweeps her deck")
+	ok(txt[i_shots].to_lower().find("one screen") != -1,
+		"step 7 places all three inside the one battle screen")
+	ok(tgt[i_shots].find("FIRE") != -1, "step 7 target is the FIRE press the check counts")
+
+	# --- (d) BREAK OFF costs 12 s, (e) 3 s telegraph, (f) outgunned and running is allowed
+	ok(txt[i_esc].find("3 s") != -1, "step 8 carries the 3 s telegraph")
+	ok(txt[i_esc].to_lower().find("bears down") != -1, "step 8 says the hostile bears down")
+	ok(txt[i_esc].find("RUN") != -1, "step 8 says running is allowed (RUN)")
+	ok(txt[i_esc].to_lower().find("outgunned") != -1, "step 8 carries the outgunned warning")
+	ok(txt[i_esc].find("BREAK OFF") != -1, "step 8 names BREAK OFF")
+	ok(txt[i_esc].find("12 s") != -1, "step 8 says BREAK OFF costs 12 s of reload")
+	ok(tgt[i_esc].find("BREAK OFF") != -1, "step 8 target is the BREAK OFF press")
+	ok(tgt[i_esc].find("180") != -1 and tgt[i_esc].find("260") != -1,
+		"step 8 target names the 180-260 m separation BREAK OFF leaves")
+	ok(Tutorial.BREAK_MIN_M <= 180.0 and Tutorial.BREAK_MAX_M >= 260.0,
+		"the escape check brackets the 180..260 m BREAK OFF separation")
+
+	# --- (b) GRAPPLE under 25 m
+	ok(txt[i_gra].find("GRAPPLE") != -1, "step 9 names GRAPPLE")
+	ok(txt[i_gra].find("25 m") != -1, "step 9 names the 25 m grapple range")
+	ok(tgt[i_gra].find("GRAPPLE") != -1 and tgt[i_gra].find("25") != -1,
+		"step 9 target is a grapple inside 25 m")
+	ok(txt[i_gra].to_lower().find("deck fight") != -1, "step 9 says a grapple starts a deck fight")
+	ok(Tutorial.GRAPPLE_RANGE_M == 25.0, "GRAPPLE_RANGE_M is the 25 m the card names")
+	ok(txt[i_pri].find("TAKE") != -1, "step 10 names TAKE")
+
+	# --- no combat card may contradict the battle screen
+	var combat_idx: Array = [i_eng, i_shots, i_esc, i_gra, i_pri]
+	for i in combat_idx:
+		var card: String = String(txt[i])
+		ok(card.to_lower().find("port") == -1 and card.find("STBD") == -1,
+			"step %d card does not send the player to PORT/STBD" % (i + 1))
+		ok(card.to_lower().find("next sail") == -1,
+			"step %d card has no leftover about another sail" % (i + 1))
+		ok(card.find("BOARD reads") == -1, "step %d card has no stale 'BOARD reads' text" % (i + 1))
+	# CHAIN is only ever taught inside the battle screen, never as the sea button
+	ok(count_of(String(txt[i_shots]), "CHAIN") >= 1, "CHAIN is taught in the battle-screen step")
+	var chain_elsewhere: int = 0
+	for i in txt.size():
+		if i != i_shots and String(txt[i]).find("CHAIN") != -1:
+			chain_elsewhere += 1
+	ok(chain_elsewhere == 0, "no other step mentions CHAIN", str(chain_elsewhere))
+
+	# --- every rule's step only advances on the ctx that proves it
+	var prover: Dictionary = {
+		"engage": {"enemy_id": "m", "enemy_dist_m": 300.0, "boarding": true},
+		"broadside": {"shots_fired": 1},
+		"escape": {"enemy_id": "m", "enemy_dist_m": 220.0, "engaged": false, "reload_s": 12.0, "shots_fired": 1},
+		"grapple": {"enemy_id": "m", "enemy_dist_m": 20.0, "boarding": true},
+		"prize": {"boarding_won": true},
+	}
+	for id in ["engage", "broadside", "escape", "grapple", "prize"]:
+		var tt = Tutorial.new()
+		drive(tt, IDS.find(String(id)))
+		ok(String(tt.current().get("id", "")) == String(id), "reached the '%s' lesson" % String(id))
+		ok(not tt.check({}), "'%s' never advances on an empty ctx" % String(id))
+		ok(tt.check(prover[id]), "'%s' advances on the ctx that proves it" % String(id))
+	# and the escape step refuses a ctx that only looks like an escape
+	var te = Tutorial.new()
+	drive(te, 7)
+	ok(not te.check({"enemy_id": "m", "enemy_dist_m": 220.0, "engaged": true, "reload_s": 12.0, "shots_fired": 1}),
+		"escape refuses a fight that is still open")
+	ok(not te.check({"enemy_id": "m", "enemy_dist_m": 220.0, "engaged": false, "shots_fired": 0}),
+		"escape refuses a separation this fight never earned")
+
+	# --- every combat card fits the three-line card at 1280x720
+	var scr = Screen.new()
+	for i in combat_idx:
+		scr.open({"step": i + 1, "total": TOTAL, "title": String(steps[i]["title"]),
+			"text": txt[i], "target": tgt[i], "reward": {}, "done": false}, 0.5)
+		var L: Dictionary = scr.layout_for(Vector2(1280.0, 720.0))
+		ok(int(L["lines"]) <= 3, "step %d card text wraps to at most 3 lines" % (i + 1),
+			"lines=%d" % int(L["lines"]))
+
+	# --- the module has a check branch for every id it teaches
+	var src: String = FileAccess.get_file_as_string("res://scripts/quest/tutorial.gd")
+	for id in IDS:
+		ok(count_of(src, "\"%s\":" % String(id)) >= 2,
+			"tutorial.gd checks and meters '%s'" % String(id))
+	ok(src.find("func _check_never") == -1 and src.find("func skip") == -1,
+		"no bypass function exists in the mission module")
+
+
+# ---------------------------------------------------------------- step guards
+# One near-miss ctx per lesson: each looks like the step it names but is missing the one
+# event the check proves. Every one must fail, both on a fresh mission and after the
+# step's latches are set — this is the guard that keeps a proxy (a flag that is already
+# true, a full store count, an open chart) from ever closing a lesson again.
+
+func _test_step_guards() -> void:
+	var near_miss: Dictionary = {
+		"throttle": {"throttle": 1.0},
+		"helm_course": {"course_on": true},
+		"wind_rose": {"point_of_sail": "broad_reach", "speed_kn": 3.0},
+		"chart_course": {"chart_open": true, "course_port": "port_tortuga"},
+		"provisions": {"crew_open": true, "rations": 10.0, "water": 10.0, "crew_living": 3},
+		"engage": {"enemy_id": "m", "enemy_dist_m": 200.0, "engaged": true},
+		"broadside": {"shots_fired": 0},
+		"escape": {"enemy_id": "m", "enemy_dist_m": 220.0, "engaged": true, "shots_fired": 1},
+		"grapple": {"enemy_id": "m", "enemy_dist_m": 20.0, "engaged": true},
+		"prize": {"boarding": true},
+	}
+	var t = Tutorial.new()
+	for id in IDS:
+		ok(not t.check_step(String(id), {}), "guard: '%s' refuses an empty ctx" % String(id))
+		ok(not t.check_step(String(id), near_miss[String(id)] as Dictionary),
+			"guard: '%s' refuses a ctx without the act it teaches" % String(id))
+	# the same near-misses once the latches exist: an open panel and a full store count
+	# still do not close provisions, and an open chart with a course still is not arrival
+	var tg = Tutorial.new()
+	drive(tg, 4)
+	tg.poll({"crew_open": true, "rations": 10.0, "water": 10.0, "crew_living": 3, "cargo_used": 1})
+	ok(not tg.check_step("provisions", {"crew_open": true, "rations": 10.0, "water": 10.0,
+		"crew_living": 3, "cargo_used": 1}),
+		"guard: provisions after the panel opened and the stores stayed put")
+	var tc = Tutorial.new()
+	drive(tc, 3)
+	tc.poll({"chart_open": true})
+	ok(not tc.check_step("chart_course", {"chart_open": true, "course_port": "port_tortuga"}),
+		"guard: chart_course after the chart was opened and a course set")
 
 
 # ---------------------------------------------------------------- main wiring
@@ -834,6 +1162,11 @@ func _test_main_wiring() -> void:
 	var foe0 = _living_tutorial_foes()[0] if _living_tutorial_foes().size() > 0 else null
 	ok(foe0 != null, "wiring: there is a lesson hull to grapple")
 	if foe0 != null:
+		# While the tutorial card is up the lesson hull is SCENERY by design (she is not
+		# a fight before the engage step), so _open_duel() refuses her. Dismiss the card
+		# first — the same thing the player does — and the probe becomes deterministic.
+		if main.tutorial_screen != null and main.tutorial_screen.is_open():
+			main.tutorial_screen.close()
 		main.sim.ship.pos = (foe0.sim.ship.pos as Vector2) + Vector2(20.0, 0.0)
 		main._open_duel(foe0)
 		ok(main.duel != null, "wiring: ENGAGE opens the side-view duel")
@@ -866,9 +1199,9 @@ func _test_main_wiring() -> void:
 	ok(bool(main._tutorial_ctx(0.1).get("boarding_won", false)), "wiring: the ctx publishes the won boarding")
 	# and that same ctx is what closes step 8 in the mission module
 	var t8 = Tutorial.new()
-	drive(t8, 7)
+	drive(t8, 9)
 	ok(t8.poll(main._tutorial_ctx(0.1)).get("advanced", []) == ["prize"],
-		"wiring: the live ctx closes step 8 once the boarding is won")
+		"wiring: the live ctx closes the prize step once the boarding is won")
 	# a fresh lesson: the deck fight above was a probe, not this session's boarding
 	main._tut_boarding_won = false
 
@@ -908,17 +1241,44 @@ func _test_main_wiring() -> void:
 	game.player["point_of_sail"] = "broad_reach"
 	for i in 8:
 		_live_tick(0.5)
+	ok(main._tut.index() == 3, "wiring: steps 1-3 pass against live state", "index=%d" % main._tut.index())
+	# BUG 3 — the chart step only closes on REAL arrival. main.hud_state() publishes that
+	# signal from main._near_port as "at_port" / "port_name"; main._tutorial_ctx() does NOT
+	# publish it yet (REQUIRED WIRING, see the report), so this test proves both halves:
+	# the mission refuses the live ctx as it stands, and closes the step the moment that
+	# same harbour fact is present in the ctx.
 	main.chart.show_chart()
 	_live_tick(0.1)
 	main.chart.hide_chart()
 	main.course.set_target(main.ports[0]["pos"])
-	_live_tick(0.1)
+	var live4: Dictionary = main._tutorial_ctx(0.1)
+	ok(live4.has("chart_open") and bool(live4.get("chart_open", true)) == false,
+		"wiring: the live ctx carries the chart state")
+	var refused: Dictionary = main._tut.poll(live4)
+	ok(refused.get("advanced", []).is_empty() and main._tut.index() == 3,
+		"wiring: a plotted course alone never closes the chart step (live ctx, no arrival)",
+		"index=%d" % main._tut.index())
+	var arrived: Dictionary = main._tutorial_ctx(0.1)
+	arrived["at_port"] = true
+	arrived["arrived_port"] = String(main._course_port_id())
+	var closed4: Dictionary = main._tut.poll(arrived)
+	ok(closed4.get("advanced", []) == ["chart_course"] and main._tut.index() == 4,
+		"wiring: real arrival in the plotted harbour closes the chart step",
+		str(closed4.get("advanced", [])))
+	# provisions: the panel has to OPEN and a store number has to MOVE. Opening it on
+	# healthy stores is the proxy the old check passed; it must not close the step.
 	game.player["rations"] = 12.0
 	game.player["water"] = 12.0
 	main.crew_screen.open(game.player.get("crew", []), main.sim.ship, main._crew_state())
 	_live_tick(0.1)
+	ok(main._tut.index() == 4 and not main._tut.check(main._tutorial_ctx(0.1)),
+		"wiring: an open crew screen on full stores does not close the provisions step",
+		"index=%d" % main._tut.index())
+	game.player["rations"] = 13.0
+	_live_tick(0.1)
 	main.crew_screen.close()
-	ok(main._tut.index() == 5, "wiring: steps 2-5 still pass against live state", "index=%d" % main._tut.index())
+	ok(main._tut.index() == 5, "wiring: a store count that really moved closes the step",
+		"index=%d" % main._tut.index())
 	game.player["course_on"] = true
 	game.player["point_of_sail"] = "broad_reach"
 	main._update_tip()

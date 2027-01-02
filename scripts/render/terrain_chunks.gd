@@ -74,6 +74,8 @@ var _shore_tris: int = 0
 var _shore_min_edge: float = INF
 var _surf_verts: int = 0
 var _bands: Dictionary = {}
+## band counters indexed like _BANDS_ORDER (see _count_band)
+var _band_n: PackedInt32Array = PackedInt32Array([0, 0, 0, 0, 0])
 var _ccache: Dictionary = {}
 var _pcache: Dictionary = {}
 var _level: Dictionary = {}
@@ -181,7 +183,7 @@ func _build_chunk(ci: int, cj: int, key: String) -> void:
 		"terrain_verts": terrain_verts,
 		"prop_verts": _verts - terrain_verts,
 		"tris": _tris,
-		"bands": _bands.duplicate(),
+		"bands": _fold_bands(),
 		"surf_verts": _surf_verts,
 		"shore_tris": _shore_tris,
 		"shore_min_edge": (0.0 if _shore_min_edge == INF else _shore_min_edge),
@@ -245,6 +247,7 @@ func _begin_chunk(ci: int, cj: int) -> void:
 	_shore_tris = 0
 	_shore_min_edge = INF
 	_surf_verts = 0
+	_band_n = PackedInt32Array([0, 0, 0, 0, 0])
 	_bands = {"wet": 0, "beach": 0, "grass": 0, "jungle": 0, "rock": 0}
 	_hcache.clear()
 	_ccache.clear()
@@ -490,19 +493,35 @@ func _emit_tri(st: SurfaceTool, p0: Vector3, p1: Vector3, p2: Vector3) -> void:
 	var q0 := Vector3(p0.x, y0, p0.z)
 	var q1 := Vector3(p1.x, y1, p1.z)
 	var q2 := Vector3(p2.x, y2, p2.z)
-	var src: Array = [q0, q1, q2]
 	if y0 < 0.0 or y1 < 0.0 or y2 < 0.0:
+		# The clip only runs on the shore band; the other 99 % of triangles take the
+		# branch below. Building the three-element vertex array up front cost an
+		# Array allocation (and a copy) per emitted triangle — ~1000 per chunk.
 		var poly: Array = []
-		for k in 3:
-			var a: Vector3 = src[k]
-			var b: Vector3 = src[(k + 1) % 3]
-			var a_in: bool = a.y >= 0.0
-			var b_in: bool = b.y >= 0.0
-			if a_in:
-				poly.append(a)
-			if a_in != b_in:
-				var t: float = a.y / (a.y - b.y)
-				poly.append(a.lerp(b, t))
+		var a: Vector3 = q0
+		var b: Vector3 = q1
+		var a_in: bool = a.y >= 0.0
+		var b_in: bool = b.y >= 0.0
+		if a_in:
+			poly.append(a)
+		if a_in != b_in:
+			poly.append(a.lerp(b, a.y / (a.y - b.y)))
+		a = q1
+		b = q2
+		a_in = a.y >= 0.0
+		b_in = b.y >= 0.0
+		if a_in:
+			poly.append(a)
+		if a_in != b_in:
+			poly.append(a.lerp(b, a.y / (a.y - b.y)))
+		a = q2
+		b = q0
+		a_in = a.y >= 0.0
+		b_in = b.y >= 0.0
+		if a_in:
+			poly.append(a)
+		if a_in != b_in:
+			poly.append(a.lerp(b, a.y / (a.y - b.y)))
 		if poly.size() < 3:
 			return
 		for k in range(1, poly.size() - 1):
@@ -558,8 +577,29 @@ func _emit_tri_raw(st: SurfaceTool, q0: Vector3, q1: Vector3, q2: Vector3, depth
 
 
 func _count_band(h: float, ny: float) -> void:
-	var b: String = band_of(h, ny)
-	_bands[b] = int(_bands[b]) + 1
+	# Counted into a plain int array and folded into the published Dictionary once at
+	# the end: `band_of()` returns a String, so the old per-vertex `_bands[b] = int(..)`
+	# did a string compare, a String hash and a Dictionary store three times per
+	# emitted triangle (~3000 per chunk) for a number nobody reads until build ends.
+	var id: int
+	if ny < ROCK_SLOPE or h >= JUNGLE_Y:
+		id = 4
+	elif h < WET_Y:
+		id = 0
+	elif h < BEACH_Y:
+		id = 1
+	elif h < GRASS_Y:
+		id = 2
+	else:
+		id = 3
+	_band_n[id] += 1
+
+
+func _fold_bands() -> Dictionary:
+	return {
+		"wet": _band_n[0], "beach": _band_n[1], "grass": _band_n[2],
+		"jungle": _band_n[3], "rock": _band_n[4],
+	}
 
 
 func _in_shore(h: float) -> bool:

@@ -144,6 +144,11 @@ var _luff_log_t: float = -50.0
 var _wind_cache: Dictionary = {}
 var _course_step_cache: Dictionary = {}
 var _ride_len: float = 0.0  # hull length, cached from the player mesh AABB
+## The player hull's own waterline model, cached per node: draft, freeboard, length,
+## beam and the mesh waterline offset (see ship_ride.hull_info). Keyed on the node's
+## instance id because a REFIT rebuilds PlayerShip with a different hull mesh, and a
+## stale cache would pose the new ship with the old one's waterline.
+var _ride_hull_cache: Dictionary = {}
 var _wind_cache_t: float = -1.0
 
 # combat feedback (scripts/render/combat_fx.gd) + sinking wrecks
@@ -169,6 +174,13 @@ const EVENT_ROLL_MINUTES := 95.0  # one roll per ~1.6 game hours of sailing
 ## the drive, half the helm, and the canvas lies across the deck in the renderer.
 const DISMAST_SAIL := 0.15
 const DISMAST_FACTOR := 0.5
+## Stick dead zones: below these the stick counts as released, which is what hands
+## the ship back to the helm's course throttle and course heading.
+const THRUST_DEADZONE := 0.06
+const HELM_DEADZONE := 0.06
+## Fastest the autopilot may swing her, rad/s (~29 deg/s): without a rate limit the
+## proportional term overshot and the held course oscillated.
+const HELM_RATE_MAX := 0.5
 const DISMAST_TILT := 1.05
 var _dismast_log_t: float = -100.0
 
@@ -368,8 +380,12 @@ func _spawn_player_visual() -> void:
 	var n := Node3D.new()
 	n.name = "PlayerShip"
 	var hull := MeshInstance3D.new()
+	hull.name = "Hull"
 	hull.mesh = built["hull"]
 	hull.material_override = ShipMesh.hull_material(true)
+	# The built deck height, so the ride model can tell the deck from the masthead
+	# the hull mesh AABB also carries (see _ride_hull / ship_ride.hull_info).
+	hull.set_meta("deck_y", float(built.get("deck_y", -1.0)))
 	n.add_child(hull)
 	var sails := MeshInstance3D.new()
 	sails.name = "Sails"
@@ -460,6 +476,31 @@ func _player_node() -> Node3D:
 	var n = sim.ship.get("node", null)
 	return n
 
+
+## The player hull's own waterline model, read once off the Hull mesh AABB and cached
+## per node. `length` is the mesh's LONG horizontal axis and `beam` the short one —
+## the old code read size.z, which on these hulls is the 2.65 m beam, so a 7.5 m
+## skiff was posed as a 14 m ship. `deck_y` (the built deck height) is published as
+## deck_freeboard so a caller can tell the deck from the masthead the AABB also
+## carries.
+func _ride_hull(node: Node3D) -> Dictionary:
+	if node == null or not is_instance_valid(node):
+		return ShipRide.hull_info(AABB(), -1.0)
+	var id: int = node.get_instance_id()
+	if int(_ride_hull_cache.get("node_id", -1)) == id and not (_ride_hull_cache.get("hull", {}) as Dictionary).is_empty():
+		return _ride_hull_cache["hull"]
+	var aabb := AABB()
+	var deck_y: float = -1.0
+	var mi := node.find_child("Hull", true, false)
+	if mi != null and mi is MeshInstance3D and (mi as MeshInstance3D).mesh != null:
+		aabb = (mi as MeshInstance3D).mesh.get_aabb()
+		deck_y = float((mi as MeshInstance3D).get_meta("deck_y", -1.0))
+	var hull: Dictionary = ShipRide.hull_info(aabb, deck_y)
+	_ride_hull_cache = {"node_id": id, "hull": hull}
+	_ride_len = float(hull.get("length", 0.0))
+	return hull
+
+
 # ------------------------------------------------------------------ input
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -536,33 +577,24 @@ func _physics_process(delta: float) -> void:
 	_refresh_focus()
 	var node := _player_node()
 	if node != null and is_instance_valid(node):
-		# the hull rides the actual swell: heave from the water height under the centre,
-		# pitch from bow/stern difference, roll from the cross slope (see ship_ride.gd).
-		if _ride_len <= 0.0:
-			var hull_mi := node.find_child("Hull", true, false)
-			if hull_mi != null and hull_mi is MeshInstance3D and (hull_mi as MeshInstance3D).mesh != null:
-				_ride_len = (hull_mi as MeshInstance3D).mesh.get_aabb().size.z
-			if _ride_len < 6.0:
-				_ride_len = 14.0
+		# The hull rides the actual swell (see ship_ride.gd): the MESH WATERLINE -
+		# not the keel and not the deck - is put on the sampled surface, pitched
+		# about the beam axis and rolled about the length axis, and lifted only as
+		# much as it takes to keep the deck dry.
 		var ride_wind: float = float(Game.player.get("wind_speed", 10.0))
-		var hpos: Dictionary = ShipRide.pose(
-			func(off: Vector2, tt: float, ww: float) -> float:
-				return Ocean.height(sim.ship.pos + off, tt, ww),
-			ride_wind, world_time * 1.0, _ride_len)
-		node.position = Vector3(sim.ship.pos.x, float(hpos["heave"]), sim.ship.pos.y)
-		# dry deck: if pitch/roll clamps leave bow or stern under a crest, lift the whole hull
-		# by the worst penetration so no vertex sits below the surface.
-		var hp: Array = ShipRide.hull_points(_ride_len)
-		var clear: float = ShipRide.min_clearance(hpos,
-			func(off: Vector2, tt: float, ww: float) -> float:
-				return Ocean.height(sim.ship.pos + off, tt, ww),
-			ride_wind, world_time * 1.0, hp)
-		if clear < 0.0:
-			node.position.y -= clear
+		var water_w := func(off: Vector2, tt: float, ww: float) -> float:
+			return Ocean.height(sim.ship.pos + off, tt, ww)
+		var ride: Dictionary = ShipRide.place(water_w, ride_wind, world_time * 1.0,
+			_ride_hull(node), float(sim.ship.heading))
+		node.position = Vector3(sim.ship.pos.x, float(ride["y"]), sim.ship.pos.y)
 		node.rotation.y = PI * 0.5 - float(sim.ship.heading)
-		# pose pitches about x (bow up/down along the hull) and rolls about z (beam).
-		node.rotation.x = deg_to_rad(float(hpos["pitch"]))
-		node.rotation.z = deg_to_rad(float(hpos["roll"]))
+		# The hull is modelled with its LENGTH along local +x and its BEAM along +z,
+		# so pitch is a rotation about z and roll a rotation about x - with the roll
+		# negated because a positive rotation about +x puts the starboard side down
+		# while ship_ride counts "+starboard up" as positive. These two used to be
+		# swapped, which heeled the hull into the wave instead of pitching it.
+		node.rotation.z = deg_to_rad(float(ride["pitch_axis_deg"]))
+		node.rotation.x = deg_to_rad(float(ride["roll_axis_deg"]))
 		var sails := node.get_node_or_null("Sails")
 		if sails != null:
 			var dismasted: bool = float(sim.ship.sail_hp) < DISMAST_SAIL
@@ -652,7 +684,7 @@ func _web_publish(delta: float) -> void:
 
 func _drive_player(delta: float) -> void:
 	var joy: Vector2 = hud.joy_vec
-	var throttle: float = -joy.y
+	var joy_thr: float = -joy.y
 	var turn_in: float = joy.x
 	var spd: float = float(shipdef.get("speed", 5.0)) * float(Game.player.get("speed_mult", 1.0))
 	# dismasted: half the drive and half the helm until the rig is repaired
@@ -661,7 +693,15 @@ func _drive_player(delta: float) -> void:
 		_dismast_log_t = world_time
 		_add_log("Dismasted — the rig is over the side", Color(0.9, 0.55, 0.35))
 	spd *= dismast
-	sim.ship.sail_open = clampf(throttle, 0.0, 1.0)
+	# --- the helm gets her under way -----------------------------------------
+	# A SET course used to hold a heading only: the throttle stayed shut, so the
+	# player had to push the stick to get way on — and a push changes the heading
+	# they just dialled. With a course on, the helm now opens the canvas to the
+	# point-of-sail target, the stick only overrides WHILE it is pushed, and the
+	# dialled course is never touched by a throttle push.
+	var course_on: bool = bool(Game.player.get("course_on", false)) and course != null
+	var thr_pushed: bool = absf(joy_thr) > THRUST_DEADZONE
+	var turn_pushed: bool = absf(turn_in) > HELM_DEADZONE
 	var hdg: float = float(sim.ship.heading)
 	var wf: Dictionary = _wind_field()
 	var force: float = 1.0
@@ -678,16 +718,29 @@ func _drive_player(delta: float) -> void:
 					_luff_log_t = world_time
 					_add_log("Sails luff as she comes about", Color(0.85, 0.8, 0.6))
 	_last_heading = hdg
+	var auto_thr: float = 0.0
+	if course_on and course.has_method("autopilot_throttle"):
+		auto_thr = float(course.call("autopilot_throttle", pos_name))
+	var throttle: float = clampf(joy_thr, 0.0, 1.0)
+	if course_on and not thr_pushed:
+		# no stick on the throttle: the helm's own target. Releasing the stick hands
+		# the ship back to the course instead of leaving her adrift.
+		throttle = auto_thr
+	sim.ship.sail_open = clampf(throttle, 0.0, 1.0)
 	sim.ship.speed = move_toward(float(sim.ship.speed), throttle * spd * force * Cargo.speed_factor(sim.ship.cargo, int(sim.ship.get("cargo_cap", 8))), spd * 0.55 * delta)
 	var frac: float = clampf(absf(float(sim.ship.speed)) / maxf(spd, 0.1), 0.0, 1.0)
+	var turn_rate: float = float(shipdef.get("turn", 1.2)) * float(Game.player.get("turn_mult", 1.0)) * dismast * (0.25 + 0.75 * frac)
 	if absf(float(sim.ship.speed)) > 0.05:
-		sim.ship.heading = float(sim.ship.heading) + turn_in * float(shipdef.get("turn", 1.2)) * float(Game.player.get("turn_mult", 1.0)) * dismast * delta * (0.25 + 0.75 * frac)
-	if bool(Game.player.get("course_on", false)) and course != null:
+		# On a course the stick is a HELM OVERRIDE while it is pushed: she turns, the
+		# dialled course does not move, and releasing her hands her back to the helm.
+		if not course_on or turn_pushed:
+			sim.ship.heading = float(sim.ship.heading) + turn_in * turn_rate * delta
+	if course_on:
 		# The helm module owns the course: steering through it keeps the target alive and
-		# makes her beat upwind instead of shimmying on the meridian. The joystick nudges
-		# the course, it does not overwrite it.
-		if absf(turn_in) > 0.05:
-			course.nudge_course(turn_in * 26.0 * delta)
+		# makes her beat upwind instead of shimmying on the meridian. The joystick never
+		# nudges the course — `course.nudge_course()` is the explicit helm control (the
+		# -1/+1/SET buttons), because a throttle push must not rotate the heading the
+		# player just dialled.
 		_course_step_cache = course.step(delta, sim.ship.pos, float(sim.ship.heading),
 			absf(float(sim.ship.speed)) * 1.9438)
 		Game.player["course"] = deg_to_rad(course.course_deg())
@@ -695,7 +748,11 @@ func _drive_player(delta: float) -> void:
 		var err_a: float = wrapf(float(_course_step_cache.get("course", sim.ship.heading))
 			- float(sim.ship.heading), -PI, PI)
 		var gain: float = 1.0 if absf(err_a) < 0.15 else 0.7
-		sim.ship.heading = float(sim.ship.heading) + (steer * gain + err_a * 0.8) * delta
+		if not turn_pushed:
+			# Rate-limited: the P term on its own swung the heading +-20 deg either side
+			# of the course for ever (measured 19.9 deg off after 6 s on a 90 deg turn).
+			sim.ship.heading = float(sim.ship.heading) + clampf(steer * gain + err_a * 0.8,
+				-HELM_RATE_MAX, HELM_RATE_MAX) * delta
 	elif bool(Game.player.get("course_on", false)):
 		var crs: float = float(Game.player.get("course", sim.ship.heading))
 		crs = wrapf(crs + turn_in * 0.55 * delta, -PI, PI)
@@ -810,27 +867,191 @@ func engage_hint() -> String:
 
 ## The muted sea-view prompt that makes the consequence visible before the player reads
 ## a button: inside 400 m the water itself says ENGAGE, alongside says GRAPPLE, and past
-## 400 m it says what is missing. Empty while a duel is open (the side screen has it).
+## 400 m it says what is missing. Empty while a duel is open (the side screen has it),
+## and empty when the nearest contact is not a fight the player can actually see: the
+## mission's lesson hull waits 320..350 m off from the first frame — inside the 400 m
+## this line speaks — so an ungated prompt read "ENEMY IN RANGE" on step 1 with nothing
+## on the water.
 func _engage_prompt() -> String:
-	match engage_action():
-		"grapple":
-			return "ENEMY ALONGSIDE  ·  GRAPPLE"
-		"engage":
-			return "ENEMY IN RANGE  ·  ENGAGE"
-		"board":
-			return "TOO FAR  ·  CLOSE TO %d m" % int(ENGAGE_RANGE_M)
+	if sim == null or sim.ship.is_empty():
+		return ""
+	if duel != null or (combat != null and combat.is_open()):
+		return ""
+	var e = _prompt_target()
+	if e == null:
+		return ""
+	var d: float = sim.ship.pos.distance_to((e.sim.ship as Dictionary).pos)
+	if d < GRAPPLE_RANGE_M:
+		return "ENEMY ALONGSIDE  ·  GRAPPLE"
+	if d < ENGAGE_RANGE_M:
+		return "ENEMY IN RANGE  ·  ENGAGE"
+	# Past the engage range the prompt says NOTHING: the action button already reads
+	# BOARD and its hint carries "Too far — close to 400 m", so a third line naming a
+	# range the player cannot reach is noise on the water — and at step 1 it was the
+	# only thing on screen naming an enemy nobody could see.
 	return ""
 
 
+## The nearest contact the sea prompt may speak about: afloat, hostile and — during
+## the mission's first five steps — not its own lesson hull. This is deliberately NOT
+## `engage_action()`'s source of truth: the action button's 400 m / 25 m rules (and the
+## labels the HUD paints from them) are pinned by tests/test_engage.gd and must not
+## move; only the prompt line reads this.
+func _prompt_target():
+	if sim == null or sim.ship.is_empty():
+		return null
+	var best = null
+	var bd: float = 1.0e9
+	for e in enemies:
+		if not _contact_is_hostile(e):
+			continue
+		var d: float = sim.ship.pos.distance_to((e.sim.ship as Dictionary).pos)
+		if d < bd:
+			bd = d
+			best = e
+	return best
+
+
+## A contact the player can actually fight, and therefore the only one the sea may
+## announce. Afloat means: not taken, not sunk, not sinking, hull left, sim alive.
+## A hulk with no hull left, a ship already going down and one that got away are all
+## "no enemy" for the prompt.
+func _contact_is_hostile(e) -> bool:
+	if e == null or not (e is Dictionary):
+		return false
+	var d: Dictionary = e
+	if bool(d.get("dead", false)) or bool(d.get("sinking", false)):
+		return false
+	if bool(d.get("escaped", false)) or bool(d.get("disabled", false)) or bool(d.get("gone", false)):
+		return false
+	var es = d.get("sim", null)
+	if es == null:
+		return false
+	# es is a ShipSim (a RefCounted Object): Object.get() takes the property name
+	# only, so the ship dict is read as a property, never with a default argument.
+	var eship: Variant = es.get("ship")
+	if eship == null or not (eship is Dictionary) or (eship as Dictionary).is_empty():
+		return false
+	if float((eship as Dictionary).get("hull", 0.0)) <= 0.0:
+		return false
+	if es.has_method("is_sinking") and bool(es.call("is_sinking")):
+		return false
+	# the mission's own lesson hull is scenery until step 6 asks the player to fight
+	if bool(d.get("tutorial_foe", false)) and _tut_lesson_is_scenery():
+		return false
+	return true
+
+
+## Can this hull actually be fought? ONE predicate, read by the AI engagement loop
+## (before it telegraphs) and by _open_duel (before it builds the side screen), so a
+## contact that cannot be fought is skipped silently instead of ending in the log
+## line "No fight with that hull".
+##
+## An OPPONENT is rejected only for a real reason:
+##   * gone / sinking / no hull left / escaped,
+##   * a def the data does not know — a whale, a wreck, a hull the spawner could not
+##     resolve to ships.gd,
+##   * a hulk with neither a gun to fight with nor a hand to board with,
+##   * a harbour hulk, under the guns of a port,
+##   * the mission's own lesson hull before step 6.
+## The PLAYER's hull is NEVER rejected (see _player_duelable): she is always dragged
+## into a fight she is in, and a one-gun skiff with three hands is exactly the early
+## lesson — rejecting her is why the enemy "could not attack me at all" while the log
+## complained about a hull that could not fight.
+func _enemy_duelable(e, player_press: bool = false) -> bool:
+	if e == null or not (e is Dictionary):
+		return false
+	var d: Dictionary = e
+	if bool(d.get("dead", false)) or bool(d.get("sinking", false)):
+		return false
+	if bool(d.get("escaped", false)) or bool(d.get("disabled", false)) or bool(d.get("gone", false)):
+		return false
+	var es = d.get("sim", null)
+	if es == null:
+		return false
+	# never the player's own hull
+	if sim != null and es == sim:
+		return false
+	var eship: Variant = es.get("ship")
+	if eship == null or not (eship is Dictionary):
+		return false
+	var s: Dictionary = eship
+	if s.is_empty() or float(s.get("hull", 0.0)) <= 0.0:
+		return false
+	if es.has_method("is_sinking") and bool(es.call("is_sinking")):
+		return false
+	# a hull the data does not know (whale, wreck, unresolved id): _open_duel cannot
+	# build a duel from it, so it is not a target
+	if (DB.ship(String(d.get("def_id", ""))) as Dictionary).is_empty():
+		return false
+	# The mission's lesson hull is not a target the AI may pick before step 6 — but a
+	# PLAYER who presses ENGAGE on her gets her fight: the gate is about what the AI
+	# chooses, not about refusing the player a duel she asked for.
+	if bool(d.get("tutorial_foe", false)) and _tut_lesson_is_scenery() and not player_press:
+		return false
+	# harbour hulk: she is under the port's guns, not at sea
+	if _in_harbour(s.get("pos", Vector2.ZERO)):
+		return false
+	# guns OR boarding: a hull that can do neither is not a fight
+	var guns: int = (s.get("cannons", []) as Array).size()
+	var hands: int = (s.get("crew", []) as Array).size()
+	if guns <= 0 and hands <= 0:
+		return false
+	return true
+
+
+## The player's own hull is always duelable — a fight the player is dragged into
+## cannot be declined, and she can always be boarded even with no guns. Published as
+## a function so the rule is one place, and so a test can hold it there.
+func _player_duelable() -> bool:
+	return sim != null and not sim.ship.is_empty()
+
+
+## Is a hull lying IN a harbour — at the quay, under the port's guns — rather than at
+## sea off it? The DOCK prompt's 80 m is too wide for this: a chase 259 m off can pass
+## inside 80 m of a port and is still a fight. 25 m is the radius where a hull is
+## actually moored, and the player-side gate (main._near_port) is what keeps a fight
+## from opening over a port dialog.
+const HARBOUR_GUARD_M := 25.0
+
+
+func _in_harbour(p: Vector2) -> bool:
+	if not is_finite(p.x) or not is_finite(p.y):
+		return false
+	for pt in ports:
+		if p.distance_to((pt as Dictionary).get("pos", Vector2.ZERO)) < HARBOUR_GUARD_M:
+			return true
+	return false
+
+
+## True while the mission card is up and the mission has not reached its engage step
+## (step 6 = index 5). The lesson hull exists to be fought in step 6; before that she
+## is a neutral merchant 330 m off that the player has not been shown, so announcing
+## her as an enemy in range is a lie. The card — not the mere fact that a mission is
+## loaded — is what makes her scenery, which is why the gate is the card's own state:
+## a mission that is loaded but no longer showing (closed card, or a test that drives
+## the helm rules directly) keeps the range rules exactly as they were.
+const TUT_ENGAGE_INDEX: int = 5  # 0-based index of the "close and engage" step
+
+
+func _tut_lesson_is_scenery() -> bool:
+	if _tut == null or not _tut_active:
+		return false
+	if _tut.index() >= TUT_ENGAGE_INDEX:
+		return false
+	return tutorial_screen != null and tutorial_screen.is_open()
+
+
 ## Metres to the nearest living enemy, -1 when there is none. The HUD prints this number
-## and the mission's step-6 check reads the same figure from the same list.
+## and the mission's step-6 check reads the same figure from the same list — so it also
+## skips the contacts the prompt skips, and reads -1 while the lesson hull is scenery.
 func _enemy_dist_m() -> float:
 	if sim == null or sim.ship.is_empty():
 		return -1.0
-	var e = _closest_enemy(1.0e9)
+	var e = _prompt_target()
 	if e == null:
 		return -1.0
-	return sim.ship.pos.distance_to(e.sim.ship.pos)
+	return sim.ship.pos.distance_to((e.sim.ship as Dictionary).pos)
 
 
 ## The action button. Inside 400 m it opens the side-view fight with that ship; inside
@@ -888,7 +1109,7 @@ func _ai_engagement_step(delta: float) -> void:
 	#     asked for it: these 3 s are the run the player is given.
 	if _ai_engage.telegraphing():
 		var t = _ai_engage_target
-		if not _ai_target_alive(t):
+		if not _ai_target_alive(t) or not _enemy_duelable(t):
 			_cancel_ai_telegraph()
 			return
 		(t as Dictionary)["approach"] = true
@@ -919,6 +1140,12 @@ func _ai_engagement_step(delta: float) -> void:
 	var best_d: float = INF
 	for e in enemies:
 		if bool((e as Dictionary).get("dead", false)):
+			continue
+		# A hull that cannot be fought is not a target: no approach, no telegraph, no
+		# log line. This is the gate that keeps a whale, a wreck, a harbour hulk or a
+		# hull the data does not know out of the one-combat path entirely.
+		if not _enemy_duelable(e):
+			(e as Dictionary)["approach"] = false
 			continue
 		var kind: String = String((e as Dictionary).get("kind", ""))
 		var provoked: bool = bool((e as Dictionary).get("provoked", false))
@@ -1415,6 +1642,13 @@ func _fx_step(delta: float) -> void:
 func _open_duel(e) -> void:
 	if e == null or duel != null or combat == null:
 		return
+	# A hull nobody can fight is not opened at all. The AI loop filters these before
+	# it telegraphs; this guard is the last line, and it is SILENT: "No fight with
+	# that hull" in the sea log was the old symptom of a hull that should never have
+	# been picked in the first place. `player_press` lets the player fight the
+	# mission's lesson hull whenever she likes — the step-6 gate only governs the AI.
+	if not _enemy_duelable(e, true):
+		return
 	# A merchant never starts a fight — she is a prize, not a brawler — but the player
 	# who opens the action on her has fired on her, and she remembers it: from here on
 	# she is a lawful target and will come for you (the heat/aggro path).
@@ -1422,7 +1656,6 @@ func _open_duel(e) -> void:
 		_provoke(e)
 	var edef: Dictionary = DB.ship(String(e.get("def_id", "")))
 	if edef.is_empty():
-		_add_log("No fight with that hull", Color(0.7, 0.7, 0.6))
 		return
 	duel = Duel.new(Game.seed_value + int(absf(float(sim.ship.pos.x) + float(sim.ship.pos.y))))
 	duel.setup(shipdef, sim, edef, e.sim)
@@ -3237,6 +3470,12 @@ func _tutorial_ctx(delta: float) -> Dictionary:
 		# by a BREAK OFF) and break_off is the latch _break_off() writes.
 		"reload_s": _reload_t,
 		"break_off": _tut_break_off,
+		# At the harbour, and which one: derived from the same _near_port the DOCK
+		# prompt and hud_state() already read (80 m), so the chart/course lesson can
+		# close only when the player has actually brought her into a port.
+		"at_port": not _near_port.is_empty(),
+		"arrived_port": String(_near_port.get("id", "")),
+		"cargo_used": Cargo.used(sim.ship.cargo),
 	}
 
 
@@ -3288,7 +3527,9 @@ func _spawn_enemies(delta: float) -> void:
 		if fleet.size() > 0:
 			var n: int = mini(2, fleet.size())
 			for i in n:
-				_spawn_ship("naval", String(fleet[i]), _spawn_point_around(340.0, 470.0))
+				var nid: String = _fleet_id(fleet[i])
+				if nid != "":
+					_spawn_ship("naval", nid, _spawn_point_around(340.0, 470.0))
 			_add_log("Hunter fleet on your trail", Color(0.9, 0.35, 0.3))
 			return
 	if alive >= 4:
@@ -3298,8 +3539,13 @@ func _spawn_enemies(delta: float) -> void:
 	if alive < 4 and _rng.randf() < 0.45:
 		var fleet_p: Array = _pirates.fleet_for(float(Game.player.get("renown", 0)), heat, {})
 		if not fleet_p.is_empty():
-			var pick: Dictionary = fleet_p[_rng.randi_range(0, fleet_p.size() - 1)]
-			var pid: String = String((pick as Dictionary).get("id", pick))
+			# fleet_for() answers with ship ids as STRINGS ("sloop"), not dicts: the
+			# old `var pick: Dictionary = fleet_p[i]` threw on every one and left an
+			# empty dict, so the spawn got the id "{}" — a hull the player could see
+			# and never fight ("No fight with that hull").
+			var pid: String = _fleet_id(fleet_p[_rng.randi_range(0, fleet_p.size() - 1)])
+			if pid == "":
+				return
 			_spawn_ship("pirate", pid, _spawn_point_around(300.0, 420.0))
 			_add_log("A rival sail is closing — %s" % pid.replace("_", " "), Color(0.9, 0.55, 0.35))
 			return
@@ -3311,7 +3557,7 @@ func _spawn_enemies(delta: float) -> void:
 	var dist: float = float(it.get("distance", 360.0))
 	var pos: Vector2 = _spawn_point_around(dist * 0.85, dist * 1.15)
 	if kind == "naval":
-		var sid_n: String = String(it.get("ship_id", ""))
+		var sid_n: String = _fleet_id(it.get("ship_id", ""))
 		if sid_n == "":
 			sid_n = _naval_def()
 		_spawn_ship("naval", sid_n, pos)
@@ -3320,7 +3566,7 @@ func _spawn_enemies(delta: float) -> void:
 			return
 		_spawn_beast(kind, pos)
 	else:
-		var sid: String = String(it.get("ship_id", ""))
+		var sid: String = _fleet_id(it.get("ship_id", ""))
 		if sid == "":
 			sid = _merchant_def()
 		_spawn_ship("merchant", sid, pos)
@@ -3344,10 +3590,56 @@ func _spawn_point_around(rmin: float, rmax: float) -> Vector2:
 			return p
 	return sim.ship.pos + Vector2(rmax, 0)
 
+## The ship id a fleet roster entry stands for, resolved against ships.gd. A roster
+## can hand a plain id ("sloop_a") or a dict with an "id" key — and the pirate tier
+## table ships CLASS names ("sloop", "brig", "frigate"), which are NOT ids in
+## ships.gd. Handing one of those to _spawn_ship used to mint a hull with a valid
+## skiff DEf but the unknown def_id, and `_open_duel` then refused it for ever:
+## "No fight with that hull" at the start of every game. Unknown ids resolve to ""
+## and the spawn is skipped instead of creating a hull nobody can fight.
+func _fleet_id(v: Variant) -> String:
+	if v is String:
+		return _resolve_ship_id(String(v))
+	if v is Dictionary:
+		return _resolve_ship_id(String((v as Dictionary).get("id", "")))
+	return ""
+
+
+## A roster/class name -> a real ships.gd id, or "" when nothing in the data matches.
+func _resolve_ship_id(id: String) -> String:
+	var s: String = id.strip_edges()
+	if s == "":
+		return ""
+	if not (DB.ship(s) as Dictionary).is_empty():
+		return s
+	match s:
+		"sloop":
+			return "sloop_a" if not (DB.ship("sloop_a") as Dictionary).is_empty() else ""
+		"brig":
+			return "brig_a" if not (DB.ship("brig_a") as Dictionary).is_empty() else ""
+		"frigate":
+			return "frigate_a" if not (DB.ship("frigate_a") as Dictionary).is_empty() else ""
+		"galleon":
+			return "galleon_a" if not (DB.ship("galleon_a") as Dictionary).is_empty() else ""
+		"line":
+			return "line_a" if not (DB.ship("line_a") as Dictionary).is_empty() else ""
+		"flagship":
+			return "flagship" if not (DB.ship("flagship") as Dictionary).is_empty() else ""
+	return ""
+
+
 func _spawn_ship(kind: String, def_id: String, pos: Vector2) -> void:
+	var resolved: String = _resolve_ship_id(def_id)
+	if resolved == "":
+		# No hull in the data for that id: nothing is spawned. A hull built from the
+		# fallback def but carrying an unknown def_id is a contact the player can see
+		# and never fight, which is worse than no contact at all.
+		push_warning("spawn: unknown ship id '%s' (%s) skipped" % [def_id, kind])
+		return
+	def_id = resolved
 	var def: Dictionary = DB.ship(def_id)
 	if def.is_empty():
-		def = _ship_def("skiff")
+		return
 	var s = ShipSim.new(_rng.randi())
 	s.setup(def, _ship_name(), _enemy_crew(mini(int(def.get("crew_max", 4)), 3 + int(def.get("tier", 0)) * 2)))
 	if not _guns_for(def).is_empty():

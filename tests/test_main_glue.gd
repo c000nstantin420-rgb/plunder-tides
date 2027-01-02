@@ -111,6 +111,9 @@ func _run() -> void:
 	_check_refit()
 	_check_reset()
 	await _check_tutorial()
+	_check_prompt_gate()
+	_check_helm_gets_under_way()
+	_check_duelability()
 	print("RESULT passes=%d fails=%d" % [passes, fails])
 	quit(0 if fails == 0 else 1)
 
@@ -743,16 +746,33 @@ func _check_tutorial() -> void:
 	game.player["course_on"] = true
 	game.player["point_of_sail"] = "beam_reach"
 	main.course.set_target(Vector2(main.ports[0]["pos"]))
+	# The chart lesson asks for ARRIVAL, not for a plotted course: she has to be inside
+	# the harbour (main._near_port, the same 80 m the DOCK prompt uses).
+	var _keep_pos: Vector2 = main.sim.ship.pos
+	main.sim.ship.pos = main.ports[0]["pos"]
+	main._dock_logic()
+	ok(not main._near_port.is_empty(), "the player is inside the plotted port")
 	main._shots_fired = 0
 	# a fresh lesson: the session latches start clean, so every step below is closed by
 	# the act this drive really performs, not by something an earlier probe left behind
 	main._tut_boarding_won = false
 	main._tut_prize = false
 	main._tut_break_off = false
-	for i in 8:
+	for i in 14:
+		if i >= 4:
+			# The provisions lesson reads "one of the numbers the panel shows has moved
+			# since the step opened", so the stores have to move: the panel alone is the
+			# proxy the old check read. The value stays in range (>= 4 rations).
+			game.player["rations"] = 8.0 + float(i % 2)
 		main._tutorial_step(1.0)
 	ok(main._tut.index() == 5, "steps 1-5 close against live state (ENGAGE is next)",
 		"index=%d" % main._tut.index())
+	# and the arrival is what closed step 4: away from the harbour the same state does not
+	main.sim.ship.pos = _keep_pos
+	main._dock_logic()
+	ok(main._near_port.is_empty() and not bool(main._tutorial_ctx(DT).get("at_port", true)),
+		"back at sea the live ctx no longer claims an arrival",
+		"at_port=%s" % str(main._tutorial_ctx(DT).get("at_port", null)))
 	# --- step 6: a fight actually joined, inside 400 m. A duel merely being open is not
 	# the lesson — the module wants a fight that went somewhere — and the proof a stock
 	# hull can give is the rail locking: inside 25 m the same control reads GRAPPLE.
@@ -875,3 +895,339 @@ func _check_tutorial() -> void:
 	if main.combat != null:
 		main.combat.close()
 
+
+
+# ===========================================================================
+# the sea prompt: no "ENEMY IN RANGE" for a hull the player cannot see
+# ===========================================================================
+## The mission's lesson hull waits 320..350 m off from the first frame — inside the
+## 400 m the prompt speaks — so an ungated prompt announced "ENEMY IN RANGE" on
+## tutorial step 1 with nothing on the water. These assertions pin the gate: the
+## prompt is empty while the mission card is up and the mission has not reached its
+## engage step, and it is live the moment a real hostile is there to be fought.
+
+func _foe_at(d: float, kind: String = "merchant", def_id: String = "fisher") -> Dictionary:
+	# a freshly spawned hull `d` metres off the player, on the first bearing with water
+	var old: int = main.enemies.size()
+	main._spawn_ship(kind, def_id, main.sim.ship.pos + Vector2(0.0, -d))
+	if main.enemies.size() > old:
+		return main.enemies[old]
+	return {}
+
+
+func _check_prompt_gate() -> void:
+	if main.duel != null:
+		main.duel = null
+	if main.combat != null:
+		main.combat.close()
+	# park out of harbour range so the AI/duel gates are not the thing under test
+	main.sim.ship.pos = _open_water
+	main._near_port = {}
+	# nothing else may be in the list: the prompt reads the NEAREST hostile, so a
+	# leftover contact from an earlier section would answer the question instead
+	var lesson = null
+	for e in main.enemies:
+		if bool((e as Dictionary).get("tutorial_foe", false)):
+			lesson = e
+	main.enemies.clear()
+	if lesson != null:
+		main.enemies.append(lesson)
+	var foe = lesson
+	ok(foe != null, "the mission's lesson hull is afloat to test the gate")
+	# --- step 1, card up, lesson hull at 366 m: nothing may be announced
+	(foe.sim.ship as Dictionary)["pos"] = main.sim.ship.pos + Vector2(0.0, -366.0)
+	main._tut._index = 0
+	main.tutorial_screen.open(main._tut.state(), 0.0)
+	ok(main.tutorial_screen.is_open(), "the mission card is up on step 1")
+	ok(main._engage_prompt() == "",
+		"step 1 with the lesson hull at 366 m announces no enemy",
+		"'" + main._engage_prompt() + "'")
+	ok(float(main._enemy_dist_m()) < 0.0, "and the range readout has no enemy to report",
+		"%.1f m" % float(main._enemy_dist_m()))
+	ok(String(main.hud_state().get("engage_prompt", "")) == "",
+		"the HUD's own prompt line is empty too", String(main.hud_state().get("engage_prompt", "")))
+	# the lesson hull IS still a fight target for the button: the label rules did not move
+	ok(main.engage_action() == "engage", "the action button still reads ENGAGE at 366 m",
+		main.engage_action())
+	# --- step 6 (index 5): the lesson hull is what step 6 asks for
+	main._tut._index = 5
+	ok(main._engage_prompt().find("ENEMY IN RANGE") != -1,
+		"from step 6 the same hull at 366 m is announced", "'" + main._engage_prompt() + "'")
+	main._tut._index = 0
+	# --- no hostile at all: no prompt, at any range
+	main.enemies.clear()
+	ok(main._engage_prompt() == "", "with no contact at all the prompt is empty")
+	# --- the 400 m rule, exercised on a real hull the mission does not own
+	main.tutorial_screen.close()
+	var a: Dictionary = _foe_at(401.0)
+	ok(not a.is_empty(), "a hostile was spawned 401 m off")
+	ok(main._engage_prompt().find("ENEMY IN RANGE") == -1 and main._engage_prompt().find("ALONGSIDE") == -1,
+		"401 m announces no enemy in range", "'" + main._engage_prompt() + "'")
+	ok(main.engage_action() == "board", "and the button says BOARD there", main.engage_action())
+	(a.sim.ship as Dictionary)["pos"] = main.sim.ship.pos + Vector2(0.0, -399.0)
+	ok(main._engage_prompt().find("ENEMY IN RANGE") != -1, "399 m is announced",
+		"'" + main._engage_prompt() + "'")
+	ok(main.engage_action() == "engage" and main.engage_label() == "ENGAGE",
+		"and the label rules are unchanged (ENGAGE at 399 m)",
+		"%s / %s" % [main.engage_action(), main.engage_label()])
+	# --- a sunk, a sinking and a dead hull announce nothing
+	(a.sim.ship as Dictionary)["hull"] = 0.0
+	(a.sim.ship as Dictionary)["sinking"] = true
+	ok(main._engage_prompt() == "", "a hull that is going down announces nothing",
+		"'" + main._engage_prompt() + "'")
+	ok(float(main._enemy_dist_m()) < 0.0, "and reports no range")
+	(a.sim.ship as Dictionary)["hull"] = 40.0
+	(a.sim.ship as Dictionary)["sinking"] = false
+	a["dead"] = true
+	ok(main._engage_prompt() == "", "a prize already taken announces nothing")
+	a["dead"] = false
+	a["escaped"] = true
+	ok(main._engage_prompt() == "", "and a hull that got away announces nothing")
+	a["escaped"] = false
+	# --- a duel is open: the side screen owns the words
+	(a.sim.ship as Dictionary)["pos"] = main.sim.ship.pos + Vector2(0.0, -120.0)
+	ok(main._engage_prompt().find("ENEMY IN RANGE") != -1, "the hostile is announced again at 120 m")
+	main._open_duel(a)
+	ok(main.duel != null, "the duel opened on that hull")
+	ok(main._engage_prompt() == "", "with a duel open the sea prompt is empty (the screen has it)")
+	main.duel = null
+	if main.combat != null:
+		main.combat.close()
+	a["dead"] = true
+
+
+# ===========================================================================
+# the helm gets her under way: a set course opens the throttle itself
+# ===========================================================================
+
+func _park_and_set_course(deg: float) -> void:
+	main.sim.ship.pos = _open_water
+	main.sim.ship.speed = 0.0
+	main.sim.ship.heading = 0.0
+	main.sim.ship["sail_hp"] = float(main.sim.ship.get("sail_max", 1.0))
+	main.hud.joy_vec = Vector2.ZERO
+	main.course.set_autopilot(true)
+	main.course.set_course_deg(deg)
+	game.player["course_on"] = true
+	game.player["course"] = deg_to_rad(deg)
+	main._reload_t = 0.0
+
+
+func _step_drive(seconds: float, joy: Vector2 = Vector2.ZERO) -> void:
+	main.hud.joy_vec = joy
+	var dt: float = 0.1
+	var n: int = int(round(seconds / dt))
+	for i in n:
+		main.world_time += dt
+		main._drive_player(dt)
+
+
+func _check_helm_gets_under_way() -> void:
+	if main.duel != null:
+		main.duel = null
+	if main.combat != null:
+		main.combat.close()
+	main._near_port = {}
+	# A course INTO the wind is tacked by the helm on purpose (she beats to windward and
+	# holds the tack, not the bearing), so the "holds the course" assertion has to use a
+	# course she can actually hold: a beam reach, derived from the wind the game is in.
+	var wf: Dictionary = main._wind_field()
+	var wdir: Vector2 = wf.get("dir", Vector2(1.0, 0.0))
+	var from_deg: float = rad_to_deg(atan2(-wdir.x, wdir.y))
+	var hold_deg: float = fposmod(from_deg + 90.0, 360.0)
+	_park_and_set_course(hold_deg)
+	ok(main.course.autopilot(), "the helm is on the course",
+		"course %.1f deg (wind from %.1f)" % [hold_deg, from_deg])
+	ok(main.course.autopilot_throttle("beam_reach") > main.course.autopilot_throttle("close_hauled")
+		and main.course.autopilot_throttle("close_hauled") > main.course.autopilot_throttle("in_irons"),
+		"the autopilot throttle is a point-of-sail ladder, not a constant",
+		"%.2f / %.2f / %.2f" % [main.course.autopilot_throttle("in_irons"),
+			main.course.autopilot_throttle("close_hauled"),
+			main.course.autopilot_throttle("beam_reach")])
+	# --- SET, zero joystick: she gets under way along the course on her own
+	_step_drive(6.0, Vector2.ZERO)
+	var kn: float = absf(float(main.sim.ship.speed)) * 1.9438
+	ok(kn > 1.5, "after SET with the stick untouched she is above 1.5 kn within 6 s",
+		"%.2f kn" % kn)
+	ok(float(main.sim.ship.sail_open) > 0.5, "the helm opened the canvas herself",
+		"%.2f" % float(main.sim.ship.sail_open))
+	var err: float = rad_to_deg(absf(angle_difference(float(main.sim.ship.heading), deg_to_rad(hold_deg))))
+	ok(err < 5.0, "and the heading holds the dialled course within 5 deg, not the stick's",
+		"%.1f deg off" % err)
+	# --- a mid-course push turns the HULL but never the dialled course
+	var before: float = main.course.course_deg()
+	_step_drive(1.0, Vector2(0.8, 0.0))
+	var turned: float = rad_to_deg(absf(angle_difference(float(main.sim.ship.heading), deg_to_rad(hold_deg))))
+	ok(turned > 5.0, "a joystick push overrides the helm while it is pushed",
+		"%.1f deg off the course" % turned)
+	ok(absf(main.course.course_deg() - before) < 0.5,
+		"and does not move the course that was dialled",
+		"%.3f -> %.3f" % [before, main.course.course_deg()])
+	# --- release: she comes back to the course and to the course throttle
+	_step_drive(4.0, Vector2.ZERO)
+	var err2: float = rad_to_deg(absf(angle_difference(float(main.sim.ship.heading), deg_to_rad(hold_deg))))
+	ok(err2 < 5.0, "released, the helm brings her back to the course", "%.1f deg off" % err2)
+	ok(absf(float(main.sim.ship.speed)) * 1.9438 > 1.5, "and keeps her way on without the stick",
+		"%.2f kn" % (absf(float(main.sim.ship.speed)) * 1.9438))
+	# --- the explicit helm control still steers the course (that is what it is for)
+	var c0: float = main.course.course_deg()
+	main._course_nudge(10.0)
+	ok(absf(wrapf(main.course.course_deg() - c0, -180.0, 180.0) - 10.0) < 0.5,
+		"an explicit helm nudge turns the course by exactly that much",
+		"%.1f -> %.1f" % [c0, main.course.course_deg()])
+	main.hud.joy_vec = Vector2.ZERO
+
+
+# ===========================================================================
+# one combat, both sides: a hull nobody can fight is skipped, the player never is
+# ===========================================================================
+
+## DB is an autoload: a --script run has it as a NODE, not as a bare identifier.
+func _db_ship(id: String) -> Dictionary:
+	var db = root.get_node_or_null("DB")
+	if db == null:
+		return {}
+	return db.ship(id)
+
+
+func _log_has(needle: String) -> bool:
+	for line in main.log_lines:
+		if String(line).find(needle) != -1:
+			return true
+	return false
+
+
+func _sail(seconds: float, dt: float = 0.1) -> void:
+	var n: int = int(round(seconds / dt))
+	for i in n:
+		main.world_time += dt
+		main._drive_player(dt)
+		main._spawn_enemies(dt)
+		main._ai_engagement_step(dt)
+
+
+func _check_duelability() -> void:
+	if main.duel != null:
+		main.duel = null
+	if main.combat != null:
+		main.combat.close()
+	main._near_port = {}
+	main.sim.ship.pos = _open_water
+	main.sim.ship.heading = 0.0
+	game.player["renown"] = 0.0
+	# --- the PLAYER hull is never rejected: a 1-gun, 3-hand skiff is a fight
+	var ships: Dictionary = main.sim.ship
+	ok((ships.get("cannons", []) as Array).size() <= 1, "the starting skiff carries one gun or none",
+		"%d" % (ships.get("cannons", []) as Array).size())
+	ok(main._player_duelable(), "and the player hull is always duelable (a fight she is in)")
+	# --- a pirate inside 220 m: the telegraph, then the duel, and no complaint
+	# an AI duel needs no cooldown and no screen in the way (15 s after any duel, 25 s
+	# after a BREAK OFF: the earlier sections of this suite leave both running)
+	main._ai_engage.reset()
+	main._ai_engage_target = null
+	main._reload_t = 0.0
+	main.chart.hide_chart()
+	main.crew_screen.close()
+	main.hud.dialog = {}
+	main.enemies.clear()
+	var pir: Dictionary = _foe_at(200.0, "pirate", "sloop_a")
+	ok(not pir.is_empty() and not _db_ship("sloop_a").is_empty(),
+		"a pirate hull was spawned with a ships.gd id", String(pir.get("def_id", "")))
+	ok(main._enemy_duelable(pir), "she is duelable: afloat, hull left, guns and hands")
+	main.sim.ship.speed = 0.0
+	var warned: bool = false
+	var opened: bool = false
+	for i in 40:
+		main._ai_engagement_step(0.1)
+		warned = warned or main._ai_engage.telegraphing()
+		if main.duel != null:
+			opened = true
+			break
+	ok(warned, "the pirate telegraphs before she opens the action")
+	ok(opened and main.duel != null, "and opens the duel inside her 220 m, with the player's skiff")
+	ok(not _log_has("fight with that hull"), "no 'fight with that hull' line was written")
+	if main.duel != null:
+		main.duel = null
+	if main.combat != null:
+		main.combat.close()
+	# --- a provoked merchant does the same inside her own 200 m
+	main.enemies.clear()
+	var mer: Dictionary = _foe_at(100.0, "merchant", "fisher")
+	mer["provoked"] = true
+	mer["approach"] = false
+	ok(main._enemy_duelable(mer), "a provoked merchant at 100 m is a fight")
+	main._ai_engage.reset()
+	main._ai_engage_target = null
+	main._reload_t = 0.0
+	var opened2: bool = false
+	for i in 40:
+		main._ai_engagement_step(0.1)
+		if main.duel != null:
+			opened2 = true
+			break
+	ok(opened2, "and she opens it too, after her own telegraph")
+	if main.duel != null:
+		main.duel = null
+	if main.combat != null:
+		main.combat.close()
+	mer["dead"] = true
+	# --- a hull with neither guns nor hands is skipped SILENTLY: no telegraph, no line
+	main.enemies.clear()
+	var dead_duck: Dictionary = _foe_at(150.0, "merchant", "fisher")
+	(dead_duck.sim.ship as Dictionary)["crew"] = []
+	(dead_duck.sim.ship as Dictionary)["cannons"] = []
+	ok(not main._enemy_duelable(dead_duck), "a hull with no guns and no hands is not a fight")
+	main._ai_engage.reset()
+	main._ai_engage_target = null
+	main._reload_t = 0.0
+	main.log_lines.clear()
+	for i in 40:
+		main._ai_engagement_step(0.1)
+	ok(main.duel == null, "she is never opened on that hull")
+	ok(not main._ai_engage.telegraphing(), "and she was not even telegraphed")
+	ok(main.log_lines.is_empty(), "and no log line was written for her",
+		str(main.log_lines.slice(0, 2)))
+	# --- a sinking hull is skipped too
+	(dead_duck.sim.ship as Dictionary)["crew"] = (main.sim.crew_alive() as Array)
+	(dead_duck.sim.ship as Dictionary)["cannons"] = (main.sim.ship.get("cannons", []) as Array)
+	(dead_duck.sim.ship as Dictionary)["hull"] = 0.0
+	ok(not main._enemy_duelable(dead_duck), "a hull with no hull left is not a fight")
+	(dead_duck.sim.ship as Dictionary)["hull"] = 40.0
+	dead_duck["dead"] = true
+	# --- the spawn path can never mint an un-fightable hull again: hear the fleet
+	#     roster out (the pirate tier table ships CLASS names, not ships.gd ids)
+	game.player["renown"] = 200.0
+	for i in 40:
+		main._spawn_t = 0.0
+		main._spawn_enemies(0.1)
+	var bad: Array = []
+	for e in main.enemies:
+		var d: Dictionary = e
+		if _db_ship(String(d.get("def_id", ""))).is_empty():
+			bad.append(String(d.get("def_id", "")))
+	ok(bad.is_empty(), "every spawned hull has a ships.gd id (nothing unfightable is minted)",
+		str(bad.slice(0, 3)))
+	ok(main._fleet_id("sloop") == "sloop_a", "a class name in a roster resolves to a real id",
+		main._fleet_id("sloop"))
+	ok(main._fleet_id("{}") == "", "and a junk id resolves to nothing at all",
+		"'" + main._fleet_id("{}") + "'")
+	# --- 30 s at 1x and at 5x from the game's own frame: no complaint, ever
+	main.log_lines.clear()
+	_sail(30.0, 0.1)
+	ok(not _log_has("fight with that hull"), "30 s at 1x writes no 'fight with that hull'")
+	main.log_lines.clear()
+	_sail(30.0, 0.5)
+	ok(not _log_has("fight with that hull"), "30 s at 5x writes none either")
+	# and the legit hostiles still initiate after all that
+	main.enemies.clear()
+	_foe_at(260.0, "pirate", "sloop_a")
+	var hostile: bool = false
+	for e in main.enemies:
+		var d2: Dictionary = e
+		if String(d2.get("kind", "")) == "pirate" and not bool(d2.get("dead", false)):
+			hostile = true
+	ok(hostile, "a real hostile is still afloat and still a fight", "%d enemies" % main.enemies.size())
+	if main.duel != null:
+		main.duel = null
+	if main.combat != null:
+		main.combat.close()

@@ -468,8 +468,9 @@ func playthrough() -> void:
 	say("  engage path: helm_freed=%s boards=%d card_tip='%s'" % [str(helm_freed), 1 if board_t0 > 0.0 else 0, tip_before])
 	var c6: Dictionary = ctx().duplicate(true)
 	var f6p: String = await shot("pt_6_engage.png")
-	say("  log: %s | combat open=%s duel=%s boarding=%s" % [
-		log_top(), str(main.combat.is_open()), str(main.duel != null), str(main._boarding != null)])
+	say("  log: %s | combat open=%s duel=%s grappled=%s" % [
+		log_top(), str(main.combat.is_open()), str(main.duel != null),
+		str(main.duel != null and main.duel.grappled())])
 	record(6, "engage", "ran her down from %.0f m at full sail and pressed BOARD at %.0f m (%.1f s game time, %.2f m/s closing)" % [
 			d0, aboard_d, t6_sim, closing],
 		c0, c6, t6, f6p, "PASS" if step_index() > idx5 else "STUCK at %d" % step_index())
@@ -520,12 +521,12 @@ func playthrough() -> void:
 	say("    card: %s" % String(main._tut.current().get("text", "")))
 	var gra: String = ""
 	var ok8: bool = false
-	if main._boarding != null:
+	if main.duel != null and main.duel.grappled():
 		# The fix under test: the grapple opened on step 6 is still running, and step 8
 		# only closes on a DECIDED deck fight. Nothing here taps anything — it just
 		# refuses to pass until the melee resolves (and would stay shut on a repulse).
 		var guard0: int = 0
-		while main._boarding != null and guard0 < 3000:
+		while main.duel != null and main.duel.grappled() and guard0 < 3000:
 			guard0 += 1
 			await process_frame
 		gra = "waited %d frames for the grapple opened on step 6 to resolve (no tap)" % guard0

@@ -15,8 +15,18 @@ signal onboarding_requested
 
 const PortraitGen = preload("res://scripts/ui/portrait_gen.gd")
 const Onboarding = preload("res://scripts/ui/onboarding.gd")
+const PortMenu = preload("res://scripts/ui/port_menu.gd")
 ## HUD + touch controls. Reads the live game state from `main`, draws panels with canvas
 ## primitives (no textures, so it stays crisp at any tablet resolution).
+##
+## Wave 14 (layout pass): every panel rect now comes out of `layout_for(sz)`, one pure
+## function, so the drawing, the button placement and the headless layout suite all read
+## the same numbers. Three layouts: `wide` (the iPad target), `compact` (narrow/tall
+## canvas, e.g. a portrait phone) and `tiny` (short canvas). Panels never overlap; every
+## interactive control is at least 56 px tall and sits inside the screen.
+##
+## The dock/port menu is no longer a plate drawn by this file: it is `port_menu.gd`, a
+## modal layer above every other panel. `set_dialog()` only forwards to it.
 
 const C_BG := Color(0.04, 0.08, 0.11, 0.80)
 const C_BG_SOFT := Color(0.04, 0.08, 0.11, 0.55)
@@ -46,6 +56,26 @@ var _dlg_rect: Rect2 = Rect2()
 var _course_on: bool = false          # last autopilot state seen, drives the AUTO label
 var _helm_panel: Rect2 = Rect2()      # where the wind + helm panel sits this frame
 var onboarding = null                 # the 6-step tutorial overlay (wave 11)
+var port_menu = null                  # the dock/port sheet (layer 30)
+var modal_open: bool = false          # true while the dock sheet owns the screen
+## The rect of every panel this frame, from layout_for(). Published so a test can check
+## the same numbers the drawing used instead of re-deriving them.
+var panels: Dictionary = {}
+var _panel_sz: Vector2 = Vector2.ZERO
+## live state flags for the three conditional controls
+var _dock_ready: bool = false
+var _dig_ready: bool = false
+var _harpoon_ready: bool = false
+## hud_state() for this frame: _process reads it once, _draw_hud reuses it.
+var _state_cache: Dictionary = {}
+var _hud_visible_before_modal: bool = true
+
+## Screen margin every HUD panel keeps (the chart uses 24 for its own modal).
+const HUD_MARGIN := 16.0
+## Every interactive control is at least this tall.
+const TOUCH_MIN := 56.0
+## The HUD top bar: chrome, not a panel. Nothing else may draw in this band.
+const TOPBAR_H := 54.0
 
 func _ready() -> void:
 	layer = 10
@@ -63,23 +93,38 @@ func _ready() -> void:
 	root_ctl.resized.connect(func(): root_ctl.queue_redraw())
 	_make_joystick()
 	_make_buttons()
+	# Wave 14: the dock/port sheet is its own modal layer (port_menu.gd) so it can hide
+	# every HUD panel and take the pointer while it is open, exactly like the chart does.
+	port_menu = PortMenu.new()
+	add_child(port_menu)
+	port_menu.opened.connect(func(): _set_modal(true))
+	port_menu.closed.connect(func():
+		# The sheet owns the dialog it was given: closing it clears the state main reads
+		# (`hud.dialog.is_empty()` gates the DOCK prompt, the tutorial card and the AI).
+		dialog = {}
+		_dlg_btns.clear()
+		_dlg_extra.clear()
+		_dlg_rect = Rect2()
+		_set_modal(false)
+		dialog_closed.emit())
 	# Wave 11: the tutorial overlay lives under the HUD so the help control can always
 	# reach it and a new save is taught without anyone else having to remember the call.
 	onboarding = Onboarding.new()
 	onboarding.main = main
 	add_child(onboarding)
+	root_ctl.resized.connect(_apply_layout)
+	_apply_layout()
 	_auto_onboarding()
 
 func _process(_delta: float) -> void:
 	# Button visibility is state, not paint: a headless or occluded frame still has to
 	# put the HARPOON control where the whale is. Reading one string is cheap enough to
 	# do every frame instead of inside the draw pass.
-	var iron := get_node_or_null("HarpoonBtn")
-	if iron != null:
-		var in_reach: bool = false
-		if main != null and main.has_method("whale_hint"):
-			in_reach = String(main.whale_hint()) != ""
-		iron.visible = in_reach and dialog.is_empty()
+	var st: Dictionary = main.hud_state() if main != null else {}
+	_state_cache = st
+	_dock_ready = String(st.get("prompt", "")) != ""
+	_dig_ready = bool(st.get("dig_ready", false))
+	_harpoon_ready = main != null and main.has_method("whale_hint") and String(main.whale_hint()) != ""
 	# The action control says what a press WILL do — BOARD when she is out of range,
 	# ENGAGE inside 400 m, GRAPPLE alongside. The label comes from the same function the
 	# press uses (main.engage_label), so a test can hold the HUD to the game's own rule
@@ -89,6 +134,7 @@ func _process(_delta: float) -> void:
 		var lab: String = String(main.call("engage_label"))
 		if String((act_btn as Button).text) != lab:
 			(act_btn as Button).text = lab
+	_sync_visibility()
 	if root_ctl != null:
 		root_ctl.queue_redraw()
 	if joy != null:
@@ -138,18 +184,13 @@ func _draw_joy() -> void:
 	joy.draw_arc(knob, 30.0, 0.0, TAU, 32, C_GOLD, 2.5)
 	joy.draw_circle(c, 4.0, Color(0.55, 0.68, 0.72, 0.5))
 
-func _mk_btn(text: String, l: int, t: int, r: int, b: int, accent: bool = false) -> Button:
+func _mk_btn(text: String, accent: bool = false) -> Button:
 	var btn := Button.new()
 	btn.text = text
-	btn.anchor_left = 1.0
-	btn.anchor_top = 1.0
-	btn.anchor_right = 1.0
-	btn.anchor_bottom = 1.0
-	btn.offset_left = float(l)
-	btn.offset_top = float(t)
-	btn.offset_right = float(r)
-	btn.offset_bottom = float(b)
 	btn.focus_mode = Control.FOCUS_NONE
+	# clip_text keeps a long label from inflating the button's minimum size: the rects
+	# below are the contract, and a Button that grows to its text would break them.
+	btn.clip_text = true
 	var sb := StyleBoxFlat.new()
 	sb.bg_color = Color(0.10, 0.20, 0.27, 0.86) if not accent else Color(0.30, 0.22, 0.08, 0.92)
 	sb.border_color = C_GOLD if accent else Color(0.30, 0.52, 0.62, 0.9)
@@ -168,7 +209,13 @@ func _mk_btn(text: String, l: int, t: int, r: int, b: int, accent: bool = false)
 	return btn
 
 func set_dialog(d: Dictionary) -> void:
+	# The dock/port menu is a modal sheet now (port_menu.gd). This function is the seam
+	# main.gd already calls: an empty dict closes, anything else opens the sheet. The
+	# sheet owns the pointer and the HUD's panels are hidden while it is up, so nothing
+	# can sit on top of it or under a finger that thinks it is tapping a row.
 	dialog = d
+	if port_menu == null:
+		return
 	for b in _dlg_btns:
 		if is_instance_valid(b):
 			b.queue_free()
@@ -178,74 +225,207 @@ func set_dialog(d: Dictionary) -> void:
 			b.queue_free()
 	_dlg_extra.clear()
 	if dialog.is_empty():
+		_dlg_rect = Rect2()
+		port_menu.close()
+		return
+	port_menu.open(dialog)
+	# Mirror the sheet's own nodes into the names the web bridge and the touch suite
+	# already read (_dlg_btns / _dlg_extra / _dlg_rect), so one panel has one set of
+	# numbers and no second copy of the layout.
+	_dlg_rect = port_menu.plate
+	for b in port_menu.row_buttons:
+		_dlg_btns.append(b)
+	if port_menu.close_btn != null:
+		_dlg_extra.append(port_menu.close_btn)
+
+# ------------------------------------------------------------------ layout (wave 14)
+#
+# One pure function owns every rect the HUD draws or hits. The drawing reads it, the
+# buttons are placed from it, and tests/test_hud_layout.gd asserts against it, so a
+# panel cannot drift away from the numbers the suite checked.
+#
+# Three layouts:
+#   wide     the iPad target (>= 1100 x 800) - the geometry the game shipped with
+#   compact  narrow or short canvas (a portrait phone, a small window)
+#   tiny     a short canvas (< 730) - the minimap is dropped, the helm strip goes bare
+#
+# Every panel keeps HUD_MARGIN from the screen edge, no two panels intersect, and every
+# control is at least TOUCH_MIN tall.
+
+func layout_for(sz: Vector2) -> Dictionary:
+	var m: float = HUD_MARGIN
+	var mode: String = "wide"
+	if sz.x < 1100.0 or sz.y < 800.0:
+		mode = "compact"
+	if sz.y < 730.0:
+		mode = "tiny"
+	var p: Dictionary = {}
+	var c: Dictionary = {}
+	if mode == "wide":
+		p["region"] = Rect2(sz.x * 0.5 - 170.0, 62.0, 340.0, 26.0)
+		p["minimap"] = Rect2(sz.x - m - 132.0, 62.0, 132.0, 132.0)
+		p["enemy"] = Rect2(sz.x - 312.0, 62.0, 156.0, 26.0)
+		# Pinned by test_course.gd: origin (734, 196) and size 534 x 126 at 1280x800.
+		p["helm"] = Rect2(sz.x - 546.0, sz.y - 604.0, 534.0, 126.0)
+		p["ship"] = Rect2(254.0, sz.y - 250.0, 268.0, 158.0)
+		p["annex"] = Rect2(254.0, sz.y - 92.0, 268.0, 40.0)
+		p["provisions"] = Rect2(538.0, sz.y - 192.0, 258.0, 126.0)
+		p["joystick"] = Rect2(26.0, sz.y - 238.0, 204.0, 204.0)
+		# The DOCK / standing line: it used to sit at sz.y-120, on top of the provisions
+		# panel and the ship panel. It lives in the free band under the helm plate now.
+		p["prompt"] = Rect2(sz.x * 0.5 - 190.0, sz.y - 360.0, 380.0, 40.0)
+		p["tip"] = Rect2(sz.x * 0.5 - 220.0, 132.0, 440.0, 24.0)
+		p["whale"] = Rect2(sz.x * 0.5 - 190.0, 96.0, 380.0, 26.0)
+		c["board"] = Rect2(sz.x - 258.0, sz.y - 150.0, 210.0, 98.0)
+		c["pump"] = Rect2(sz.x - 258.0, sz.y - 256.0, 98.0, 98.0)
+		c["dock"] = Rect2(sz.x - 152.0, sz.y - 256.0, 104.0, 98.0)
+		# two 56 px rows of three: the old 50/48 px cells were under the finger contract
+		c["crew"] = Rect2(sz.x - 264.0, sz.y - 384.0, 76.0, 56.0)
+		c["chart"] = Rect2(sz.x - 180.0, sz.y - 384.0, 76.0, 56.0)
+		c["zoom_in"] = Rect2(sz.x - 96.0, sz.y - 384.0, 76.0, 56.0)
+		c["helm"] = Rect2(sz.x - 264.0, sz.y - 320.0, 76.0, 56.0)
+		c["dig"] = Rect2(sz.x - 180.0, sz.y - 320.0, 76.0, 56.0)
+		c["zoom_out"] = Rect2(sz.x - 96.0, sz.y - 320.0, 76.0, 56.0)
+		c["course_left5"] = Rect2(sz.x - 268.0, sz.y - 599.0, 56.0, 56.0)
+		c["course_left1"] = Rect2(sz.x - 204.0, sz.y - 599.0, 56.0, 56.0)
+		c["course_right1"] = Rect2(sz.x - 140.0, sz.y - 599.0, 56.0, 56.0)
+		c["course_right5"] = Rect2(sz.x - 76.0, sz.y - 599.0, 56.0, 56.0)
+		c["auto"] = Rect2(sz.x - 268.0, sz.y - 539.0, 116.0, 56.0)
+		c["set_course"] = Rect2(sz.x - 144.0, sz.y - 539.0, 124.0, 56.0)
+		c["help"] = Rect2(16.0, 62.0, 56.0, 56.0)
+		c["settings"] = Rect2(sz.x - 208.0, 126.0, 56.0, 56.0)
+		# the iron: a transient control, parked left of the action column and clear of the
+		# helm plate and the DOCK line
+		c["harpoon"] = Rect2(sz.x - 360.0, sz.y - 448.0, 120.0, 56.0)
+	elif mode == "compact":
+		# portrait phone / small window: everything on the left rail, one right column
+		var tw: float = sz.x - 2.0 * m - 140.0
+		p["region"] = Rect2(m, 58.0, tw, 26.0)
+		p["minimap"] = Rect2(sz.x - m - 132.0, 58.0, 132.0, 132.0)
+		p["tip"] = Rect2(144.0, 92.0, maxf(120.0, sz.x - 308.0), 24.0)
+		p["whale"] = Rect2(144.0, 124.0, maxf(120.0, sz.x - 308.0), 26.0)
+		p["helm"] = Rect2(m, 198.0, sz.x - 2.0 * m, 144.0)
+		p["prompt"] = Rect2(m, 350.0, sz.x - 2.0 * m, 40.0)
+		p["ship"] = Rect2(m, sz.y - m - 158.0, 240.0, 158.0)
+		p["provisions"] = Rect2(m + 248.0, sz.y - m - 158.0,
+			minf(240.0, sz.x - 2.0 * m - 216.0 - (m + 248.0)), 158.0)
+		p["joystick"] = Rect2(m, sz.y - m - 330.0, 164.0, 164.0)
+		c["help"] = Rect2(16.0, 92.0, 56.0, 56.0)
+		c["settings"] = Rect2(80.0, 92.0, 56.0, 56.0)
+		c["harpoon"] = Rect2(m + 180.0, 390.0, 132.0, 56.0)
+		var cw: float = (sz.x - 2.0 * m - 32.0) / 3.0
+		var helm_ids: Array = ["course_left5", "course_left1", "course_right1",
+			"course_right5", "auto", "set_course"]
+		for i in helm_ids.size():
+			c[helm_ids[i]] = Rect2(m + 8.0 + float(i % 3) * (cw + 8.0), 210.0 + float(i / 3) * 64.0, cw, 56.0)
+		var x0: float = sz.x - m - 200.0
+		var yb: float = sz.y - m
+		c["board"] = Rect2(x0, yb - 98.0, 200.0, 98.0)
+		c["pump"] = Rect2(x0, yb - 162.0, 96.0, 56.0)
+		c["dock"] = Rect2(x0 + 104.0, yb - 162.0, 96.0, 56.0)
+		c["crew"] = Rect2(x0, yb - 226.0, 96.0, 56.0)
+		c["chart"] = Rect2(x0 + 104.0, yb - 226.0, 96.0, 56.0)
+		c["helm"] = Rect2(x0, yb - 290.0, 96.0, 56.0)
+		c["dig"] = Rect2(x0 + 104.0, yb - 290.0, 96.0, 56.0)
+		c["zoom_in"] = Rect2(x0, yb - 352.0, 56.0, 56.0)
+		c["zoom_out"] = Rect2(x0 + 64.0, yb - 352.0, 56.0, 56.0)
+	else:
+		# tiny: a short canvas. The minimap goes, the helm strip runs bare across the top.
+		p["region"] = Rect2(m, 58.0, sz.x - 2.0 * m - 140.0, 26.0)
+		p["prompt"] = Rect2(196.0, 260.0, maxf(120.0, sz.x - 2.0 * m - 392.0), 40.0)
+		p["ship"] = Rect2(m, sz.y - m - 158.0, 240.0, 158.0)
+		p["provisions"] = Rect2(m + 248.0, sz.y - m - 158.0,
+			minf(212.0, sz.x - 2.0 * m - 216.0 - (m + 248.0)), 158.0)
+		p["joystick"] = Rect2(m, 156.0, 164.0, 164.0)
+		var row_w: float = sz.x - 2.0 * m
+		var ids: Array = ["course_left5", "course_left1", "course_right1", "course_right5",
+			"auto", "set_course", "zoom_in", "zoom_out", "help", "settings"]
+		var bwid: float = (row_w - 9.0 * 6.0) / 10.0
+		for i in ids.size():
+			c[ids[i]] = Rect2(m + float(i) * (bwid + 6.0), 92.0, bwid, 56.0)
+		c["harpoon"] = Rect2(m + 172.0, 156.0, 132.0, 56.0)
+		var x0b: float = sz.x - m - 200.0
+		var ybb: float = sz.y - m
+		c["board"] = Rect2(x0b, ybb - 98.0, 200.0, 98.0)
+		c["pump"] = Rect2(x0b, ybb - 162.0, 96.0, 56.0)
+		c["dock"] = Rect2(x0b + 104.0, ybb - 162.0, 96.0, 56.0)
+		c["crew"] = Rect2(x0b, ybb - 226.0, 96.0, 56.0)
+		c["chart"] = Rect2(x0b + 104.0, ybb - 226.0, 96.0, 56.0)
+	return {
+		"size": sz,
+		"mode": mode,
+		"margin": m,
+		"topbar": Rect2(0, 0, sz.x, TOPBAR_H),
+		"panels": p,
+		"controls": c,
+		"helm": p.get("helm", Rect2()),
+		"joystick": p.get("joystick", Rect2()),
+	}
+
+## Place every HUD control and the joystick from layout_for(). Runs on ready and on
+## every resize, so a window dragged to a phone shape re-lays the HUD out instead of
+## pushing the right-hand controls off the screen.
+func _apply_layout() -> void:
+	if root_ctl == null:
 		return
 	var sz: Vector2 = root_ctl.size
-	var w: float = 760.0
-	var opts: Array = dialog.get("options", [])
-	var n: int = opts.size()
-	var cols: int = mini(n, 4)
-	# Long labels (region events carry whole orders) cannot share a row: Godot grows a Button
-	# to its text, so three of them overlap. Stack them one per row at full width instead.
-	var longest: int = 0
-	for o in opts:
-		longest = maxi(longest, String((o as Dictionary).get("label", "?")).length())
-	if longest > 22:
-		cols = 1
-	var rows: int = int(ceil(float(n) / float(cols)))
-	# 56 px tall options with 64 px rows: the old 46 px targets were below the 48 px that
-	# a fingertip hits reliably on an iPad.
-	var hgt: float = 122.0 + float(rows) * 64.0 + 14.0
-	_dlg_rect = Rect2(sz.x * 0.5 - w * 0.5, sz.y - hgt - 190.0, w, hgt)
-	var bw: float = (w - 48.0 - float(cols - 1) * 12.0) / float(cols)
-	var y0: float = _dlg_rect.position.y + hgt - 68.0 - float(rows - 1) * 64.0
-	# Touch-first: every panel carries a close button of its own. Options are optional (a
-	# plain info card has none) and ESC does not exist on the iPad, so a panel without
-	# options used to trap the player.
-	var close_btn := Button.new()
-	close_btn.text = "X"
-	close_btn.size = Vector2(48.0, 48.0)
-	close_btn.position = Vector2(_dlg_rect.position.x + w - 60.0, _dlg_rect.position.y + 8.0)
-	close_btn.focus_mode = Control.FOCUS_NONE
-	var csb := StyleBoxFlat.new()
-	csb.bg_color = Color(0.16, 0.13, 0.08, 0.95)
-	csb.border_color = C_GOLD
-	csb.set_border_width_all(1)
-	csb.set_corner_radius_all(8)
-	close_btn.add_theme_stylebox_override("normal", csb)
-	close_btn.add_theme_stylebox_override("hover", csb)
-	close_btn.add_theme_stylebox_override("pressed", csb)
-	close_btn.add_theme_color_override("font_color", C_TEXT)
-	close_btn.add_theme_font_size_override("font_size", 20)
-	close_btn.pressed.connect(func(): dialog_closed.emit())
-	add_child(close_btn)
-	_dlg_extra.append(close_btn)
-	for i in n:
-		var o: Dictionary = opts[i]
-		var btn := Button.new()
-		btn.text = String(o.get("label", "?"))
-		var col: int = i % cols
-		var row: int = i / cols
-		btn.position = Vector2(_dlg_rect.position.x + 24.0 + col * (bw + 12.0), y0 + row * 64.0)
-		btn.size = Vector2(bw, 56.0)
-		btn.clip_text = true
-		btn.focus_mode = Control.FOCUS_NONE
-		var sb := StyleBoxFlat.new()
-		sb.bg_color = Color(0.16, 0.13, 0.08, 0.95)
-		sb.border_color = C_GOLD
-		sb.set_border_width_all(1)
-		sb.set_corner_radius_all(8)
-		var sbh := sb.duplicate()
-		sbh.bg_color = Color(0.34, 0.26, 0.10, 0.98)
-		btn.add_theme_stylebox_override("normal", sb)
-		btn.add_theme_stylebox_override("hover", sbh)
-		btn.add_theme_stylebox_override("pressed", sbh)
-		btn.add_theme_color_override("font_color", C_TEXT)
-		btn.add_theme_font_size_override("font_size", 15)
-		var cb: Callable = o.get("cb", Callable())
-		if cb.is_valid():
-			btn.pressed.connect(cb)
-		add_child(btn)
-		_dlg_btns.append(btn)
+	if sz.x < 200.0 or sz.y < 200.0:
+		sz = Vector2(1280.0, 800.0)
+	_panel_sz = sz
+	var lay: Dictionary = layout_for(sz)
+	panels = lay["panels"]
+	var ctrl: Dictionary = lay["controls"]
+	for id in _touch_btns:
+		var b = _touch_btns[id]
+		if b == null or not is_instance_valid(b):
+			continue
+		if not ctrl.has(String(id)):
+			continue
+		var r: Rect2 = ctrl[String(id)]
+		b.position = r.position
+		b.size = r.size
+	if joy != null and is_instance_valid(joy):
+		var jr: Rect2 = lay["joystick"]
+		joy.position = jr.position
+		joy.size = jr.size
+	if port_menu != null and is_instance_valid(port_menu):
+		port_menu.relayout(sz)
+
+## Hide the whole HUD layer while the dock sheet is open, and put it back after. The
+## sheet is the modal; a panel that draws through a modal is the defect this fixes.
+func _set_modal(on: bool) -> void:
+	# The sheet is a child of this CanvasLayer, so the layer itself has to be visible for
+	# the sheet to draw. If another modal (the chart) hid the HUD first, remember that and
+	# put it back when the sheet closes: the sheet never leaves the HUD showing over a
+	# chart it did not close.
+	if on:
+		_hud_visible_before_modal = visible
+		visible = true
+	else:
+		visible = _hud_visible_before_modal
+	modal_open = on
+	_sync_visibility()
+
+func _sync_visibility() -> void:
+	if root_ctl == null:
+		return
+	root_ctl.visible = not modal_open
+	if joy != null and is_instance_valid(joy):
+		joy.visible = not modal_open
+	for k in _touch_btns:
+		var b = _touch_btns[k]
+		if b == null or not is_instance_valid(b):
+			continue
+		var vis: bool = not modal_open
+		if not modal_open:
+			match String(k):
+				"dock":
+					vis = _dock_ready
+				"dig":
+					vis = _dig_ready
+				"harpoon":
+					vis = _harpoon_ready
+		b.visible = vis
 
 func _minimap_ship(c: CanvasItem, p: Vector2, hdg: float, col: Color, r: float, length: float) -> void:
 	var dir := Vector2(sin(hdg), -cos(hdg))
@@ -271,22 +451,26 @@ func _make_buttons() -> void:
 	# fight, it does not fight one. This button is BOARD / ENGAGE / GRAPPLE, painted
 	# from main.engage_action() every frame, and it is the widest target on the screen
 	# because it is the one that starts the side-view action.
-	var b_board := _mk_btn("BOARD", -258, -150, -48, -52, true)
+	var b_board := _mk_btn("BOARD", true)
 	b_board.name = "ActionBtn"
-	var b_pump := _mk_btn("PUMP", -258, -256, -160, -158)
-	var b_dock := _mk_btn("DOCK  [E]", -258, -366, -48, -306)
-	var b_crew := _mk_btn("CREW  [C]", -258, -476, -158, -426)
-	var b_chart := _mk_btn("CHART  [M]", -146, -476, -48, -426)
-	var b_dig := _mk_btn("DIG [F]", -152, -420, -48, -370)
-	var b_helm := _mk_btn("AUTO-HELM", -258, -420, -158, -370)
+	b_board.add_theme_font_size_override("font_size", 19)
+	var b_pump := _mk_btn("PUMP")
+	var b_dock := _mk_btn("DOCK [E]")
+	b_dock.add_theme_font_size_override("font_size", 14)
+	var b_crew := _mk_btn("CREW")
+	var b_chart := _mk_btn("CHART")
+	var b_dig := _mk_btn("DIG [F]")
+	b_dig.add_theme_font_size_override("font_size", 14)
+	var b_helm := _mk_btn("AUTO-HELM")
+	b_helm.add_theme_font_size_override("font_size", 14)
 	# --- helm strip (wave 6): four 56 px course nudges plus AUTO and SET, in the wind panel
 	# that sits above CREW. Two rows of 56 px targets; nothing here is smaller than 56 px.
-	var b_cl5 := _mk_btn("-5", -268, -599, -212, -543)
-	var b_cl1 := _mk_btn("-1", -204, -599, -148, -543)
-	var b_cr1 := _mk_btn("+1", -140, -599, -84, -543)
-	var b_cr5 := _mk_btn("+5", -76, -599, -20, -543)
-	var b_auto := _mk_btn("AUTO", -268, -539, -152, -483)
-	var b_set := _mk_btn("SET", -144, -539, -20, -483)
+	var b_cl5 := _mk_btn("-5")
+	var b_cl1 := _mk_btn("-1")
+	var b_cr1 := _mk_btn("+1")
+	var b_cr5 := _mk_btn("+5")
+	var b_auto := _mk_btn("AUTO")
+	var b_set := _mk_btn("SET")
 	b_dig.name = "DigBtn"
 	b_dig.visible = false
 	b_dig.pressed.connect(func():
@@ -300,24 +484,20 @@ func _make_buttons() -> void:
 			main._toggle_chart())
 	b_dock.name = "DockBtn"
 	b_dock.visible = false
+	# The dock control opens the port sheet on press-down, the same input path the FIRE
+	# button uses in combat: a finger that lands on it acts, it does not wait for the
+	# release to travel back over the same rect.
 	b_dock.button_down.connect(func():
-		if main != null:
+		if main != null and main.has_method("on_dock_pressed"):
 			main.on_dock_pressed())
-	var b_zoom_in := _mk_btn("+", -70, -370, -22, -322)
-	var b_zoom_out := _mk_btn("-", -70, -322, -22, -274)
+	var b_zoom_in := _mk_btn("+")
+	var b_zoom_out := _mk_btn("-")
 	# Wave 11: the pause/help control. There is no ESC on a tablet, so the tutorial has to
 	# be reachable with a finger — 56 px in the free corner under the top bar.
 	var b_help := Button.new()
 	b_help.text = "?"
 	b_help.name = "HelpBtn"
-	b_help.anchor_left = 0.0
-	b_help.anchor_top = 0.0
-	b_help.anchor_right = 0.0
-	b_help.anchor_bottom = 0.0
-	b_help.offset_left = 16.0
-	b_help.offset_top = 62.0
-	b_help.offset_right = 72.0
-	b_help.offset_bottom = 118.0
+	b_help.clip_text = true
 	b_help.focus_mode = Control.FOCUS_NONE
 	var hsb := StyleBoxFlat.new()
 	hsb.bg_color = Color(0.06, 0.13, 0.17, 0.9)
@@ -339,13 +519,7 @@ func _make_buttons() -> void:
 	var b_settings := Button.new()
 	b_settings.text = "MENU"
 	b_settings.name = "SettingsBtn"
-	b_settings.anchor_left = 1.0
-	b_settings.anchor_top = 0.0
-	b_settings.anchor_right = 1.0
-	b_settings.offset_left = -208.0
-	b_settings.offset_top = 126.0
-	b_settings.offset_right = -152.0
-	b_settings.offset_bottom = 182.0
+	b_settings.clip_text = true
 	b_settings.focus_mode = Control.FOCUS_NONE
 	b_settings.add_theme_stylebox_override("normal", hsb)
 	b_settings.add_theme_stylebox_override("hover", hsbh)
@@ -360,7 +534,7 @@ func _make_buttons() -> void:
 	# Whaling: the iron is thrown with H on a keyboard, but there is no keyboard on a
 	# tablet — this appears only while a whale is close enough to reach, and it is as
 	# big as every other action button.
-	var b_harpoon := _mk_btn("IRON [H]", -158, -366, -76, -292, true)
+	var b_harpoon := _mk_btn("IRON [H]", true)
 	b_harpoon.name = "HarpoonBtn"
 	b_harpoon.visible = false
 	b_harpoon.add_theme_font_size_override("font_size", 14)
@@ -441,6 +615,9 @@ func touch_rects() -> Dictionary:
 		var db = _dlg_btns[i]
 		if db != null and is_instance_valid(db) and db.is_visible_in_tree():
 			out["dlg_%d" % i] = [db.global_position.x, db.global_position.y, db.size.x, db.size.y]
+	for b in _dlg_extra:
+		if b != null and is_instance_valid(b) and b.is_visible_in_tree():
+			out["dlg_close"] = [b.global_position.x, b.global_position.y, b.size.x, b.size.y]
 	return out
 
 # ---------------------------------------------------------------- drawing
@@ -465,12 +642,20 @@ func _num(v: Variant, dflt: float) -> float:
 func _draw_hud() -> void:
 	var c: Control = root_ctl
 	var sz: Vector2 = c.size
-	var st: Dictionary = main.hud_state() if main != null else {}
+	var st: Dictionary = _state_cache
+	if st.is_empty():
+		st = main.hud_state() if main != null else {}
 	if st.is_empty():
 		return
+	# Every panel rect comes from layout_for(), the same table the buttons are placed
+	# from and the layout suite asserts against. Nothing below computes its own rect.
+	var L: Dictionary = layout_for(sz)
+	var PL: Dictionary = L["panels"]
+	panels = PL
+	var topbar: Rect2 = L["topbar"]
 	# --- top bar
-	c.draw_rect(Rect2(0, 0, sz.x, 54), C_BG)
-	c.draw_rect(Rect2(0, 54, sz.x, 2), Color(0.85, 0.69, 0.29, 0.35))
+	c.draw_rect(topbar, C_BG)
+	c.draw_rect(Rect2(0, topbar.size.y, sz.x, 2), Color(0.85, 0.69, 0.29, 0.35))
 	c.draw_string(_font_bold, Vector2(20, 35), "PLUNDER TIDES", HORIZONTAL_ALIGNMENT_LEFT, -1, 21, C_GOLD)
 	c.draw_rect(Rect2(216, 16, 2, 24), Color(0.85, 0.69, 0.29, 0.35))
 	c.draw_string(_font, Vector2(234, 34), "GOLD  %d" % int(st.get("gold", 0)), HORIZONTAL_ALIGNMENT_LEFT, -1, 17, C_TEXT)
@@ -536,10 +721,11 @@ func _draw_hud() -> void:
 	_draw_route_line(c, _route_screen(st, sz), Color(0.96, 0.79, 0.32, 0.85), 2.0, 7.0, 5.0)
 
 	# --- ship panel (bottom-left above joystick)
-	var px: float = 254.0
-	var py: float = sz.y - 250.0
-	c.draw_rect(Rect2(px, py, 268, 158), C_BG)
-	c.draw_rect(Rect2(px, py, 4, 158), C_GOLD)
+	var ship_r: Rect2 = PL["ship"]
+	var px: float = ship_r.position.x
+	var py: float = ship_r.position.y
+	c.draw_rect(ship_r, C_BG)
+	c.draw_rect(Rect2(px, py, 4, ship_r.size.y), C_GOLD)
 	c.draw_string(_font_bold, Vector2(px + 14, py + 24), String(st.get("ship_name", "—")).to_upper(), HORIZONTAL_ALIGNMENT_LEFT, -1, 17, C_GOLD)
 	c.draw_string(_font, Vector2(px + 14, py + 42), String(st.get("ship_class", "")), HORIZONTAL_ALIGNMENT_LEFT, -1, 12, C_MUTED)
 	var look = st.get("captain_look", {})
@@ -563,7 +749,7 @@ func _draw_hud() -> void:
 	if int(st.get("deaths", 0)) > 0:
 		c.draw_string(_font, Vector2(px + 176, py + 148), "DEATHS %d" % int(st.get("deaths", 0)), HORIZONTAL_ALIGNMENT_LEFT, -1, 11, Color(0.65, 0.45, 0.42))
 	if float(st.get("corpse_dist", -1.0)) >= 0.0:
-		c.draw_string(_font, Vector2(sz.x * 0.5 - 90, sz.y - 320), "WRECK  %dm" % int(st.get("corpse_dist", 0.0)), HORIZONTAL_ALIGNMENT_CENTER, 180, 14, Color(0.85, 0.6, 0.4))
+		c.draw_string(_font, Vector2(sz.x * 0.5 - 90, sz.y - 378), "WRECK  %dm" % int(st.get("corpse_dist", 0.0)), HORIZONTAL_ALIGNMENT_CENTER, 180, 14, Color(0.85, 0.6, 0.4))
 
 	# --- prisoners + active contract: annex strip under the ship panel (same px/width as the
 	#     panel; the panel itself is full to its bottom edge, so nothing above is moved)
@@ -575,21 +761,23 @@ func _draw_hud() -> void:
 		contract = cv
 	elif cv is Dictionary:
 		contract = String((cv as Dictionary).get("title", (cv as Dictionary).get("name", "")))
-	if n_prisoners > 0 or contract != "":
-		var ay: float = py + 158.0
-		c.draw_rect(Rect2(px, ay, 268, 40), C_BG)
-		c.draw_rect(Rect2(px, ay, 4, 40), Color(0.85, 0.69, 0.29, 0.5))
+	if (n_prisoners > 0 or contract != "") and PL.get("annex", Rect2()).size.x > 1.0:
+		var annex_r: Rect2 = PL["annex"]
+		var ay: float = annex_r.position.y
+		c.draw_rect(annex_r, C_BG)
+		c.draw_rect(Rect2(annex_r.position.x, ay, 4, annex_r.size.y), Color(0.85, 0.69, 0.29, 0.5))
 		if n_prisoners > 0:
 			c.draw_string(_font, Vector2(px + 14, ay + 20), "PRISONERS  %d  IRONS" % n_prisoners, HORIZONTAL_ALIGNMENT_LEFT, 244, 12, Color(0.86, 0.80, 0.60))
 		if contract != "":
 			c.draw_string(_font, Vector2(px + 14, ay + 36), "CONTRACT  " + contract, HORIZONTAL_ALIGNMENT_LEFT, 244, 11, C_MUTED)
 
 	# --- provisions panel (right of the ship panel): what is left, in days
-	var qx: float = px + 284.0
-	var qy: float = py + 58.0
-	var qw: float = 258.0
-	c.draw_rect(Rect2(qx, qy, qw, 126), C_BG)
-	c.draw_rect(Rect2(qx, qy, 4, 126), Color(0.85, 0.69, 0.29, 0.5))
+	var prov: Rect2 = PL["provisions"]
+	var qx: float = prov.position.x
+	var qy: float = prov.position.y
+	var qw: float = prov.size.x
+	c.draw_rect(prov, C_BG)
+	c.draw_rect(Rect2(qx, qy, 4, prov.size.y), Color(0.85, 0.69, 0.29, 0.5))
 	c.draw_string(_font_bold, Vector2(qx + 14, qy + 20), "PROVISIONS", HORIZONTAL_ALIGNMENT_LEFT, -1, 13, C_GOLD)
 	var dfood: float = float(st.get("days_food", 0.0))
 	var dwater: float = float(st.get("days_water", 0.0))
@@ -630,32 +818,38 @@ func _draw_hud() -> void:
 	# --- region strip (top, below bar)
 	var rname: String = String(st.get("region", "Open Sea"))
 	var danger: float = float(st.get("danger", 0.0))
-	c.draw_rect(Rect2(sz.x * 0.5 - 170, 62, 340, 26), C_BG_SOFT)
-	c.draw_string(_font, Vector2(sz.x * 0.5 - 160, 80), rname.to_upper(), HORIZONTAL_ALIGNMENT_LEFT, -1, 14, C_TEXT)
-	var dc: Color = C_GREEN.lerp(C_DANGER, clampf(danger, 0.0, 1.0))
-	c.draw_circle(Vector2(sz.x * 0.5 + 150, 75), 5.0, dc)
+	var region_r: Rect2 = PL.get("region", Rect2())
+	if region_r.size.x > 1.0:
+		c.draw_rect(region_r, C_BG_SOFT)
+		c.draw_string(_font, Vector2(region_r.position.x + 10, region_r.position.y + 18), rname.to_upper(), HORIZONTAL_ALIGNMENT_LEFT, -1, 14, C_TEXT)
+		var dc: Color = C_GREEN.lerp(C_DANGER, clampf(danger, 0.0, 1.0))
+		c.draw_circle(Vector2(region_r.end.x - 20, region_r.position.y + 13), 5.0, dc)
 
-	# --- minimap (top-right)
+	# --- minimap (top-right). A short canvas drops it rather than stacking it on the
+	#     region strip; the panel table says so and this only draws what the table has.
 	var ms: float = 132.0
-	var mp := Rect2(sz.x - ms - 12, 62, ms, ms)
-	c.draw_rect(mp, Color(0.03, 0.09, 0.12, 0.86))
+	var mp: Rect2 = PL.get("minimap", Rect2())
 	var blips: Array = st.get("blips", [])
-	for bl in blips:
-		if _blip_is_self(bl):
-			continue
-		_minimap_blip(c, mp, ms, bl)
-	# route preview on the chart: above the contacts, under your own marker
-	_draw_route_line(c, _route_minimap(st, sz, mp, ms), Color(0.96, 0.80, 0.34, 0.92), 1.6, 5.0, 3.5)
-	for bl in blips:
-		if not _blip_is_self(bl):
-			continue
-		_minimap_blip(c, mp, ms, bl)
-	c.draw_rect(mp, Color(0.85, 0.69, 0.29, 0.5), false, 1.0)
-	c.draw_string(_font, mp.position + Vector2(6, ms - 6), "N", HORIZONTAL_ALIGNMENT_LEFT, -1, 11, C_MUTED)
+	if mp.size.x > 1.0:
+		c.draw_rect(mp, Color(0.03, 0.09, 0.12, 0.86))
+		for bl in blips:
+			if _blip_is_self(bl):
+				continue
+			_minimap_blip(c, mp, ms, bl)
+		# route preview on the chart: above the contacts, under your own marker
+		_draw_route_line(c, _route_minimap(st, sz, mp, ms), Color(0.96, 0.80, 0.34, 0.92), 1.6, 5.0, 3.5)
+		for bl in blips:
+			if not _blip_is_self(bl):
+				continue
+			_minimap_blip(c, mp, ms, bl)
+		c.draw_rect(mp, Color(0.85, 0.69, 0.29, 0.5), false, 1.0)
+		c.draw_string(_font, mp.position + Vector2(6, ms - 6), "N", HORIZONTAL_ALIGNMENT_LEFT, -1, 11, C_MUTED)
 
-	# --- wind + helm panel, above the CREW row
-	_helm_panel = _helm_panel_rect(sz)
-	_draw_helm_panel(c, _helm_panel, st)
+	# --- wind + helm panel, above the CREW row. A short canvas has no plate for it: the
+	#     six helm controls then run bare across the top (see layout_for).
+	_helm_panel = PL.get("helm", Rect2())
+	if _helm_panel.size.x > 1.0:
+		_draw_helm_panel(c, _helm_panel, st)
 
 	# contacts outside the frame get an edge chevron
 	for bl in blips:
@@ -673,17 +867,26 @@ func _draw_hud() -> void:
 		var perp: Vector2 = Vector2(-dv.y, dv.x)
 		c.draw_colored_polygon(PackedVector2Array([edge + dv * 11.0, edge - dv * 5.0 + perp * 8.0, edge - dv * 5.0 - perp * 8.0]), col)
 
+	# --- log toasts. Drawn before the DOCK line on purpose: the prompt plate is opaque
+	#     and a log line must never be painted over it. The last four lines only, so the
+	#     block cannot run up into the helm panel on a short window.
+	var logs: Array = st.get("log", [])
+	var log_n: int = mini(4, logs.size())
+	for i in log_n:
+		c.draw_string(_font, Vector2(16, sz.y - 268 - i * 18), String(logs[logs.size() - log_n + i]),
+			HORIZONTAL_ALIGNMENT_LEFT, 420, 14, Color(0.92, 0.9, 0.8, 0.85))
+
 	# --- docked / prompt
 	var prompt: String = String(st.get("prompt", ""))
-	if prompt != "":
-		var w: float = 380.0
-		c.draw_rect(Rect2(sz.x * 0.5 - w * 0.5, sz.y - 120, w, 40), Color(0.06, 0.12, 0.16, 0.9))
-		c.draw_rect(Rect2(sz.x * 0.5 - w * 0.5, sz.y - 120, w, 40), C_GOLD, false, 1.5)
-		c.draw_string(_font, Vector2(sz.x * 0.5 - w * 0.5, sz.y - 95), prompt, HORIZONTAL_ALIGNMENT_CENTER, w, 18, C_TEXT)
+	var prompt_r: Rect2 = PL.get("prompt", Rect2())
+	if prompt != "" and prompt_r.size.x > 1.0:
+		c.draw_rect(prompt_r, Color(0.06, 0.12, 0.16, 0.9))
+		c.draw_rect(prompt_r, C_GOLD, false, 1.5)
+		c.draw_string(_font, Vector2(prompt_r.position.x, prompt_r.position.y + 25), prompt, HORIZONTAL_ALIGNMENT_CENTER, prompt_r.size.x, 18, C_TEXT)
 
 	# --- standing with the port you are docked in: a short line under the DOCK prompt text,
 	#     inside the same near-port box (its own chip when no prompt is on screen)
-	if bool(st.get("at_port", false)):
+	if bool(st.get("at_port", false)) and prompt_r.size.x > 1.0:
 		var rep: float = _num(st.get("rep_here", -999.0), -999.0)
 		if rep > -900.0:
 			var ri: int = int(round(rep))
@@ -696,14 +899,14 @@ func _draw_hud() -> void:
 			var pn: String = String(st.get("port_name", ""))
 			if pn != "":
 				st_txt += "  ·  " + pn.to_upper()
-			var bwid: float = 380.0
-			var bx: float = sz.x * 0.5 - bwid * 0.5
+			var bwid: float = prompt_r.size.x
+			var bx: float = prompt_r.position.x
 			if prompt == "":
-				c.draw_rect(Rect2(bx, sz.y - 120, bwid, 40), Color(0.06, 0.12, 0.16, 0.9))
-				c.draw_rect(Rect2(bx, sz.y - 120, bwid, 40), C_GOLD, false, 1.5)
-				c.draw_string(_font, Vector2(bx + 8, sz.y - 95), st_txt, HORIZONTAL_ALIGNMENT_CENTER, bwid - 16, 18, s_col)
+				c.draw_rect(prompt_r, Color(0.06, 0.12, 0.16, 0.9))
+				c.draw_rect(prompt_r, C_GOLD, false, 1.5)
+				c.draw_string(_font, Vector2(bx + 8, prompt_r.position.y + 25), st_txt, HORIZONTAL_ALIGNMENT_CENTER, bwid - 16, 18, s_col)
 			else:
-				c.draw_string(_font, Vector2(bx + 10, sz.y - 85), st_txt, HORIZONTAL_ALIGNMENT_CENTER, bwid - 20, 11, s_col)
+				c.draw_string(_font, Vector2(bx + 10, prompt_r.position.y + 38), st_txt, HORIZONTAL_ALIGNMENT_CENTER, bwid - 20, 11, s_col)
 
 	# --- combat banner
 	if bool(st.get("in_combat", false)):
@@ -723,10 +926,12 @@ func _draw_hud() -> void:
 	var erange: float = _num(st.get("engage_range", 400.0), 400.0)
 	if edist >= 0.0 and erange > 0.0:
 		var in_r: bool = edist < erange
-		var xr: float = sz.x - 306.0
-		c.draw_rect(Rect2(xr - 6.0, 62, 156, 26), C_BG_SOFT)
-		c.draw_string(_font, Vector2(xr, 80), "ENEMY  %d m" % int(round(edist)),
-			HORIZONTAL_ALIGNMENT_RIGHT, 144, 14, C_GOLD if in_r else C_MUTED)
+		var chip: Rect2 = PL.get("enemy", Rect2())
+		var xr: float = chip.position.x
+		if chip.size.x > 1.0:
+			c.draw_rect(chip, C_BG_SOFT)
+			c.draw_string(_font, Vector2(xr, chip.position.y + 18), "ENEMY  %d m" % int(round(edist)),
+				HORIZONTAL_ALIGNMENT_RIGHT, 144, 14, C_GOLD if in_r else C_MUTED)
 	# (c) the muted prompt: inside 400 m the water itself says ENGAGE, so the player
 	#     learns that the fight moved to the side view without reading a button.
 	var ep: String = String(st.get("engage_prompt", ""))
@@ -745,19 +950,15 @@ func _draw_hud() -> void:
 		c.draw_string(_font, Vector2(sz.x - 258.0, sz.y - 34.0), ehint,
 			HORIZONTAL_ALIGNMENT_RIGHT, 210, 11, C_MUTED)
 
-	# --- log toasts
-	var logs: Array = st.get("log", [])
-	for i in logs.size():
-		c.draw_string(_font, Vector2(16, sz.y - 270 - i * 18), String(logs[i]), HORIZONTAL_ALIGNMENT_LEFT, 620, 14, Color(0.92, 0.9, 0.8, 0.85))
-
 	# --- one-line tip (14 px): in irons, or AUTO-HELM fighting the step-6 chase. Parent
 	#     publishes hud_state()["tip"]; it is drawn under the top bar, or under the tutorial
 	#     card when the card owns that corner.
 	var tip_txt: String = String(st.get("tip", ""))
-	if tip_txt != "" and dialog.is_empty():
-		var tw: float = 440.0
-		var tx: float = sz.x * 0.5 - tw * 0.5
-		var ty: float = 132.0
+	if tip_txt != "" and dialog.is_empty() and PL.get("tip", Rect2()).size.x > 1.0:
+		var tip_r: Rect2 = PL["tip"]
+		var tw: float = tip_r.size.x
+		var tx: float = tip_r.position.x
+		var ty: float = tip_r.position.y
 		if main != null and main.has_method("tutorial_card_open") and bool(main.call("tutorial_card_open")):
 			tx = 12.0
 			ty = 306.0
@@ -767,25 +968,21 @@ func _draw_hud() -> void:
 		c.draw_string(_font_bold, Vector2(tx + 10, ty + 17.0), tip_txt,
 			HORIZONTAL_ALIGNMENT_LEFT, tw - 20.0, 14, Color(0.95, 0.86, 0.62))
 
-	# --- dock button only while a harbour is in reach and no dialog is open
-	var dock_btn := get_node_or_null("DockBtn")
-	if dock_btn != null:
-		dock_btn.visible = prompt != "" and dialog.is_empty()
-	var dig_btn := get_node_or_null("DigBtn")
-	if dig_btn != null:
-		dig_btn.visible = bool(st.get("dig_ready", false)) and dialog.is_empty()
+	# Dock / DIG visibility is state, so it is synced in _process() by _sync_visibility(),
+	# not here: a drawing pass must never be what decides whether a control is tappable.
 	if bool(st.get("dig_ready", false)) and dialog.is_empty():
 		c.draw_string(_font_bold, Vector2(sz.x * 0.5 - 150, sz.y * 0.5 + 120), "X marks the sand — DIG [F]", HORIZONTAL_ALIGNMENT_CENTER, 300, 16, Color(0.95, 0.85, 0.45))
 
 	# --- whaling: a surfaced whale in reach, the range she is at, and the iron. The
 	#     button and the strip appear together and vanish when she sounds.
 	var whale_txt: String = String(st.get("whale_hint", ""))
-	if whale_txt != "" and dialog.is_empty() and not bool(st.get("in_combat", false)):
-		var hw: float = 380.0
-		var hx: float = sz.x * 0.5 - hw * 0.5
+	if whale_txt != "" and dialog.is_empty() and not bool(st.get("in_combat", false)) and PL.get("whale", Rect2()).size.x > 1.0:
+		var whale_r: Rect2 = PL["whale"]
+		var hw: float = whale_r.size.x
+		var hx: float = whale_r.position.x
 		# just under the top bar, where the sea is far from the ship; while the tutorial
 		# card owns the top-left the cue steps under the card, clear of every panel
-		var hy: float = 96.0
+		var hy: float = whale_r.position.y
 		if main != null and main.has_method("tutorial_card_open") and bool(main.call("tutorial_card_open")):
 			hx = 12.0
 			hy = 278.0
@@ -950,7 +1147,9 @@ func _draw_route_line(c: CanvasItem, pts: Array, col: Color, width: float, dash:
 ## It sits between the minimap (bottom edge 194) and CREW (top edge 324), so it covers water
 ## only, never another panel.
 func _helm_panel_rect(sz: Vector2) -> Rect2:
-	return Rect2(sz.x - 546.0, sz.y - 604.0, 534.0, 126.0)
+	# Delegates to the layout table so the drawn panel, the published rect and the suite
+	# cannot disagree. (At 1280x800 that is still 734, 196, 534 x 126.)
+	return layout_for(sz)["helm"]
 
 
 func _helm_values(st: Dictionary) -> Dictionary:
@@ -1098,4 +1297,3 @@ func _fmt_dist(d: float) -> String:
 	if d >= 1000.0:
 		return "%.1f km" % (d / 1000.0)
 	return "%d m" % int(round(d))
-

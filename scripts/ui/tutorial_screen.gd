@@ -145,7 +145,7 @@ static func header_text(st) -> String:
 		return "STEP %d COMPLETE" % int(d.get("step", 1))
 	if bool(d.get("done", false)):
 		return "TUTORIAL COMPLETE"
-	return "TUTORIAL %d / %d" % [int(d.get("step", 1)), int(d.get("total", 8))]
+	return "TUTORIAL %d / %d" % [int(d.get("step", 1)), int(d.get("total", 10))]
 
 
 ## Screen-space layout for a viewport size. Pure geometry so tests can check touch sizes
@@ -196,7 +196,7 @@ func state() -> Dictionary:
 	return {
 		"open": _open,
 		"step": int(_state.get("step", 0)),
-		"total": int(_state.get("total", 8)),
+		"total": int(_state.get("total", 10)),
 		"id": String(_state.get("id", "")),
 		"title": String(_state.get("title", "")),
 		"text": String(_state.get("text", "")),

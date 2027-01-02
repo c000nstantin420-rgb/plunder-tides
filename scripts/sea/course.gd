@@ -136,6 +136,30 @@ func sail() -> float:
 	return _sail
 
 
+## Autopilot throttle target in 0..1 for a point of sail: how much canvas the helm
+## opens when a course is SET and the player has not touched the stick. This is the
+## half of the autopilot that steering alone never had — the helm has always held a
+## course, but a set course left the throttle shut, so the player had to push the
+## stick to get way on, and pushing the stick changes the heading they just dialled.
+##
+## It is a fraction of HULL SPEED, not a steer: a ship close-hauled cannot carry full
+## canvas without luffing, and one in irons keeps the minimum way she needs to steer
+## (without it she cannot come about at all).
+const THROTTLE_OFF_WIND: float = 1.0
+const THROTTLE_CLOSE_HAULED: float = 0.8
+const THROTTLE_IN_IRONS: float = 0.45
+
+
+func autopilot_throttle(pos_name: String) -> float:
+	match pos_name:
+		"in_irons":
+			return THROTTLE_IN_IRONS
+		"close_hauled":
+			return THROTTLE_CLOSE_HAULED
+		_:
+			return THROTTLE_OFF_WIND
+
+
 # ----------------------------------------------------------------------------------- frame
 
 ## One helm frame. `dt` seconds, ship position in metres, heading in radians, speed in knots.

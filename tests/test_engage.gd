@@ -213,7 +213,7 @@ func _check_ranges() -> void:
 	ok(main.engage_hint().to_lower().find("too far") != -1,
 		"the 401 m hint explains the range", main.engage_hint())
 	ok(main.engage_hint().find("400") != -1, "the hint names the 400 m to close to", main.engage_hint())
-	ok(main._engage_prompt().find("TOO FAR") != -1, "the sea prompt says TOO FAR at 401 m",
+	ok(main._engage_prompt() == "", "the sea prompt is silent past the engage range",
 		main._engage_prompt())
 
 	ok(_place(399.0), "the ship can be parked 399 m off")
@@ -316,8 +316,13 @@ func _check_tutorial_ctx() -> void:
 	t.poll({"course_on": true, "helm_err_deg": 0.0})
 	for i in 4:
 		t.poll({"point_of_sail": "broad_reach", "speed_kn": 3.0, "dt": 1.0})
-	t.poll({"chart_open": true, "course_port": "port_one"})
+	# the chart lesson asks for ARRIVAL, not for a plotted course (at_port is the same
+	# signal main's DOCK prompt uses), so the synthetic ctx carries the harbour too
+	t.poll({"chart_open": true, "course_port": "port_one", "at_port": true})
 	t.poll({"crew_open": true, "rations": 6.0, "water": 6.0, "crew_living": 4})
+	# the provisions lesson wants one of the panel's numbers to have MOVED since the
+	# step opened, so the stores are consumed between the two polls
+	t.poll({"crew_open": true, "rations": 5.0, "water": 6.0, "crew_living": 4})
 	ok(t.index() == 5, "the mission reaches step 6 (engage)", "index=%d" % t.index())
 	ok(String(t.current().get("id", "")) == "engage", "and it is the engage step")
 
@@ -428,8 +433,9 @@ func _check_hud_text() -> void:
 	await process_frame
 	if btn != null:
 		ok(String(btn.text) == "BOARD", "and back to BOARD out of range", String(btn.text))
-		ok(main.hud_state().get("engage_prompt", "").find("TOO FAR") != -1,
-			"the sea prompt follows it", String(main.hud_state().get("engage_prompt", "")))
+		ok(String(main.hud_state().get("engage_prompt", "")) == "",
+			"and the sea prompt is silent out of range (the button carries the range)",
+			String(main.hud_state().get("engage_prompt", "")))
 	# no hostile: the button stays BOARD and says why nothing will happen
 	var keep: Array = main.enemies.duplicate()
 	for e in main.enemies:

@@ -87,11 +87,11 @@ func _run() -> void:
 				float(main.sim.ship.heading), want, float((foe as Dictionary).sim.ship.speed)])
 			last = d
 			last_t = t
-		if main._boarding != null and t > 1.0:
+		if main.duel != null and t > 1.0:
 			break
 	var d_end: float = main.sim.ship.pos.distance_to((foe as Dictionary).sim.ship.pos)
-	print("RESULT chase %.1f m -> %.1f m in %.1f s = %.2f m/s closing (boarding=%s)" % [
-		d0, d_end, t, (d0 - d_end) / maxf(0.01, t), str(main._boarding != null)])
+	print("RESULT chase %.1f m -> %.1f m in %.1f s = %.2f m/s closing (duel=%s)" % [
+		d0, d_end, t, (d0 - d_end) / maxf(0.01, t), str(main.duel != null)])
 	quit(0)
 
 

@@ -128,6 +128,19 @@ varying vec2 v_jx;      // d(warp)/dx (the phase gradient the warp adds)
 varying vec2 v_jz;      // d(warp)/dz
 varying vec3 v_nrm;
 varying float v_dist;     // camera distance in metres (horizon haze)
+// --- per-frame constants, hoisted out of the fragment stage --------------------
+// Each of these depended only on a uniform (wind_speed / wind_dir / light_dir /
+// wave_amp / the wave clock), never on the fragment, and the fragment stage
+// re-derived them for all ~450k water pixels: two pow(), a cos() and two
+// length()/divide pairs per pixel, all on a software rasteriser. They are constant
+// across the whole sheet, so the interpolated varying is the same value the pixel
+// used to compute (barycentric weights sum to 1).
+varying vec4 v_windp;   // xy = wind_vec(), zw = its perpendicular
+varying vec4 v_par;     // x = chop_scale()*wave_amp, y = foam cover,
+						// z = the 3.4 s shore pulse, w = the swell scale
+varying vec3 v_sun_v;   // the sun direction in view space (was normalize+VIEW_MATRIX)
+varying vec2 v_patch;   // x = swell_patch, y = lane_patch: 280 m / 90 m noise, exact
+						// to interpolate across a 3.3 m cell
 
 // --------------------------------------------------------------------------- noise
 
@@ -267,6 +280,11 @@ void vertex() {
 
 	// wind-aligned chop: ocean.CHOP_WAVES — short wind sea, no phase warp
 	float cs = chop_scale() * wave_amp * clod;
+	// the per-frame constants the fragment stage used to re-derive per pixel: they
+	// depend only on uniforms, so derive them once here instead. `cs_full` is the
+	// un-faded chop scale the gate reads (ocean.gd: chop_scale() * wave_amp), `scale`
+	// is the swell scale ocean.gd's normal() uses.
+	float cs_full = chop_scale() * wave_amp;
 	if (cs > 0.0001) {
 		vec2 wd = wind_vec();
 		float cn = 1.0 / max(clod, 0.02);
@@ -303,6 +321,16 @@ void vertex() {
 	v_jz = (warp_field(p + vec2(0.0, WE)) - warp_field(p - vec2(0.0, WE))) / (2.0 * WE);
 	v_nrm = normalize(cross(tz, tx));
 	v_dist = cam_dist;
+	// ---- per-frame constants (see the varying block) ---------------------------
+	vec2 wdv = wind_vec();
+	v_windp = vec4(wdv, -wdv.y, wdv.x);
+	v_par = vec4(cs_full,
+			pow(clamp((wind_speed - 1.0) / 10.0, 0.15, 1.0), 0.85),
+			0.5 + 0.5 * cos(TAU_F * t / 3.4),
+			scale);
+	v_sun_v = normalize((VIEW_MATRIX * vec4(normalize(light_dir), 0.0)).xyz);
+	v_patch = vec2(vnoise(p * 0.0035 + vec2(t * 0.018, -t * 0.012)),
+			vnoise(p * 0.011 + vec2(-t * 0.035, t * 0.028)));
 
 	// The grid is baked in world space with an identity node transform, so the
 	// world-space delta applies straight to VERTEX (same assumption as before).
@@ -431,7 +459,7 @@ void jac_add(vec2 dir, float wl, float amp, float steep, float gain, float scale
 // group gains arrive as varyings (smooth at 90-312 m), so this costs seven
 // sin/cos pairs and no extra noise per pixel.
 float surface_slope(vec2 p, vec2 wp, float t, vec4 gain, vec2 jx, vec2 jz, bool short_bands) {
-	float scale = wave_amp * wind_scale() * AMP_NORM;
+	float scale = v_par.w;
 	vec3 tx = vec3(1.0, 0.0, 0.0);
 	vec3 tz = vec3(0.0, 0.0, 1.0);
 	vec2 d0 = vec2(0.9397, 0.3420);
@@ -444,9 +472,9 @@ float surface_slope(vec2 p, vec2 wp, float t, vec4 gain, vec2 jx, vec2 jz, bool 
 	if (short_bands) {
 		jac_add(d3, 4.2, 0.09, 0.30, gain.w, scale, wp, t, vec2(d3.x + dot(d3, jx), d3.y + dot(d3, jz)), tx, tz);
 	}
-	float cs = chop_scale() * wave_amp;
+	float cs = v_par.x;
 	if (short_bands && cs > 0.0001) {
-		vec2 wd = wind_vec();
+		vec2 wd = v_windp.xy;
 		vec2 c0 = vec2(wd.x * cos(-0.384) - wd.y * sin(-0.384), wd.x * sin(-0.384) + wd.y * cos(-0.384));
 		vec2 c1 = vec2(wd.x * cos(0.157) - wd.y * sin(0.157), wd.x * sin(0.157) + wd.y * cos(0.157));
 		vec2 c2 = vec2(wd.x * cos(0.663) - wd.y * sin(0.663), wd.x * sin(0.663) + wd.y * cos(0.663));
@@ -462,8 +490,8 @@ float surface_slope(vec2 p, vec2 wp, float t, vec4 gain, vec2 jx, vec2 jz, bool 
 
 void fragment() {
 	float t = wave_clock();
-	vec2 wdir = wind_vec();
-	vec2 wperp = vec2(-wdir.y, wdir.x);
+	vec2 wdir = v_windp.xy;
+	vec2 wperp = v_windp.zw;
 
 	// --- micro ripple normal: 3-tap value-noise derivative, world space --------
 	vec2 q = v_world * 1.6 + wdir * (t * 0.45);
@@ -521,8 +549,7 @@ void fragment() {
 	// camera: a sun path the eye resolves instead of a sparkle on one pixel. The
 	// 900 exponent core adds glitter on top. The two noise gates modulate it but
 	// never below GLINT_FLOOR, so the path survives between the bright spots.
-	vec3 L = normalize(light_dir);
-	vec3 Lv = normalize((VIEW_MATRIX * vec4(L, 0.0)).xyz);
+	vec3 Lv = v_sun_v;
 	vec3 H = normalize(Lv + vd);
 	float ndl = clamp(dot(nv, Lv), 0.0, 1.0);
 	float ndh = clamp(dot(nv, H), 0.0, 1.0);
@@ -553,7 +580,7 @@ void fragment() {
 	// Now the mask drives alpha through FOAM_ALPHA_LO/HI and the colour is
 	// ocean.FOAM_COLOR (every channel > 0.80), with a little self-emission so the
 	// foam is lit by the whole sky dome and not only by the sun.
-	float cover = pow(clamp((wind_speed - 1.0) / 10.0, 0.15, 1.0), 0.85);
+	float cover = v_par.y;
 	// crest foam: the slope gate above decides WHERE, the height gate how much of
 	// the wave face shows white (ocean.gd: whitecap()). Same 0.48 / 0.76 height
 	// window. The break-up runs at ~1.1 m cells (v_world * 0.92): at the gameplay
@@ -569,9 +596,10 @@ void fragment() {
 	// at 0.53, i.e. never opaque, while the CPU mask saturated — the two halves
 	// have to saturate together or the published coverage and the frame disagree.
 	float crest = wgate * (0.70 + 0.30 * raw) * (0.72 + 0.28 * mask_n) * cover * foam_amount;
-	// a ~280 m noise mask breaks the 62 m crest lines into drift patches
-	float swell_patch = vnoise(v_world * 0.0035 + vec2(t * 0.018, -t * 0.012));
-	float lane_patch = vnoise(v_world * 0.011 + vec2(-t * 0.035, t * 0.028));
+	// a ~280 m noise mask breaks the 62 m crest lines into drift patches; both are
+	// smooth at 90 m and 280 m, so they arrive from the vertex stage (v_patch)
+	float swell_patch = v_patch.x;
+	float lane_patch = v_patch.y;
 	float patch = clamp(smoothstep(0.30, 0.66, swell_patch) * 0.55
 			+ smoothstep(0.25, 0.75, lane_patch) * 0.65, 0.0, 1.0);
 	crest *= mix(0.78, 1.0, patch);
@@ -589,7 +617,7 @@ void fragment() {
 			+ 0.25 * sin(v_world.y * 0.17 - v_world.x * 0.08 + t * 0.11);
 	float gw = clamp(v_shore + (wob - 0.5) * 0.13, 0.0, 1.0);
 	float shore = smoothstep(0.10, 0.62, gw);
-	float pulse = 0.5 + 0.5 * cos(TAU_F * t / 3.4);          // ocean.gd: 3.4 s
+	float pulse = v_par.z;                                              // ocean.gd: 3.4 s
 	shore *= (0.55 + 0.45 * pulse) * (0.40 + 0.60 * smoothstep(-0.25, 0.55, v_rel))
 			* smoothstep(0.15, 0.65, fn);
 
