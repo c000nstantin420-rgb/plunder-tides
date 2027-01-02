@@ -10,6 +10,14 @@ extends RefCounted
 ## generated per chunk (a main island plus the odd islet). An island is always looked up through
 ## the 3x3 chunk neighbourhood, so height() agrees with what chunk_features() reports
 ## no matter in which order chunks were asked for.
+##
+## Names: a port (or a sea region) draws its candidate from the fixed word tables exactly as
+## before, but the instance keeps a name registry. A candidate that is already taken is
+## advanced to the next pair in a fixed rotation (prefix-major over PORT_PREFIX x PORT_SUFFIX),
+## never re-rolled, so two ports of one world can never share a label while the same seed and
+## the same generation order still produce the very same names. Only a world that has taken all
+## 800 port pairs falls back to a suffix built from NAME_SUFFIX_CHARS, and the very last resort
+## is the port id itself; both stay inside the 3..18 character label budget.
 
 const CHUNK := 256.0
 const REGION_CHUNKS := 3
@@ -61,6 +69,12 @@ const PORT_SUFFIX := [
 	"rest", "reach", "sound", "strand", "deep", "holme"
 ]
 
+# Label budget + the fixed fallback alphabet used only after the whole pair table is taken.
+# No I, O, 0 or 1: at 13 px on a chart they read as each other.
+const PORT_NAME_MIN_LEN := 3
+const PORT_NAME_MAX_LEN := 18
+const NAME_SUFFIX_CHARS := "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+
 const DESC_HAVEN := [
 	"Lawless wharf behind a reef; the pirate flag flies and nobody asks for papers.",
 	"Smugglers' anchorage where a black market runs openly and the taverns never close.",
@@ -96,6 +110,12 @@ var _ports: Array = []
 var _port_chunk: Dictionary = {}
 var _routes: Array = []
 var _routes_dirty: bool = true
+
+# Name registries: lowercase label -> owning id, so a taken label can never be handed out again.
+var _port_name_owner: Dictionary = {}
+var _region_name_owner: Dictionary = {}
+# Every place where a candidate was taken and a rotation had to be applied, in claim order.
+var _name_conflicts: Array = []
 
 var _spawn: Vector2 = Vector2.ZERO
 var _spawn_done: bool = false
@@ -173,6 +193,77 @@ func _pick_goods(rng: RandomNumberGenerator, n: int) -> Array:
 		pool[i] = pool[j]
 		pool[j] = tmp
 	return pool.slice(0, m)
+
+
+# ------------------------------------------------------------------------------ names
+
+## Number of distinct labels a prefix x suffix table can produce.
+static func name_slots(prefixes: Array, suffixes: Array) -> int:
+	return prefixes.size() * suffixes.size()
+
+
+## The pair at a flat index, prefix-major: index / suffixes.size() walks the prefixes.
+static func _combo_name(prefixes: Array, suffixes: Array, sep: String, idx: int) -> String:
+	var sn: int = suffixes.size()
+	return "%s%s%s" % [prefixes[idx / sn], sep, suffixes[idx % sn]]
+
+
+## Claim a unique label for `owner` from `prefixes` x `suffixes`.
+##
+## `base_idx` is the pair the port/region RNG drew. If the label is free it is returned
+## unchanged; otherwise the next pair of the same table is tried, step by step, until a free
+## one is found. The rotation is a pure function of the claim order, never a re-roll, so a
+## world generated in the same order always spells the same names. Conflicts are recorded so
+## callers can report which seed had to rotate.
+func _claim_name(registry: Dictionary, base_idx: int, prefixes: Array, suffixes: Array,
+		sep: String, owner: String, kind: String) -> String:
+	var slots: int = name_slots(prefixes, suffixes)
+	for step in range(slots):
+		var nm: String = _combo_name(prefixes, suffixes, sep, (base_idx + step) % slots)
+		var key := nm.to_lower()
+		if registry.has(key):
+			continue
+		registry[key] = owner
+		if step > 0:
+			_record_conflict(kind, owner, _combo_name(prefixes, suffixes, sep, base_idx), nm, step)
+		return nm
+	# Every pair is taken (all 800 port pairs, 225 region pairs): append a suffix from the fixed
+	# alphabet. One character for the first 32, then two, so even a 16-character pair stays
+	# inside the 18-character label budget.
+	var base: String = _combo_name(prefixes, suffixes, sep, base_idx)
+	var alpha := NAME_SUFFIX_CHARS
+	var n := alpha.length()
+	for k in range(1, n * n + 1):
+		var tail: String = alpha[k - 1] if k <= n else alpha[(k - 1) / n] + alpha[(k - 1) % n]
+		# Trim a base that would overflow the label budget instead of lengthening the label.
+		var room: int = PORT_NAME_MAX_LEN - tail.length()
+		var cand: String = base.substr(0, mini(base.length(), room)) + tail
+		if registry.has(cand.to_lower()):
+			continue
+		registry[cand.to_lower()] = owner
+		_record_conflict(kind, owner, base, cand, -1)
+		return cand
+	# Never reached in a sane world: the id is unique by construction.
+	registry[owner.to_lower()] = owner
+	_record_conflict(kind, owner, base, owner, -2)
+	return owner
+
+
+func _record_conflict(kind: String, owner: String, base: String, chosen: String, step: int) -> void:
+	_name_conflicts.append({
+		"kind": kind,
+		"id": owner,
+		"base": base,
+		"chosen": chosen,
+		"step": step
+	})
+
+
+## Every collision-resolution step this world took, in claim order:
+## [{kind: "port"|"region", id, base, chosen, step}]. `step` is 1..slots-1 for a table
+## rotation, -1 for a character suffix and -2 for the id fallback.
+func name_conflicts() -> Array:
+	return _name_conflicts.duplicate(true)
 
 
 # ----------------------------------------------------------------------------- height
@@ -291,7 +382,11 @@ func _region_at(rx: int, rz: int) -> Dictionary:
 	if cached != null:
 		return cached
 	var rng := _rng_from_int(_chunk_hash(rx, rz, 4409))
-	var nm: String = "%s %s" % [_pick(SEA_PREFIX, rng), _pick(SEA_SUFFIX, rng)]
+	var rid := "r_%d_%d" % [rx, rz]
+	var spi := rng.randi_range(0, SEA_PREFIX.size() - 1)
+	var ssi := rng.randi_range(0, SEA_SUFFIX.size() - 1)
+	var nm: String = _claim_name(_region_name_owner, spi * SEA_SUFFIX.size() + ssi,
+		SEA_PREFIX, SEA_SUFFIX, " ", rid, "region")
 	var roll := rng.randf()
 	var cx: float = (float(rx) * float(REGION_CHUNKS) + 1.5) * CHUNK
 	var cz: float = (float(rz) * float(REGION_CHUNKS) + 1.5) * CHUNK
@@ -306,7 +401,7 @@ func _region_at(rx: int, rz: int) -> Dictionary:
 	elif froll < pf + nf:
 		fac = "neutral"
 	var d := {
-		"id": "r_%d_%d" % [rx, rz],
+		"id": rid,
 		"name": nm,
 		"danger": snapped(danger, 0.001),
 		"faction": fac
@@ -568,9 +663,15 @@ func _make_port(ci: int, cj: int, pos: Vector2) -> Dictionary:
 	var picked := _pick_goods(prng, 4 + prng.randi_range(0, 2))
 	for g in picked:
 		market[g] = clamp(snapped(prng.randf_range(0.65, 1.55), 0.05), 0.6, 1.6)
+	# Name: the same two draws, in the same place in the stream as before, then a deterministic
+	# rotation if the pair is already taken in this world.
+	var pi := prng.randi_range(0, PORT_PREFIX.size() - 1)
+	var si := prng.randi_range(0, PORT_SUFFIX.size() - 1)
+	var pname := _claim_name(_port_name_owner, pi * PORT_SUFFIX.size() + si,
+		PORT_PREFIX, PORT_SUFFIX, "", pid, "port")
 	var port := {
 		"id": pid,
-		"name": "%s%s" % [_pick(PORT_PREFIX, prng), _pick(PORT_SUFFIX, prng)],
+		"name": pname,
 		"pos": pos,
 		"region": reg["id"],
 		"region_name": reg["name"],

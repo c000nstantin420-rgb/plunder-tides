@@ -26,6 +26,22 @@ extends RefCounted
 ##   against the crew and can stove a boat (hull 8..18, crew injury 1..3).
 ##   If she dives three times and shakes off every harpoon she escapes.
 ##
+## Cutting the lines (the way out of a fight that has gone wrong): once an iron is
+## in her the boat is tied to a two-ton animal that tows it and strikes back, so
+## the crew can take an axe to the line instead of waiting her out.
+##   cut_line()  cuts every iron, she sounds, and the boat pays for it: the gear
+##               and the hands are all over the deck, so speed_factor drops to
+##               CUT_PENALTY_FLOOR (0.15) and works back to 1.0 linearly over
+##               CUT_PENALTY_TIME (4 s). No iron is driven home: her kill count
+##               does not move and no carcass is paid for.
+##   cut_one()   cuts only the newest iron, keeps the rest, she surges for
+##               CUT_BURST_TIME (0.5 s) at CUT_BURST_MULT (1.35x) and the tow
+##               penalty steps back one iron (0.25 of drag).
+##   A cut whale is provoked for PROVOKED_TIME (30 s): strike_chance() carries
+##   PROVOKED_STRIKE_BONUS (+0.15) and she comes up on a shorter surface clock
+##   (PROVOKED_SURFACE_MIN..MAX instead of 60..180 s). Provocation never touches
+##   her health, so a patient boat can still kill her afterwards.
+##
 ## Payoff: processing() renders keel oil, baleen, bone and meat, scaled by body
 ## length and by the ship's tryworks (0..2). A full whale is always more than a
 ## skiff can hold (HOLD_FLOOR = 12 units), so the player chooses between cargo
@@ -77,6 +93,16 @@ const STRIKE_CREW_MAX := 3
 const STRIKE_CD_MIN := 5.0
 const STRIKE_CD_MAX := 9.0
 
+# --- cutting the lines ------------------------------------------------------
+const CUT_PENALTY_FLOOR := 0.15     # speed_factor the instant the knife goes in
+const CUT_PENALTY_TIME := 4.0       # seconds to work back to 1.0, linearly
+const CUT_BURST_MULT := 1.35        # she surges when one line parts
+const CUT_BURST_TIME := 0.5
+const PROVOKED_TIME := 30.0         # a cut whale is angry for this long
+const PROVOKED_STRIKE_BONUS := 0.15
+const PROVOKED_SURFACE_MIN := 25.0  # she comes up sooner while provoked
+const PROVOKED_SURFACE_MAX := 55.0
+
 # --- escape -----------------------------------------------------------------
 const ESCAPE_DIVES := 3
 const SHAKE_CHANCE := 0.55
@@ -118,6 +144,10 @@ var _ever_harpooned: bool = false
 var _dead: bool = false
 var _escaped: bool = false
 var _flee_t: float = 0.0
+var _burst_t: float = 0.0
+var _cut_t: float = 0.0
+var _provoked_t: float = 0.0
+var _angry_next: bool = false
 var _harpoon_cd: float = 0.0
 var _lance_cd: float = 0.0
 var _strike_cd: float = 0.0
@@ -147,12 +177,21 @@ func setup(opts: Dictionary = {}) -> void:
 	_dead = false
 	_escaped = false
 	_flee_t = 0.0
+	_burst_t = 0.0
+	_cut_t = 0.0
+	_provoked_t = 0.0
+	_angry_next = false
 	_harpoon_cd = 0.0
 	_lance_cd = 0.0
 	_strike_cd = 0.0
 	_pending = []
-	_length = clampf(float(opts.get("length", _rng.randf_range(12.0, 22.0))), 12.0, 22.0)
-	_speed_kn = maxf(float(opts.get("speed_kn", 4.5)), 0.0)
+	# The default length draw happens whether or not the caller passes one: the
+	# stream must be advanced by exactly one value here or every later draw of a
+	# given seed shifts. finite_or() only replaces a broken value, it never draws.
+	var raw_len: float = float(opts.get("length", _rng.randf_range(12.0, 22.0)))
+	var raw_kn: float = float(opts.get("speed_kn", 4.5))
+	_length = clampf(finite_or(raw_len, 16.0), 12.0, 22.0)
+	_speed_kn = maxf(finite_or(raw_kn, 4.5), 0.0)
 	_tryworks = 0
 	if opts.has("tryworks"):
 		_tryworks = clampi(int(opts["tryworks"]), 0, 2)
@@ -170,22 +209,31 @@ func setup(opts: Dictionary = {}) -> void:
 
 ## Advances the whale. Returns the events that happened during this step:
 ## [{"type": "surface"|"dive"|"sound"|"harpoon"|"lance"|"strike"|"shake"|
-##   "lost"|"escape"|"dead"|"flee", "t": float, ...}].
+##   "lost"|"escape"|"dead"|"flee"|"cut"|"cut_one", "t": float, ...}].
+## A cut carries {"iron_index", "remaining"} so the shell can log how many lines
+## are still in her and mark the irons it dropped.
 func step(dt: float) -> Array:
 	var events: Array = []
 	if _pending.size() > 0:
 		events.append_array(_pending)
 		_pending = []
-	if dt <= 0.0:
+	# A NaN or infinite frame must not poison _t and every timer behind it: the
+	# queued events still go out, the clock simply does not move.
+	if not is_finite(dt) or dt <= 0.0:
 		return events
 	_t += dt
 	_harpoon_cd = maxf(0.0, _harpoon_cd - dt)
 	_lance_cd = maxf(0.0, _lance_cd - dt)
 	_strike_cd = maxf(0.0, _strike_cd - dt)
 	_flee_t = maxf(0.0, _flee_t - dt)
+	_burst_t = maxf(0.0, _burst_t - dt)
+	_cut_t = maxf(0.0, _cut_t - dt)
+	_provoked_t = maxf(0.0, _provoked_t - dt)
 	if _dead or _escaped:
 		return events
 	_timer -= dt
+	if not is_finite(_timer):
+		_timer = 0.0
 	match _state:
 		CRUISE:
 			if _timer <= 0.0:
@@ -208,8 +256,11 @@ func step(dt: float) -> Array:
 ## Advances in fixed slices; convenience for the game shell and the tests.
 func advance(seconds: float, dt: float = 0.1) -> Array:
 	var events: Array = []
-	var left: float = maxf(seconds, 0.0)
-	var step_dt: float = maxf(dt, 0.001)
+	if not is_finite(seconds) or seconds <= 0.0:
+		return events
+	var left: float = seconds
+	var step_dt: float = maxf(dt, 0.001) if is_finite(dt) else 0.1
+	step_dt = clampf(step_dt, 0.001, 1.0)
 	while left > 0.0001:
 		var d: float = minf(step_dt, left)
 		events.append_array(step(d))
@@ -227,6 +278,8 @@ func can_harpoon(range_m: float, speed_kn: float) -> Dictionary:
 		return {"ok": false, "reason": "dead"}
 	if _escaped:
 		return {"ok": false, "reason": "escaped"}
+	if not is_finite(range_m) or not is_finite(speed_kn):
+		return {"ok": false, "reason": "bad_input"}
 	if _state == DIVE or _state == SOUND:
 		return {"ok": false, "reason": "sounding"}
 	if _state == CRUISE:
@@ -277,6 +330,8 @@ func lance(range_m: float) -> Dictionary:
 		return {"ok": false, "reason": "dead", "dead": true}
 	if _escaped:
 		return {"ok": false, "reason": "escaped", "dead": false}
+	if not is_finite(range_m):
+		return {"ok": false, "reason": "bad_input", "dead": false}
 	if _attached <= 0:
 		return {"ok": false, "reason": "not_fastened", "dead": false}
 	if range_m > LANCE_RANGE:
@@ -312,17 +367,87 @@ func strike() -> Dictionary:
 		return {"ok": false, "reason": "cooldown"}
 	_strikes += 1
 	_strike_cd = _rng.randf_range(STRIKE_CD_MIN, STRIKE_CD_MAX)
-	if _rng.randf() > STRIKE_CHANCE:
+	var chance: float = strike_chance()
+	if not strike_lands(_rng.randf(), provoked()):
 		_pending.append({"type": "strike", "t": _t, "hit": false,
-			"hull": 0, "crew": 0})
+			"hull": 0, "crew": 0, "chance": chance})
 		return {"ok": false, "reason": "miss", "hull": 0, "crew": 0,
-			"chance": STRIKE_CHANCE}
+			"chance": chance}
 	var hull: int = _rng.randi_range(STRIKE_HULL_MIN, STRIKE_HULL_MAX)
 	var crew: int = _rng.randi_range(STRIKE_CREW_MIN, STRIKE_CREW_MAX)
 	_pending.append({"type": "strike", "t": _t, "hit": true, "hull": hull,
-		"crew": crew})
+		"crew": crew, "chance": chance})
 	return {"ok": true, "reason": "hit", "hull": hull, "crew": crew,
-		"chance": STRIKE_CHANCE, "strikes": _strikes}
+		"chance": chance, "strikes": _strikes}
+
+
+# ---------------------------------------------------------------- cutting loose
+
+## Can a line be cut right now? Only when an iron is in her and she is up; a
+## sounding whale has the line under her and the crew cannot get at it.
+func can_cut() -> Dictionary:
+	if _dead:
+		return {"ok": false, "reason": "dead", "attached": _attached,
+			"state": _state}
+	if _escaped:
+		return {"ok": false, "reason": "escaped", "attached": _attached,
+			"state": _state}
+	if _attached <= 0:
+		return {"ok": false, "reason": "no iron", "attached": 0, "state": _state}
+	if _state == SOUND or _state == DIVE:
+		return {"ok": false, "reason": "already sounding",
+			"attached": _attached, "state": _state}
+	return {"ok": true, "reason": "ready", "attached": _attached, "state": _state}
+
+
+## Axe every line at once: she sounds, and the boat pays for it. The cut costs the
+## speed (CUT_PENALTY_FLOOR -> 1.0 over CUT_PENALTY_TIME), nothing is driven home,
+## and she is provoked for PROVOKED_TIME. This is the way out of a lost fight.
+func cut_line() -> Dictionary:
+	var gate: Dictionary = can_cut()
+	if not bool(gate["ok"]):
+		return {"ok": false, "reason": String(gate["reason"]), "cut": 0,
+			"iron_index": -1, "remaining": _attached, "attached": _attached,
+			"state": _state, "speed_factor": speed_factor()}
+	var n: int = _attached
+	var index: int = n - 1
+	_attached = 0
+	_cut_t = CUT_PENALTY_TIME
+	_burst_t = 0.0
+	_provoked_t = PROVOKED_TIME
+	_angry_next = true
+	_state = SOUND
+	_timer = _rng.randf_range(SOUND_MIN, SOUND_MAX)
+	_pending.append({"type": "cut", "t": _t, "iron_index": index, "remaining": 0,
+		"count": n, "speed_factor": speed_factor(), "state": _state})
+	_pending.append({"type": "sound", "t": _t, "dur": _timer, "from": "cut"})
+	return {"ok": true, "reason": "cut", "cut": n, "iron_index": index,
+		"remaining": 0, "attached": 0, "state": _state,
+		"speed_factor": speed_factor(), "provoked": true}
+
+
+## Axe only the newest iron. The rest stay fast, so the tow improves by one step,
+## and she surges for CUT_BURST_TIME at CUT_BURST_MULT before the lines settle.
+## A cut is still a cut: she is provoked for PROVOKED_TIME all the same, because
+## a line parted in her flank is not a kindness.
+func cut_one() -> Dictionary:
+	var gate: Dictionary = can_cut()
+	if not bool(gate["ok"]):
+		return {"ok": false, "reason": String(gate["reason"]), "cut": 0,
+			"iron_index": -1, "remaining": _attached, "attached": _attached,
+			"state": _state, "speed_factor": speed_factor()}
+	var index: int = _attached - 1
+	_attached -= 1
+	_burst_t = CUT_BURST_TIME
+	_provoked_t = PROVOKED_TIME
+	_angry_next = true
+	_pending.append({"type": "cut_one", "t": _t, "iron_index": index,
+		"remaining": _attached, "tow": tow_factor(),
+		"speed_factor": speed_factor()})
+	return {"ok": true, "reason": "cut_one", "cut": 1, "iron_index": index,
+		"remaining": _attached, "attached": _attached, "tow": tow_factor(),
+		"state": _state, "burst": CUT_BURST_TIME,
+		"speed_factor": speed_factor(), "provoked": true}
 
 
 ## Renders the carcass. Only a dead whale yields; idempotent on purpose.
@@ -339,6 +464,7 @@ func processing(tryworks: int = -1) -> Dictionary:
 static func yield_for(length_m: float, tryworks: int = 0) -> Dictionary:
 	var level: int = clampi(tryworks, 0, 2)
 	var mult: float = float(TRYWORKS_MULT[level])
+	length_m = finite_or(length_m, 16.0)
 	var scale: float = length_m / 16.0
 	var oil_f: float = length_m * BASE_OIL_PER_M * mult \
 		* (1.0 + TRYWORKS_OIL_BONUS * float(level))
@@ -435,13 +561,64 @@ func flee_factor() -> float:
 	return FLEE_MULT if _flee_t > 0.0 else 1.0
 
 
-## What the boat actually makes good: tow drag times the whale's own run.
+## 1.35 while she surges after a single line is cut (0.5 s).
+func burst_factor() -> float:
+	return CUT_BURST_MULT if _burst_t > 0.0 else 1.0
+
+
+## The axe's cost: CUT_PENALTY_FLOOR the instant the line is cut, working back to
+## 1.0 linearly over CUT_PENALTY_TIME. 1.0 when no cut is in progress.
+func cut_factor() -> float:
+	if _cut_t <= 0.0:
+		return 1.0
+	var k: float = clampf(1.0 - _cut_t / CUT_PENALTY_TIME, 0.0, 1.0)
+	return lerpf(CUT_PENALTY_FLOOR, 1.0, k)
+
+
+## True while a cut whale is angry: she strikes harder and surfaces sooner.
+func provoked() -> bool:
+	return _provoked_t > 0.0
+
+
+func provoked_time() -> float:
+	return _provoked_t
+
+
+func cut_time() -> float:
+	return _cut_t
+
+
+## The chance one strike has to land: the base, plus PROVOKED_STRIKE_BONUS while
+## a cut is still fresh in her.
+func strike_chance() -> float:
+	return STRIKE_CHANCE + (PROVOKED_STRIKE_BONUS if provoked() else 0.0)
+
+
+## Does one strike roll land? Published so the HUD can price the risk and so the
+## bonus is checkable at its exact boundary instead of over a lucky seed.
+static func strike_lands(roll: float, is_provoked: bool) -> bool:
+	if not is_finite(roll):
+		return false
+	var chance: float = STRIKE_CHANCE \
+		+ (PROVOKED_STRIKE_BONUS if is_provoked else 0.0)
+	return roll <= chance
+
+
+## What the boat actually makes good: tow drag times the whale's own run, the
+## surge after a single cut and the axe's cost after a full cut.
 func speed_factor() -> float:
-	return tow_factor() * flee_factor()
+	return tow_factor() * flee_factor() * burst_factor() * cut_factor()
 
 
 func effective_speed(kn: float) -> float:
+	if not is_finite(kn):
+		return 0.0
 	return kn * speed_factor()
+
+
+## Seconds until she is due up again: 60..180 s, or 25..55 s while provoked.
+func next_interval() -> float:
+	return _next_interval
 
 
 func info() -> Dictionary:
@@ -451,8 +628,18 @@ func info() -> Dictionary:
 		"harpoons": _hits_taken, "attached": _attached, "lances": _lances,
 		"dives": _dives, "dead": _dead, "escaped": _escaped,
 		"tow": tow_factor(), "speed_factor": speed_factor(),
-		"tryworks": _tryworks
+		"tryworks": _tryworks,
+		"provoked": provoked(), "provoked_t": _provoked_t,
+		"strike_chance": strike_chance(), "cut_t": _cut_t,
+		"cut_factor": cut_factor(), "burst": burst_factor(),
+		"next_interval": _next_interval, "can_cut": bool(can_cut()["ok"])
 	}
+
+
+## NaN/inf guard for anything that comes in over a wire or out of a save: a
+## broken number falls back to a sane one instead of poisoning the state.
+static func finite_or(value: float, fallback: float) -> float:
+	return value if is_finite(value) else fallback
 
 
 ## Upgrade readout: explicit "tryworks" int wins, else the fitted upgrade ids.
@@ -484,6 +671,18 @@ func _enter_surface(events: Array) -> void:
 	events.append({"type": "surface", "t": _t, "dur": _surf_dur})
 
 
+## 60..180 s normally, 25..55 s while a cut is still fresh: one draw either way,
+## so the seeded stream does not shift when she is provoked. A cut also banks one
+## angry interval (_angry_next), because the dive that follows the cut usually
+## happens after the 30 s window has run out.
+func _roll_surface_interval() -> float:
+	var angry: bool = provoked() or _angry_next
+	_angry_next = false
+	if angry:
+		return _rng.randf_range(PROVOKED_SURFACE_MIN, PROVOKED_SURFACE_MAX)
+	return _rng.randf_range(SURFACE_EVERY_MIN, SURFACE_EVERY_MAX)
+
+
 func _enter_dive(events: Array) -> void:
 	_state = DIVE
 	_timer = DIVE_DUR
@@ -495,7 +694,7 @@ func _enter_dive(events: Array) -> void:
 		events.append({"type": "shake", "t": _t, "attached": _attached})
 	if _attached == 0 and _ever_harpooned and shook:
 		events.append({"type": "lost", "t": _t})
-	_next_interval = _rng.randf_range(SURFACE_EVERY_MIN, SURFACE_EVERY_MAX)
+	_next_interval = _roll_surface_interval()
 	events.append({"type": "dive", "t": _t, "dives": _dives, "shook": shook,
 		"attached": _attached})
 

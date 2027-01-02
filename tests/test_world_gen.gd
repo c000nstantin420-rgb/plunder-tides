@@ -309,6 +309,47 @@ func _run() -> void:
 			d_issues.append("port %s has no route" % str(p["id"]))
 	ok(d_issues.is_empty(), "60-chunk ports: depth, land within 400 m, routes or haven", ("%d issues; " % d_issues.size()) + "; ".join(d_issues.slice(0, 4)) if not d_issues.is_empty() else "%d ports, %d routes, %d havens" % [ports60.size(), routes60.size(), havens])
 
+	# ---- (d2) port labels: the chart steers to a named port, so one world may never hold two
+	# ports with the same label, and every label must come from the word tables.
+	var labels: Array = []
+	for p in wg60.ports():
+		labels.append(String(p["name"]))
+	var seen_labels: Dictionary = {}
+	var label_dups: Array = []
+	for nm in labels:
+		if seen_labels.has(nm):
+			label_dups.append(nm)
+		seen_labels[nm] = true
+	ok(label_dups.is_empty(), "60-chunk ports all have different names",
+		("duplicates: " + ", ".join(label_dups)) if not label_dups.is_empty() else "%d names" % labels.size())
+	var pair_bad: Array = []
+	var len_bad: Array = []
+	for nm in labels:
+		if not _name_in_tables(nm):
+			pair_bad.append(nm)
+		if nm.length() < 3 or nm.length() > 18 or nm != nm.strip_edges():
+			len_bad.append(nm)
+	ok(pair_bad.is_empty(), "60-chunk port names are PORT_PREFIX x PORT_SUFFIX pairs",
+		"off-table: " + ", ".join(pair_bad) if not pair_bad.is_empty() else "%d/800 table pairs" % labels.size())
+	ok(len_bad.is_empty(), "60-chunk port names fit the 3..18 character label budget",
+		"bad: " + ", ".join(len_bad) if not len_bad.is_empty() else "ok")
+	var big_names: Dictionary = {}
+	var big_dups: Array = []
+	for p in wg.ports():
+		var nm2 := String(p["name"])
+		if big_names.has(nm2):
+			big_dups.append(nm2)
+		big_names[nm2] = true
+	ok(big_dups.is_empty(), "200-chunk world: no two ports share a name",
+		"duplicates: " + ", ".join(big_dups) if not big_dups.is_empty() else "%d names" % big_names.size())
+	var rot_count := 0
+	for c in wg.name_conflicts():
+		if String(c["kind"]) == "port":
+			rot_count += 1
+	ok(rot_count == wg.ports().size() - _distinct_raw_names(wg),
+		"name rotations happen only for candidates the old pick would have doubled",
+		"%d rotations, %d ports" % [rot_count, wg.ports().size()])
+
 	# ---- (e) spawn point
 	var sp: Vector2 = wg60.spawn_point()
 	var sp_h: float = wg60.height(sp.x, sp.y)
@@ -470,6 +511,26 @@ func _run() -> void:
 
 func r_in_route(r: Dictionary, pid: String) -> bool:
 	return r["from"] == pid or r["to"] == pid
+
+
+func _name_in_tables(nm: String) -> bool:
+	for pre in WorldGen.PORT_PREFIX:
+		if nm.begins_with(pre) and (nm.substr(pre.length()) in WorldGen.PORT_SUFFIX):
+			return true
+	return false
+
+
+## How many different labels the old per-port pick produced for this world: the base candidate
+## of every rotated port, or the name itself where no rotation happened.
+func _distinct_raw_names(wg) -> int:
+	var base_by_id: Dictionary = {}
+	for c in wg.name_conflicts():
+		if String(c["kind"]) == "port":
+			base_by_id[String(c["id"])] = String(c["base"])
+	var raw: Dictionary = {}
+	for p in wg.ports():
+		raw[String(base_by_id.get(String(p["id"]), String(p["name"])))] = true
+	return raw.size()
 
 
 func _walk_types(v, where: String, out: Array) -> void:
